@@ -8,3 +8,11 @@ wheels/
 
 # Virtual environments
 .venv
+
+# OpenCode
+.opencode
+
+# Dotenv
+.env
+.env.*
+!.env.sample
