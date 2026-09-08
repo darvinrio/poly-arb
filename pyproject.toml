@@ -8,6 +8,7 @@ dependencies = [
     "loguru>=0.7.3",
     "msgspec>=0.21.1",
     "polars>=1.44.1",
+    "websockets>=17.1",
 ]
 
 [dependency-groups]
