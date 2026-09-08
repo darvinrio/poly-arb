@@ -15,7 +15,7 @@
 
 - Decide whether the task can be one off or a long horizon task, unless explicitly stated otherwise
 - Store the plan within a detailed spec that goes into `spec/`
-- Name spec as `xxx-what-we-doing.md`
+- Name spec as `xxx-what-we-doing.md` eg: `001-polymarket-clob-stream.md`
 - Execute the spec plan section by section, why asking the human to review and commit
 - The spec must have:
   - The overall task
