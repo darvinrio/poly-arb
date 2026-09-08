@@ -53,6 +53,30 @@ class PriceChangeEvent(Struct, tag_field="event_type", tag="price_change"):
     price_changes: list[PriceChange]
 
 
+class StampedBookEvent(BookEvent, kw_only=True):
+    """Book snapshot stamped with transport metadata for replay and latency analysis.
+
+    The exchange never sends these fields; the feed attaches them on arrival,
+    so wire decode targets stay pure exchange payloads.
+    """
+
+    conn_id: str
+    seq_id: int
+    received_ts_ms: int
+
+
+class StampedPriceChangeEvent(PriceChangeEvent, kw_only=True):
+    """Price change event stamped with transport metadata for replay and latency analysis.
+
+    The exchange never sends these fields; the feed attaches them on arrival,
+    so wire decode targets stay pure exchange payloads.
+    """
+
+    conn_id: str
+    seq_id: int
+    received_ts_ms: int
+
+
 class ClobBook(Struct):
     """Full order book state for one asset, published on the event bus after every update.
 
@@ -72,4 +96,5 @@ class IgnoredEvent(Struct):
     event_type: str
 
 
-FeedEvent = BookEvent | PriceChangeEvent
+FeedEvent = StampedBookEvent | StampedPriceChangeEvent
+WireEvent = BookEvent | PriceChangeEvent

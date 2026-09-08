@@ -5,6 +5,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Final
+from uuid import uuid4
 
 import msgspec
 from loguru import logger
@@ -16,7 +17,10 @@ from src.polymarket.models import (
     FeedEvent,
     IgnoredEvent,
     PriceChangeEvent,
+    StampedBookEvent,
+    StampedPriceChangeEvent,
     SubscribeRequest,
+    WireEvent,
 )
 
 WS_URL: Final = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
@@ -47,20 +51,26 @@ class ClobMarketFeed:
             raise ValueError("at least one asset id is required")
         self._asset_ids = list(asset_ids)
         self._on_event = on_event
+        self._conn_id = ""
+        self._seq_id = 0
 
     async def run(self) -> None:
         """Connect, subscribe and stream events until cancelled, reconnecting with backoff.
 
         On any websocket or OS-level failure the feed waits out an exponential
         backoff (reset after a stable connection) and resubscribes; the fresh
-        book snapshots on reconnect rebuild the book state.
+        book snapshots on reconnect rebuild the book state. Each successful
+        connection gets a fresh ``conn_id`` and restarts the ``seq_id`` counter
+        at 0, so stamped events identify the connection they arrived on.
         """
         backoff = RECONNECT_START_S
         while True:
             connected_at = time.monotonic()
             try:
                 async with connect(WS_URL) as ws:
-                    logger.info("connected to {}", WS_URL)
+                    self._conn_id = uuid4().hex[:8]
+                    self._seq_id = 0
+                    logger.info("connected to {} conn={}", WS_URL, self._conn_id)
                     await self._subscribe(ws)
                     pinger = asyncio.create_task(self._ping_loop(ws))
                     try:
@@ -91,15 +101,28 @@ class ClobMarketFeed:
             await ws.send("PING")
 
     async def _stream(self, ws: ClientConnection) -> None:
-        """Decode and log every incoming feed message."""
-        async for raw in ws:
-            self._handle(raw)
+        """Decode and log every incoming feed message.
 
-    def _handle(self, raw: str | bytes) -> None:
-        """Decode one feed message and log its events.
+        Args:
+            ws: The websocket connection to read from.
+
+        The arrival timestamp is captured here, as close to the websocket read
+        as possible and before any decoding, so it reflects transport latency.
+        """
+        async for raw in ws:
+            received_ts_ms = time.time_ns() // 1_000_000
+            self._handle(raw, received_ts_ms)
+
+    def _handle(self, raw: str | bytes, received_ts_ms: int) -> None:
+        """Decode one feed message, stamp its events and log/dispatch them.
 
         Args:
             raw: Raw websocket payload, a single event object or an array of them.
+            received_ts_ms: Arrival timestamp in epoch milliseconds, captured at
+                websocket read.
+
+        Text PONGs and undecodable messages consume no sequence numbers; each
+        decoded event takes the next ``seq_id`` in order.
         """
         text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         if text == "PONG":
@@ -110,9 +133,45 @@ class ClobMarketFeed:
             self._log_undecodable(text)
             return
         for event in events:
-            self._log_event(event)
+            stamped = self._stamp(event, self._seq_id, received_ts_ms)
+            self._seq_id += 1
+            self._log_event(stamped)
             if self._on_event is not None:
-                self._on_event(event)
+                self._on_event(stamped)
+
+    def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> FeedEvent:
+        """Copy a wire event into its stamped subclass with transport metadata.
+
+        Args:
+            event: Decoded wire event, a pure exchange payload.
+            seq_id: Per-connection sequence number of this event.
+            received_ts_ms: Arrival timestamp in epoch milliseconds.
+
+        Returns:
+            The stamped event ready for logging and downstream dispatch.
+        """
+        if isinstance(event, BookEvent):
+            return StampedBookEvent(
+                asset_id=event.asset_id,
+                timestamp=event.timestamp,
+                bids=event.bids,
+                asks=event.asks,
+                market=event.market,
+                hash=event.hash,
+                best_bid=event.best_bid,
+                best_ask=event.best_ask,
+                conn_id=self._conn_id,
+                seq_id=seq_id,
+                received_ts_ms=received_ts_ms,
+            )
+        return StampedPriceChangeEvent(
+            market=event.market,
+            timestamp=event.timestamp,
+            price_changes=event.price_changes,
+            conn_id=self._conn_id,
+            seq_id=seq_id,
+            received_ts_ms=received_ts_ms,
+        )
 
     def _log_undecodable(self, text: str) -> None:
         """Log a message that matched no known shape.
@@ -133,33 +192,35 @@ class ClobMarketFeed:
         else:
             logger.debug("ignoring {} event", ignored.event_type)
 
-    def _decode_events(self, text: str) -> list[FeedEvent] | None:
-        """Decode a payload into events, accepting single-object or array-wrapped form.
+    def _decode_events(self, text: str) -> list[WireEvent] | None:
+        """Decode a payload into wire events, accepting single-object or array-wrapped form.
 
         Args:
             text: Raw JSON text.
 
         Returns:
-            Decoded events, or None when the payload matches no known shape.
+            Decoded wire events, or None when the payload matches no known shape.
         """
         try:
-            return [msgspec.json.decode(text, type=FeedEvent)]
+            return [msgspec.json.decode(text, type=WireEvent)]
         except msgspec.DecodeError:
             pass
         try:
-            return msgspec.json.decode(text, type=list[FeedEvent])
+            return msgspec.json.decode(text, type=list[WireEvent])
         except msgspec.DecodeError:
             return None
 
     def _log_event(self, event: FeedEvent) -> None:
-        """Log a decoded feed event.
+        """Log a decoded feed event with its transport stamps.
 
         Args:
-            event: Decoded book snapshot or price change event.
+            event: Stamped book snapshot or price change event.
         """
+        stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
         if isinstance(event, BookEvent):
             logger.info(
-                "book asset={} ts={} bids={} asks={}",
+                "book {} asset={} ts={} bids={} asks={}",
+                stamp,
                 event.asset_id,
                 event.timestamp,
                 len(event.bids),
@@ -170,4 +231,4 @@ class ClobMarketFeed:
                 f"{change.asset_id[:8]} {change.side} {change.price} {change.size}"
                 for change in event.price_changes
             )
-            logger.info("price_change ts={} {}", event.timestamp, changes)
+            logger.info("price_change {} ts={} {}", stamp, event.timestamp, changes)
