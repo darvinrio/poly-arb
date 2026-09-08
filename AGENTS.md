@@ -55,8 +55,8 @@
 
 ### Code quality
 
-- Follow ruff lint and format rules; the project is formatted with
-  `ruff format`.
+- Follow ruff lint and format rules; the project is formatted with `ruff format`.
+- Use `f`-string
 - After completing any task, run the full checklist below.
 
 #### Verification checklist
