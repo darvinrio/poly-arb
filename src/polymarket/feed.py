@@ -1,6 +1,7 @@
 """Polymarket CLOB market websocket feed client."""
 
 import asyncio
+import time
 from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Final
@@ -8,6 +9,7 @@ from typing import Final
 import msgspec
 from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import WebSocketException
 
 from src.polymarket.models import (
     BookEvent,
@@ -19,6 +21,10 @@ from src.polymarket.models import (
 
 WS_URL: Final = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 PING_INTERVAL_S: Final = 10.0
+RECONNECT_START_S: Final = 1.0
+RECONNECT_MAX_S: Final = 30.0
+RECONNECT_MULTIPLIER: Final = 2.0
+STABLE_CONNECTION_S: Final = 60.0
 
 
 class ClobMarketFeed:
@@ -43,18 +49,33 @@ class ClobMarketFeed:
         self._on_event = on_event
 
     async def run(self) -> None:
-        """Connect, subscribe and stream events until cancelled or closed."""
-        async with connect(WS_URL) as ws:
-            logger.info("connected to {}", WS_URL)
-            await self._subscribe(ws)
-            pinger = asyncio.create_task(self._ping_loop(ws))
+        """Connect, subscribe and stream events until cancelled, reconnecting with backoff.
+
+        On any websocket or OS-level failure the feed waits out an exponential
+        backoff (reset after a stable connection) and resubscribes; the fresh
+        book snapshots on reconnect rebuild the book state.
+        """
+        backoff = RECONNECT_START_S
+        while True:
+            connected_at = time.monotonic()
             try:
-                await self._stream(ws)
-            finally:
-                pinger.cancel()
-                with suppress(asyncio.CancelledError):
-                    await pinger
-        logger.warning("feed closed")
+                async with connect(WS_URL) as ws:
+                    logger.info("connected to {}", WS_URL)
+                    await self._subscribe(ws)
+                    pinger = asyncio.create_task(self._ping_loop(ws))
+                    try:
+                        await self._stream(ws)
+                    finally:
+                        pinger.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await pinger
+            except (WebSocketException, OSError) as exc:
+                logger.warning("disconnected: {}", exc)
+            if time.monotonic() - connected_at >= STABLE_CONNECTION_S:
+                backoff = RECONNECT_START_S
+            logger.warning("reconnecting in {}s", backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * RECONNECT_MULTIPLIER, RECONNECT_MAX_S)
 
     async def _subscribe(self, ws: ClientConnection) -> None:
         """Send the market-channel subscription request."""
