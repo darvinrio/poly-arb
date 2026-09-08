@@ -1,7 +1,7 @@
 """Polymarket CLOB market websocket feed client."""
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from typing import Final
 
@@ -24,11 +24,15 @@ PING_INTERVAL_S: Final = 10.0
 class ClobMarketFeed:
     """Streams raw CLOB market channel events for the given assets."""
 
-    def __init__(self, asset_ids: Sequence[str]) -> None:
-        """Store the asset ids to subscribe to.
+    def __init__(
+        self, asset_ids: Sequence[str], on_event: Callable[[FeedEvent], None] | None = None
+    ) -> None:
+        """Store the asset ids to subscribe to and the optional event sink.
 
         Args:
             asset_ids: ERC-1155 token ids to stream order books for.
+            on_event: Callback invoked with each decoded feed event, or None
+                to only log raw events.
 
         Raises:
             ValueError: If no asset ids are given.
@@ -36,6 +40,7 @@ class ClobMarketFeed:
         if not asset_ids:
             raise ValueError("at least one asset id is required")
         self._asset_ids = list(asset_ids)
+        self._on_event = on_event
 
     async def run(self) -> None:
         """Connect, subscribe and stream events until cancelled or closed."""
@@ -85,6 +90,8 @@ class ClobMarketFeed:
             return
         for event in events:
             self._log_event(event)
+            if self._on_event is not None:
+                self._on_event(event)
 
     def _log_undecodable(self, text: str) -> None:
         """Log a message that matched no known shape.

@@ -53,6 +53,19 @@ class PriceChangeEvent(Struct, tag_field="event_type", tag="price_change"):
     price_changes: list[PriceChange]
 
 
+class ClobBook(Struct):
+    """Full order book state for one asset, published on the event bus after every update.
+
+    Bids are sorted by price descending, asks ascending, so index 0 is the
+    top of book on each side.
+    """
+
+    asset_id: str
+    bids: list[Level]
+    asks: list[Level]
+    timestamp_ms: int
+
+
 class IgnoredEvent(Struct):
     """Envelope matching any out-of-scope event type we intentionally ignore."""
 

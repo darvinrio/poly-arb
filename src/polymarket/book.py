@@ -1,0 +1,126 @@
+"""Order book state maintenance and ClobBook publishing for the Polymarket CLOB feed."""
+
+from decimal import Decimal
+
+from loguru import logger
+
+from src.event_stream.bus import EventBus
+from src.polymarket.models import BookEvent, ClobBook, FeedEvent, Level, PriceChangeEvent
+
+
+def _timestamp_ms(raw: str) -> int:
+    """Convert a feed timestamp string to epoch milliseconds.
+
+    Args:
+        raw: Feed timestamp, expected to be an integer string.
+
+    Returns:
+        Parsed epoch milliseconds, or 0 when the value is unparsable.
+    """
+    try:
+        return int(raw)
+    except ValueError:
+        logger.warning("unparsable timestamp: {}", raw[:50])
+        return 0
+
+
+def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[Level]:
+    """Render a level map as a sorted list of price/size pairs.
+
+    Args:
+        levels: Current size per price for one side of the book.
+        descending: Sort bids descending (True) or asks ascending (False).
+
+    Returns:
+        Sorted non-zero levels, best price first.
+    """
+    return [
+        Level(price=price, size=size)
+        for price, size in sorted(levels.items(), key=lambda item: item[0], reverse=descending)
+    ]
+
+
+class ClobBookService:
+    """Maintains per-asset book state from feed events and publishes full books to the bus."""
+
+    def __init__(self, asset_ids: list[str], bus: EventBus) -> None:
+        """Store subscribed assets and start with empty books.
+
+        Args:
+            asset_ids: ERC-1155 token ids whose books we maintain.
+            bus: Event bus to publish full ClobBook updates on.
+        """
+        self._asset_ids = frozenset(asset_ids)
+        self._bus = bus
+        self._bids: dict[str, dict[Decimal, Decimal]] = {asset: {} for asset in asset_ids}
+        self._asks: dict[str, dict[Decimal, Decimal]] = {asset: {} for asset in asset_ids}
+
+    def handle_event(self, event: FeedEvent) -> None:
+        """Apply a decoded feed event to the book state.
+
+        Args:
+            event: Decoded book snapshot or price change event.
+        """
+        if isinstance(event, BookEvent):
+            self._apply_book(event)
+        else:
+            self._apply_price_change(event)
+
+    def _apply_book(self, event: BookEvent) -> None:
+        """Replace the book for the snapshot's asset and publish it.
+
+        Args:
+            event: Full order book snapshot for one asset.
+        """
+        asset_id = event.asset_id
+        if asset_id not in self._asset_ids:
+            logger.debug("book snapshot for unsubscribed asset {}", asset_id[:16])
+            return
+        self._bids[asset_id] = {level.price: level.size for level in event.bids}
+        self._asks[asset_id] = {level.price: level.size for level in event.asks}
+        self._publish(asset_id, event.timestamp)
+
+    def _apply_price_change(self, event: PriceChangeEvent) -> None:
+        """Apply size changes to the affected assets' books and publish each once.
+
+        Args:
+            event: Price change event whose entries each set or remove one level.
+        """
+        touched: set[str] = set()
+        for change in event.price_changes:
+            asset_id = change.asset_id
+            if asset_id not in self._asset_ids:
+                continue
+            side = self._bids[asset_id] if change.side == "BUY" else self._asks[asset_id]
+            if change.size == 0:
+                side.pop(change.price, None)
+            else:
+                side[change.price] = change.size
+            touched.add(asset_id)
+        for asset_id in touched:
+            self._publish(asset_id, event.timestamp)
+
+    def _publish(self, asset_id: str, timestamp: str) -> None:
+        """Build, publish and log the full book for one asset.
+
+        Args:
+            asset_id: Asset whose book was just updated.
+            timestamp: Raw feed timestamp of the triggering event.
+        """
+        book = ClobBook(
+            asset_id=asset_id,
+            bids=_snapshot(self._bids[asset_id], descending=True),
+            asks=_snapshot(self._asks[asset_id], descending=False),
+            timestamp_ms=_timestamp_ms(timestamp),
+        )
+        self._bus.publish(book)
+        best_bid = book.bids[0] if book.bids else None
+        best_ask = book.asks[0] if book.asks else None
+        logger.info(
+            "clob_book asset={} bids={} asks={} best_bid={} best_ask={}",
+            asset_id[:16],
+            len(book.bids),
+            len(book.asks),
+            f"{best_bid.price}/{best_bid.size}" if best_bid else "-",
+            f"{best_ask.price}/{best_ask.size}" if best_ask else "-",
+        )
