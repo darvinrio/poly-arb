@@ -5,7 +5,13 @@ from decimal import Decimal
 from loguru import logger
 
 from src.event_stream.bus import EventBus
-from src.polymarket.models import BookEvent, ClobBook, FeedEvent, Level, PriceChangeEvent
+from src.polymarket.models import (
+    ClobBook,
+    FeedEvent,
+    Level,
+    StampedBookEvent,
+    StampedPriceChangeEvent,
+)
 
 
 def _timestamp_ms(raw: str) -> int:
@@ -56,21 +62,21 @@ class ClobBookService:
         self._asks: dict[str, dict[Decimal, Decimal]] = {asset: {} for asset in asset_ids}
 
     def handle_event(self, event: FeedEvent) -> None:
-        """Apply a decoded feed event to the book state.
+        """Apply a stamped feed event to the book state.
 
         Args:
-            event: Decoded book snapshot or price change event.
+            event: Stamped book snapshot or price change event.
         """
-        if isinstance(event, BookEvent):
+        if isinstance(event, StampedBookEvent):
             self._apply_book(event)
         else:
             self._apply_price_change(event)
 
-    def _apply_book(self, event: BookEvent) -> None:
+    def _apply_book(self, event: StampedBookEvent) -> None:
         """Replace the book for the snapshot's asset and publish it.
 
         Args:
-            event: Full order book snapshot for one asset.
+            event: Stamped full order book snapshot for one asset.
         """
         asset_id = event.asset_id
         if asset_id not in self._asset_ids:
@@ -78,13 +84,13 @@ class ClobBookService:
             return
         self._bids[asset_id] = {level.price: level.size for level in event.bids}
         self._asks[asset_id] = {level.price: level.size for level in event.asks}
-        self._publish(asset_id, event.timestamp)
+        self._publish(asset_id, event.timestamp, event)
 
-    def _apply_price_change(self, event: PriceChangeEvent) -> None:
+    def _apply_price_change(self, event: StampedPriceChangeEvent) -> None:
         """Apply size changes to the affected assets' books and publish each once.
 
         Args:
-            event: Price change event whose entries each set or remove one level.
+            event: Stamped price change event whose entries each set or remove one level.
         """
         touched: set[str] = set()
         for change in event.price_changes:
@@ -98,26 +104,35 @@ class ClobBookService:
                 side[change.price] = change.size
             touched.add(asset_id)
         for asset_id in touched:
-            self._publish(asset_id, event.timestamp)
+            self._publish(asset_id, event.timestamp, event)
 
-    def _publish(self, asset_id: str, timestamp: str) -> None:
+    def _publish(self, asset_id: str, timestamp: str, event: FeedEvent) -> None:
         """Build, publish and log the full book for one asset.
 
         Args:
             asset_id: Asset whose book was just updated.
             timestamp: Raw feed timestamp of the triggering event.
+            event: Triggering stamped event, whose transport stamps propagate
+                into the published book and its log line.
         """
         book = ClobBook(
             asset_id=asset_id,
             bids=_snapshot(self._bids[asset_id], descending=True),
             asks=_snapshot(self._asks[asset_id], descending=False),
             timestamp_ms=_timestamp_ms(timestamp),
+            conn_id=event.conn_id,
+            seq_id=event.seq_id,
+            received_ts_ms=event.received_ts_ms,
         )
         self._bus.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
         logger.info(
-            "clob_book asset={} bids={} asks={} best_bid={} best_ask={}",
+            "clob_book conn={} seq={} received_ts={} asset={} bids={} asks={} "
+            "best_bid={} best_ask={}",
+            event.conn_id,
+            event.seq_id,
+            event.received_ts_ms,
             asset_id[:16],
             len(book.bids),
             len(book.asks),

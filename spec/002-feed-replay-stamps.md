@@ -40,5 +40,5 @@ Stamp every decoded feed event and every published `ClobBook` with transport met
 ## TODO
 | # | Task | Verifiable end state (human criterion) | Commit |
 |---|---|---|---|
-| 1 | Models + feed stamping: stamped subclasses, wire/stamped unions, conn_id per connection, seq counter, arrival capture, feed log lines | `uv run python -m src.polymarket <asset_id>` raw feed logs show `conn=<8-hex> seq=<n> received_ts=<ms>`; seq increments from 0; network toggle → new conn, seq restarts at 0 | |
+| 1 | Models + feed stamping: stamped subclasses, wire/stamped unions, conn_id per connection, seq counter, arrival capture, feed log lines | `uv run python -m src.polymarket <asset_id>` raw feed logs show `conn=<8-hex> seq=<n> received_ts=<ms>`; seq increments from 0; network toggle → new conn, seq restarts at 0 | d5e9304e0d0ff6c0097eca711999d895e25878ed |
 | 2 | Book propagation: `ClobBook` gains required stamps, book service passes them through, `clob_book` log line shows them | `clob_book` logs show the same `conn=`/`seq=`/`received_ts=` as the triggering event; reconnect rebuilds book with fresh conn + seq 0 | |

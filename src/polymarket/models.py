@@ -81,13 +81,18 @@ class ClobBook(Struct):
     """Full order book state for one asset, published on the event bus after every update.
 
     Bids are sorted by price descending, asks ascending, so index 0 is the
-    top of book on each side.
+    top of book on each side. The transport stamps are copied from the
+    triggering feed event, so a multi-asset price change shares one stamp
+    across its published books.
     """
 
     asset_id: str
     bids: list[Level]
     asks: list[Level]
     timestamp_ms: int
+    conn_id: str
+    seq_id: int
+    received_ts_ms: int
 
 
 class IgnoredEvent(Struct):
