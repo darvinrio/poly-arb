@@ -100,6 +100,10 @@ dependencies = [
     { name = "loguru" },
     { name = "msgspec" },
     { name = "polars" },
+]
+
+[package.dev-dependencies]
+dev = [
     { name = "ruff" },
     { name = "ty" },
 ]
@@ -109,8 +113,12 @@ requires-dist = [
     { name = "loguru", specifier = ">=0.7.3" },
     { name = "msgspec", specifier = ">=0.21.1" },
     { name = "polars", specifier = ">=1.44.1" },
-    { name = "ruff", specifier = ">=0.16.6" },
-    { name = "ty", specifier = ">=0.0.78" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "ruff", specifier = ">=0.16.4" },
+    { name = "ty", specifier = ">=0.0.74" },
 ]
 
 [[package]]
