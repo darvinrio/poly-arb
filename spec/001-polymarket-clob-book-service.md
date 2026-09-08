@@ -32,4 +32,4 @@ Add a Polymarket service that connects to the public CLOB market websocket, main
 |---|---|---|---|
 | 1 | Feed client + wire models: connect, subscribe, PING keepalive, log raw `book`/`price_change` events | `uv run python -m src.polymarket <asset_id>` streams raw feed logs for >60s without dying | baae677 |
 | 2 | Book state + bus publishing: maintain book from snapshot→deltas→next snapshot, publish `ClobBook`, log top-of-book | Logs show top-of-book changing after each delta; levels appear/disappear correctly around a `book` snapshot | 56a2203 |
-| 3 | Resilience: reconnect with backoff + resubscribe, state rebuild via initial snapshot | Simulated disconnect (e.g. network toggle / server close) → service reconnects and book rebuilds from fresh `book` log | — |
+| 3 | Resilience: reconnect with backoff + resubscribe, state rebuild via initial snapshot | Simulated disconnect (e.g. network toggle / server close) → service reconnects and book rebuilds from fresh `book` log | 34fadf5 |
