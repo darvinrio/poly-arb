@@ -1,0 +1,62 @@
+"""Wire models for the Polymarket CLOB market channel."""
+
+from decimal import Decimal
+from typing import Literal
+
+from msgspec import Struct
+
+
+class SubscribeRequest(Struct):
+    """Subscription request for the CLOB market channel."""
+
+    assets_ids: list[str]
+    type: str = "market"
+
+
+class Level(Struct, frozen=True):
+    """A single order book price level."""
+
+    price: Decimal
+    size: Decimal
+
+
+class BookEvent(Struct, tag_field="event_type", tag="book"):
+    """Full order book snapshot for one asset."""
+
+    asset_id: str
+    timestamp: str
+    bids: list[Level]
+    asks: list[Level]
+    market: str | None = None
+    hash: str | None = None
+    best_bid: str | None = None
+    best_ask: str | None = None
+
+
+class PriceChange(Struct, frozen=True):
+    """A single aggregate size change at one price level of one asset."""
+
+    asset_id: str
+    price: Decimal
+    side: Literal["BUY", "SELL"]
+    size: Decimal
+    hash: str | None = None
+    best_bid: str | None = None
+    best_ask: str | None = None
+
+
+class PriceChangeEvent(Struct, tag_field="event_type", tag="price_change"):
+    """Aggregate size changes across one or more assets' order books."""
+
+    market: str
+    timestamp: str
+    price_changes: list[PriceChange]
+
+
+class IgnoredEvent(Struct):
+    """Envelope matching any out-of-scope event type we intentionally ignore."""
+
+    event_type: str
+
+
+FeedEvent = BookEvent | PriceChangeEvent

@@ -13,7 +13,7 @@ Add a Polymarket service that connects to the public CLOB market websocket, main
 - **Models** in `src/polymarket/models.py` (msgspec Structs): wire structs for subscription request, `book`, `price_change`; bus event `ClobBook` (bids/asks as sorted `(price, size)` Decimal pairs, bids desc / asks asc, `timestamp_ms` int)
 - **Book state**: per `asset_id`, bids/asks as `dict[Decimal, Decimal]`. On `book` → replace. On `price_change` → set new size, delete level when size == 0 (side from `BUY`/`SELL`)
 - **Publish**: after every applied update, publish full `ClobBook` to bus; service logs it via loguru (top few levels)
-- **Feed parsing**: typed `msgspec.json` decoding; handle plain-text `PONG`; accept both single-object and array-wrapped event payloads (docs show object; real feed may send arrays — verify at runtime)
+- **Feed parsing**: typed `msgspec.json` decoding; handle plain-text `PONG`; accept both single-object and array-wrapped event payloads (verified: `book` arrives array-wrapped, `event_type` is the last key). Verified `price_change` shape (flat, not nested `changes`): `{event_type: "price_change", market, timestamp, price_changes: [{asset_id, price, side, size, hash, best_bid, best_ask}]}` — each entry applies one level change; events cover **both tokens of the market**, so consumers must filter by subscribed `asset_id`. Observed `book` has no usable `best_bid`/`best_ask` (null) — compute top-of-book from levels. `last_trade_price` confirmed arriving on the same connection → decoded to an `IgnoredEvent` envelope, logged at debug; a failed `book`/`price_change` decode still warns
 - **Asset ids**: passed from `main` into the service; `__main__` takes them from `sys.argv`
 
 ## Key constants / config
