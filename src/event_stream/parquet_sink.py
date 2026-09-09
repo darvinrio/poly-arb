@@ -1,0 +1,339 @@
+"""Generic parquet sink: buffer bus events per partition and flush each to parquet files.
+
+The sink takes an unfiltered event stream and a list of msgspec event models —
+optionally as ``(Model, "label")`` pairs for the output folder — and derives
+everything per model from the type itself: polars schema, row builder, partition
+keys and output folder. Events are buffered per ``(model, venue, hour, asset)``
+partition and each partition flushes to parquet at ``flush_rows`` rows, with
+partials flushed on shutdown. Unknown stream types are dropped.
+"""
+
+import asyncio
+import re
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from datetime import UTC, datetime
+from pathlib import Path
+
+import msgspec
+import polars as pl
+from loguru import logger
+
+from src.event_stream.schema import polars_schema, row_builder
+
+DATA_DIR: Path = Path("data")
+"""Root directory for recorded parquet partitions."""
+
+DEFAULT_FLUSH_ROWS: int = 100_000
+"""Rows buffered per partition before rotation."""
+
+_ASSET_FIELDS: tuple[str, ...] = ("asset_id", "coin")
+"""Model field names consulted in order for the partition asset key."""
+
+_HOUR_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp")
+"""Model field names consulted in order for the partition hour; string ms or int ms."""
+
+_RECEIVED_FIELD: str = "received_ts_ms"
+"""Transport arrival stamp used as the hour fallback when the feed stamp is missing or 0."""
+
+_EPOCH_HOUR: str = "1970-01-01T00"
+"""Hour label for events with no usable timestamp at all."""
+
+type ModelSpec = type[msgspec.Struct] | tuple[type[msgspec.Struct], str]
+"""A model as plain ``Model`` or ``(Model, "label")`` for the output folder."""
+
+type _PartitionKey = tuple[type[msgspec.Struct], str | None, str, str]
+"""Buffer key: (model type, venue or None, UTC hour label, partition asset id)."""
+
+
+class _ModelConfig(msgspec.Struct, frozen=True):
+    """Derived per-model state: output folder, schema, row builder and field names."""
+
+    folder: str
+    """Output folder name under the data root."""
+    schema: dict[str, pl.DataType]
+    """Polars schema derived from the model's msgspec types."""
+    build_row: Callable[[msgspec.Struct], dict[str, object]]
+    """Recursive row builder walking an instance to a column dict."""
+    names: frozenset[str]
+    """Field names of the model, used for partition-key extraction."""
+
+
+_SNAKE_CASE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+
+
+def _default_folder(model: type[msgspec.Struct]) -> str:
+    """Snake-case the model class name for its output folder.
+
+    Args:
+        model: Model whose class name becomes the folder.
+
+    Returns:
+        snake_case form of the class name.
+    """
+    return _SNAKE_CASE.sub("_", model.__name__).lower()
+
+
+def _hour_label(ms: int) -> str:
+    """UTC floor-hour label for epoch milliseconds.
+
+    Args:
+        ms: Epoch milliseconds from the exchange or transport stamp.
+
+    Returns:
+        Hour label ``%Y-%m-%dT%H``, or the epoch hour when the value is out of range.
+    """
+    try:
+        return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H")
+    except (OSError, OverflowError, ValueError):
+        return _EPOCH_HOUR
+
+
+def _parse_ms(raw: str) -> int:
+    """Parse a millisecond timestamp string.
+
+    Args:
+        raw: Timestamp expected to be an integer string of epoch milliseconds.
+
+    Returns:
+        Parsed epoch milliseconds, or 0 when unparsable.
+    """
+    try:
+        return int(raw)
+    except ValueError:
+        logger.debug("unparsable timestamp for partitioning: {}", raw[:50])
+        return 0
+
+
+def _hour_ms(event: msgspec.Struct, names: frozenset[str]) -> int:
+    """Extract the partition hour in epoch milliseconds from an event.
+
+    Args:
+        event: Event instance whose fields carry the exchange timestamp.
+        names: Field names present on the event model.
+
+    Returns:
+        Epoch milliseconds from the first present hour field, falling back to
+        the transport ``received_ts_ms`` stamp, or 0 when nothing parses.
+    """
+    for name in _HOUR_FIELDS:
+        if name not in names:
+            continue
+        raw = getattr(event, name)
+        if isinstance(raw, int):
+            if raw:
+                return raw
+        elif isinstance(raw, str):
+            ms = _parse_ms(raw)
+            if ms:
+                return ms
+    if _RECEIVED_FIELD in names:
+        return int(getattr(event, _RECEIVED_FIELD, 0))
+    return 0
+
+
+def _asset_id(event: msgspec.Struct, names: frozenset[str]) -> str:
+    """Extract the partition asset key from an event.
+
+    Args:
+        event: Event instance whose fields carry the instrument identifier.
+        names: Field names present on the event model.
+
+    Returns:
+        The ``asset_id`` or ``coin`` field value, or an empty string when absent.
+    """
+    for name in _ASSET_FIELDS:
+        if name in names:
+            value = getattr(event, name)
+            return value if isinstance(value, str) else ""
+    return ""
+
+
+def _venue(event: msgspec.Struct) -> str | None:
+    """Extract the venue path segment from an event.
+
+    Args:
+        event: Event instance, which may carry a ``venue`` field.
+
+    Returns:
+        The venue value when present, else None (no venue path segment).
+    """
+    value = getattr(event, "venue", None)
+    return value if isinstance(value, str) else None
+
+
+def _write_parquet(
+    rows: list[dict[str, object]], schema: dict[str, pl.DataType], path: Path
+) -> None:
+    """Write buffered rows to a parquet file; runs in a worker thread.
+
+    Args:
+        rows: Column dicts matching the schema.
+        schema: Polars schema for the frame.
+        path: Destination parquet path.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pl.DataFrame(rows, schema=schema).write_parquet(path)
+
+
+class ParquetSink:
+    """Buffers stamped events per (model, venue, hour, asset) partition and flushes each to parquet.
+
+    The sink drains an unfiltered stream, routes events by exact type against its
+    model registry, buffers derived rows per partition and rotates each partition
+    to ``part-{n:06d}.parquet`` at ``flush_rows`` rows. Part numbers are seeded by
+    scanning the partition directory on first flush, so restarts never overwrite.
+    Writes run in a worker thread so the ws loop never blocks.
+    """
+
+    def __init__(
+        self,
+        stream: asyncio.Queue[object],
+        models: Sequence[ModelSpec],
+        out_dir: Path = DATA_DIR,
+        flush_rows: int = DEFAULT_FLUSH_ROWS,
+    ) -> None:
+        """Derive per-model state and start with empty buffers.
+
+        Args:
+            stream: Unfiltered event stream to drain (e.g. a bus subscriber queue).
+            models: Models to log, optionally as ``(Model, "label")`` for the folder;
+                the label defaults to the snake-cased class name.
+            out_dir: Root directory for recorded partitions.
+            flush_rows: Rows buffered per partition before rotation.
+        """
+        self._stream = stream
+        self._out_dir = out_dir
+        self._flush_rows = flush_rows
+        self._registry: dict[type, _ModelConfig] = {}
+        for spec in models:
+            model, folder = spec if isinstance(spec, tuple) else (spec, _default_folder(spec))
+            info = msgspec.inspect.type_info(model)
+            if not isinstance(info, msgspec.inspect.StructType):
+                raise TypeError(f"event model must be a msgspec Struct: {model}")
+            self._registry[model] = _ModelConfig(
+                folder=folder,
+                schema=polars_schema(model),
+                build_row=row_builder(model),
+                names=frozenset(f.name for f in info.fields),
+            )
+        self._buffers: dict[_PartitionKey, list[dict[str, object]]] = {}
+        self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
+        self._counters: dict[Path, int] = {}
+        self._pump_task: asyncio.Task[None] | None = None
+
+    def start(self) -> asyncio.Task[None]:
+        """Start the pump task draining the stream into partitions.
+
+        Returns:
+            The started pump task, to be stopped via shutdown.
+        """
+        self._pump_task = asyncio.create_task(self._pump(), name="parquet-sink")
+        return self._pump_task
+
+    async def shutdown(self) -> None:
+        """Cancel the pump, flush all partial partitions and await pending writes."""
+        if self._pump_task is not None:
+            self._pump_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._pump_task
+            self._pump_task = None
+        for key in list(self._buffers):
+            config = self._registry[key[0]]
+            await self._flush(key, config)
+        for task in list(self._pending.values()):
+            await task
+        self._pending.clear()
+        self._buffers.clear()
+
+    async def _pump(self) -> None:
+        """Drain the stream into the registry routing until cancelled."""
+        while True:
+            event = await self._stream.get()
+            flush = self._route(event)
+            if flush is not None:
+                key, config = flush
+                await self._flush(key, config)
+
+    def _route(self, event: object) -> tuple[_PartitionKey, _ModelConfig] | None:
+        """Buffer one event's derived row and request a flush at the rotation threshold.
+
+        Args:
+            event: A published event of any type.
+
+        Returns:
+            The partition to flush, or None when the event type is unregistered
+            or the partition is below the rotation threshold.
+        """
+        config = self._registry.get(type(event))
+        if config is None or not isinstance(event, msgspec.Struct):
+            return None
+        key: _PartitionKey = (
+            type(event),
+            _venue(event),
+            _hour_label(_hour_ms(event, config.names)),
+            _asset_id(event, config.names),
+        )
+        rows = self._buffers.setdefault(key, [])
+        rows.append(config.build_row(event))
+        if len(rows) >= self._flush_rows:
+            return key, config
+        return None
+
+    def _partition_dir(self, config: _ModelConfig, key: _PartitionKey) -> Path:
+        """Build the partition directory path for a buffer key.
+
+        Args:
+            config: Derived state of the model being flushed.
+            key: Buffer key carrying venue, hour and asset.
+
+        Returns:
+            Directory ``{out}/{folder}/[venue={v}/]hour={h}/asset_id={a}``.
+        """
+        _, venue, hour, asset = key
+        path = self._out_dir / config.folder
+        if venue is not None:
+            path /= f"venue={venue}"
+        return path / f"hour={hour}" / f"asset_id={asset}"
+
+    def _next_part(self, dir_path: Path) -> int:
+        """Return the next part number for a partition directory, seeded by existing files.
+
+        Args:
+            dir_path: Partition directory whose parquet files are scanned on first use.
+
+        Returns:
+            The next part number, continuing from any existing part files.
+        """
+        if dir_path not in self._counters:
+            existing = dir_path.glob("part-*.parquet") if dir_path.is_dir() else ()
+            numbers = [
+                int(p.stem.removeprefix("part-"))
+                for p in existing
+                if p.stem.removeprefix("part-").isdigit()
+            ]
+            self._counters[dir_path] = max(numbers, default=0) + 1
+        else:
+            self._counters[dir_path] += 1
+        return self._counters[dir_path]
+
+    async def _flush(self, key: _PartitionKey, config: _ModelConfig) -> None:
+        """Rotate one partition's buffer to a new parquet file in a worker thread.
+
+        Args:
+            key: Buffer key identifying the partition.
+            config: Derived state of the model being flushed.
+        """
+        rows = self._buffers.pop(key, None)
+        if not rows:
+            return
+        pending = self._pending.get(key)
+        if pending is not None:
+            await pending
+        dir_path = self._partition_dir(config, key)
+        path = dir_path / f"part-{self._next_part(dir_path):06d}.parquet"
+        self._pending[key] = asyncio.create_task(
+            asyncio.to_thread(_write_parquet, rows, config.schema, path),
+            name=f"parquet-write:{path}",
+        )
+        logger.info("flushed {} rows to {}", len(rows), path)
