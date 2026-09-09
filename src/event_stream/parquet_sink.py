@@ -13,7 +13,6 @@ unfiltered/replay/test queues.
 import asyncio
 import re
 from collections.abc import Callable, Sequence
-from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -232,24 +231,25 @@ class ParquetSink:
         self._buffers: dict[_PartitionKey, list[dict[str, object]]] = {}
         self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
         self._counters: dict[Path, int] = {}
-        self._pump_task: asyncio.Task[None] | None = None
 
-    def start(self) -> asyncio.Task[None]:
-        """Start the pump task draining the stream into partitions.
+    async def run(self) -> None:
+        """Drain the filtered bus queue into the registry routing until cancelled.
 
-        Returns:
-            The started pump task, to be stopped via shutdown.
+        Flushes a partition whenever its buffer reaches the rotation threshold.
         """
-        self._pump_task = asyncio.create_task(self._pump(), name="parquet-sink")
-        return self._pump_task
+        while True:
+            event = await self._queue.get()
+            flush = self._route(event)
+            if flush is not None:
+                key, config = flush
+                await self._flush(key, config)
 
     async def shutdown(self) -> None:
-        """Cancel the pump, flush all partial partitions and await pending writes."""
-        if self._pump_task is not None:
-            self._pump_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._pump_task
-            self._pump_task = None
+        """Flush all partial partitions and await pending writes; idempotent.
+
+        Called after the run task is cancelled, so no new events arrive; the
+        buffers hold every row that had not yet hit the rotation threshold.
+        """
         for key in list(self._buffers):
             config = self._registry[key[0]]
             await self._flush(key, config)
@@ -257,15 +257,6 @@ class ParquetSink:
             await task
         self._pending.clear()
         self._buffers.clear()
-
-    async def _pump(self) -> None:
-        """Drain the filtered bus queue into the registry routing until cancelled."""
-        while True:
-            event = await self._queue.get()
-            flush = self._route(event)
-            if flush is not None:
-                key, config = flush
-                await self._flush(key, config)
 
     def _route(self, event: object) -> tuple[_PartitionKey, _ModelConfig] | None:
         """Buffer one event's derived row and request a flush at the rotation threshold.

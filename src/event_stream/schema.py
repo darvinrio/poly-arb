@@ -15,8 +15,13 @@ import msgspec
 import msgspec.inspect as ins
 import polars as pl
 
-DECIMAL_DTYPE: pl.Decimal = pl.Decimal(10, 6)
-"""Polars dtype for every msgspec Decimal field; PM prices are cents, HIP-4 dollars."""
+DECIMAL_DTYPE: pl.Decimal = pl.Decimal(18, 6)
+"""Polars dtype for every msgspec Decimal field; sized for sizes, not just prices.
+
+Precision 18 keeps the parquet backing an INT64 and allows up to
+999,999,999,999.999999 — polymarket level sizes routinely exceed 10k, which
+silently nulls out under precision 10 (max 9,999.999999).
+"""
 
 _QUANTUM: Decimal = Decimal("0.000001")
 """Quantum matching DECIMAL_DTYPE's scale of 6dp."""

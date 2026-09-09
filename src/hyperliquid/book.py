@@ -93,14 +93,17 @@ class OutcomeBookService:
         self._primed: set[str] = set()
         self._conn_ids: dict[str, str] = {}
 
-    async def pump(self) -> None:
-        """Drain the bus queue of stamped feed events into handle_event.
+    async def run(self) -> None:
+        """Pump stamped feed events from the bus into book state until cancelled.
 
-        Runs until cancelled. The queue is type-filtered to stamped feed
-        events, so no other bus traffic reaches book state.
+        The queue is type-filtered to stamped feed events, so no other bus
+        traffic reaches book state.
         """
         while True:
             self.handle_event(await self._queue.get())
+
+    async def shutdown(self) -> None:
+        """No-op: the run task is cancelled by the runner and nothing else to release."""
 
     def handle_event(self, event: FeedEvent) -> None:
         """Apply a stamped feed event to the book state.

@@ -87,6 +87,9 @@ class ClobMarketFeed:
             await asyncio.sleep(backoff)
             backoff = min(backoff * RECONNECT_MULTIPLIER, RECONNECT_MAX_S)
 
+    async def shutdown(self) -> None:
+        """No-op: the websocket closes when the run task is cancelled."""
+
     async def _subscribe(self, ws: ClientConnection) -> None:
         """Send the market-channel subscription request."""
         await ws.send(msgspec.json.encode(SubscribeRequest(assets_ids=self._asset_ids)))
