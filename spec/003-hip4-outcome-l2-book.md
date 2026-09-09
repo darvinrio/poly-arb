@@ -41,6 +41,6 @@ Add a Hyperliquid service (`src/hyperliquid/`) mirroring the polymarket structur
 ## TODO
 | # | Task | Verifiable end state (human criterion) | Commit |
 |---|---|---|---|
-| 1 | Wire models + `L2Feed`: dual subscribe, ping keepalive, tagged-union decode, stamping, raw event logs | `uv run python -m src.hyperliquid 19251` streams raw `l2` snapshot → deltas + `l2Book` snapshot logs (conn/seq/received_ts stamps) for >60s without dying | — |
+| 1 | Wire models + `L2Feed`: dual subscribe, ping keepalive, tagged-union decode, stamping, raw event logs | `uv run python -m src.hyperliquid 19251` streams raw `l2` snapshot → deltas + `l2Book` snapshot logs (conn/seq/received_ts stamps) for >60s without dying | 3680c74 |
 | 2 | Book state + drift prevention: apply snapshot/deltas (removals-then-upserts), l2Book replace with drift-diff warn, publish `OutcomeBook`, top-of-book logs | Logs show top-of-book change per delta; out-of-range removal warn (if seen live); no drift warnings during a quiet 5-min run → parser agrees with exchange snapshots | — |
 | 3 | Resilience: reconnect with backoff + resubscribe, state rebuild via fresh snapshot | Network toggle → reconnects, new conn_id, seq restarts 0, book rebuilds from fresh snapshot log | — |

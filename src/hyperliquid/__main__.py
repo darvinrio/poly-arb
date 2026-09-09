@@ -1,10 +1,12 @@
-"""Entry point: stream Hyperliquid HIP-4 outcome L2 books for the given outcome encodings."""
+"""Entry point: maintain and publish HIP-4 outcome books for the given outcome encodings."""
 
 import asyncio
 import sys
 
 from loguru import logger
 
+from src.event_stream.bus import EventBus
+from src.hyperliquid.book import OutcomeBookService
 from src.hyperliquid.feed import L2Feed
 
 USAGE = "usage: uv run python -m src.hyperliquid <outcome_encoding> [<outcome_encoding> ...]"
@@ -34,7 +36,7 @@ def _normalize_coin(arg: str) -> str:
 
 
 def main(argv: list[str]) -> None:
-    """Stream the HIP-4 outcome L2 feed for the given encodings.
+    """Stream the HIP-4 outcome feed, maintain books and publish them to the bus.
 
     Args:
         argv: Outcome encodings to subscribe to (usually sys.argv[1:]).
@@ -50,7 +52,9 @@ def main(argv: list[str]) -> None:
     except ValueError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
-    feed = L2Feed(coins)
+    bus = EventBus()
+    service = OutcomeBookService(coins, bus)
+    feed = L2Feed(coins, on_event=service.handle_event)
     try:
         asyncio.run(feed.run())
     except KeyboardInterrupt:
