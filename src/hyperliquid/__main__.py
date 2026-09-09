@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from contextlib import suppress
 
 from loguru import logger
 
@@ -35,6 +36,22 @@ def _normalize_coin(arg: str) -> str:
     return f"#{encoding}"
 
 
+async def _run(feed: L2Feed, service: OutcomeBookService) -> None:
+    """Run the feed while the book service pumps stamped events off the bus.
+
+    Args:
+        feed: L2 feed that publishes stamped events to the bus.
+        service: Book service subscribed to stamped feed events on the bus.
+    """
+    pump = asyncio.create_task(service.pump())
+    try:
+        await feed.run()
+    finally:
+        pump.cancel()
+        with suppress(asyncio.CancelledError):
+            await pump
+
+
 def main(argv: list[str]) -> None:
     """Stream the HIP-4 outcome feed, maintain books and publish them to the bus.
 
@@ -54,9 +71,9 @@ def main(argv: list[str]) -> None:
         raise SystemExit(1) from None
     bus = EventBus()
     service = OutcomeBookService(coins, bus)
-    feed = L2Feed(coins, on_event=service.handle_event)
+    feed = L2Feed(coins, on_event=bus.publish)
     try:
-        asyncio.run(feed.run())
+        asyncio.run(_run(feed, service))
     except KeyboardInterrupt:
         logger.info("stopped by user")
 

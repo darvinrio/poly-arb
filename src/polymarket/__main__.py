@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from contextlib import suppress
 
 from loguru import logger
 
@@ -10,6 +11,22 @@ from src.polymarket.book import ClobBookService
 from src.polymarket.feed import ClobMarketFeed
 
 USAGE = "usage: uv run python -m src.polymarket <asset_id> [<asset_id> ...]"
+
+
+async def _run(feed: ClobMarketFeed, service: ClobBookService) -> None:
+    """Run the feed while the book service pumps stamped events off the bus.
+
+    Args:
+        feed: Market feed that publishes stamped events to the bus.
+        service: Book service subscribed to stamped feed events on the bus.
+    """
+    pump = asyncio.create_task(service.pump())
+    try:
+        await feed.run()
+    finally:
+        pump.cancel()
+        with suppress(asyncio.CancelledError):
+            await pump
 
 
 def main(argv: list[str]) -> None:
@@ -26,9 +43,9 @@ def main(argv: list[str]) -> None:
         raise SystemExit(1)
     bus = EventBus()
     service = ClobBookService(argv, bus)
-    feed = ClobMarketFeed(argv, on_event=service.handle_event)
+    feed = ClobMarketFeed(argv, on_event=bus.publish)
     try:
-        asyncio.run(feed.run())
+        asyncio.run(_run(feed, service))
     except KeyboardInterrupt:
         logger.info("stopped by user")
 

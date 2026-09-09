@@ -1,5 +1,6 @@
 """Order book state maintenance, drift prevention and Book publishing for the HIP-4 feed."""
 
+import asyncio
 from decimal import Decimal
 
 from loguru import logger
@@ -74,19 +75,32 @@ class OutcomeBookService:
     """Maintains per-coin book state from feed events and publishes full books to the bus."""
 
     def __init__(self, coins: list[str], bus: EventBus) -> None:
-        """Store subscribed coins and start with empty books.
+        """Store subscribed coins, subscribe to stamped feed events and start with empty books.
 
         Args:
             coins: Outcome coins in encoded form (e.g. ``#19251``) whose books
                 we maintain.
-            bus: Event bus to publish full Book updates on.
+            bus: Event bus carrying stamped feed events; this service subscribes
+                to its own feed-event queue and publishes full Book updates back.
         """
         self._coins = frozenset(coins)
         self._bus = bus
+        self._queue: asyncio.Queue[FeedEvent] = bus.subscribe(
+            {StampedL2Snapshot, StampedL2Update, StampedL2BookSnapshot}
+        )
         self._bids: dict[str, dict[Decimal, Decimal]] = {coin: {} for coin in coins}
         self._asks: dict[str, dict[Decimal, Decimal]] = {coin: {} for coin in coins}
         self._primed: set[str] = set()
         self._conn_ids: dict[str, str] = {}
+
+    async def pump(self) -> None:
+        """Drain the bus queue of stamped feed events into handle_event.
+
+        Runs until cancelled. The queue is type-filtered to stamped feed
+        events, so no other bus traffic reaches book state.
+        """
+        while True:
+            self.handle_event(await self._queue.get())
 
     def handle_event(self, event: FeedEvent) -> None:
         """Apply a stamped feed event to the book state.
