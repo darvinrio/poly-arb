@@ -87,13 +87,22 @@ class OutcomeBookService:
         self._bids: dict[str, dict[Decimal, Decimal]] = {coin: {} for coin in coins}
         self._asks: dict[str, dict[Decimal, Decimal]] = {coin: {} for coin in coins}
         self._primed: set[str] = set()
+        self._conn_ids: dict[str, str] = {}
 
     def handle_event(self, event: FeedEvent) -> None:
         """Apply a stamped feed event to the book state.
 
         Args:
             event: Stamped l2 snapshot, l2 delta or l2Book snapshot.
+
+        The first event for a coin on a new connection (startup or reconnect)
+        unprimes the coin: its state still reflects the previous connection,
+        so the fresh snapshot that follows only primes instead of being
+        drift-compared against stale levels.
         """
+        if self._conn_ids.get(event.coin) != event.conn_id:
+            self._conn_ids[event.coin] = event.conn_id
+            self._primed.discard(event.coin)
         if isinstance(event, StampedL2Update):
             self._apply_delta(event)
         else:
