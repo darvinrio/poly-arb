@@ -1,0 +1,329 @@
+"""Hyperliquid HIP-4 outcome L2 websocket feed client."""
+
+import asyncio
+import time
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from typing import Final
+from uuid import uuid4
+
+import msgspec
+from loguru import logger
+from websockets.asyncio.client import ClientConnection, connect
+from websockets.exceptions import WebSocketException
+
+from src.hyperliquid.models import (
+    FeedEvent,
+    IgnoredEnvelope,
+    L2BookEvent,
+    L2BookSnapshot,
+    L2BookSubscribeRequest,
+    L2Snapshot,
+    L2SubscribeRequest,
+    L2Update,
+    PingRequest,
+    PongEvent,
+    StampedL2BookSnapshot,
+    StampedL2Snapshot,
+    StampedL2Update,
+    SubscribeMessage,
+    SubscriptionResponseEvent,
+    WireEnvelope,
+    WireEvent,
+)
+
+WS_URL: Final = "wss://api.hyperliquid.xyz/ws"
+PING_INTERVAL_S: Final = 30.0
+RECONNECT_START_S: Final = 2.0
+RECONNECT_MAX_S: Final = 30.0
+RECONNECT_MULTIPLIER: Final = 2.0
+STABLE_CONNECTION_S: Final = 60.0
+
+
+def _encode_text(message: object) -> str:
+    """Encode a message to JSON text, not bytes.
+
+    Args:
+        message: The msgspec Struct to encode.
+
+    Returns:
+        JSON text. The Hyperliquid server rejects binary websocket frames, so
+        msgspec's bytes output must be decoded to a str before sending.
+    """
+    return msgspec.json.encode(message).decode("utf-8")
+
+
+class L2Feed:
+    """Streams raw HIP-4 l2 and l2Book channel events for the given outcome coins."""
+
+    def __init__(
+        self, coins: Sequence[str], on_event: Callable[[FeedEvent], None] | None = None
+    ) -> None:
+        """Store the outcome coins to subscribe to and the optional event sink.
+
+        Args:
+            coins: Outcome coins in encoded form (e.g. ``#19251``) to stream books for.
+            on_event: Callback invoked with each decoded feed event, or None
+                to only log raw events.
+
+        Raises:
+            ValueError: If no coins are given.
+        """
+        if not coins:
+            raise ValueError("at least one outcome coin is required")
+        self._coins = list(coins)
+        self._on_event = on_event
+        self._conn_id = ""
+        self._seq_id = 0
+
+    async def run(self) -> None:
+        """Connect, subscribe and stream events until cancelled, reconnecting with backoff.
+
+        On any websocket or OS-level failure the feed waits out an exponential
+        backoff (reset after a stable connection) and resubscribes; the fresh
+        l2 snapshot on reconnect rebuilds the book state. Each successful
+        connection gets a fresh ``conn_id`` and restarts the ``seq_id`` counter
+        at 0, so stamped events identify the connection they arrived on.
+        """
+        backoff = RECONNECT_START_S
+        while True:
+            connected_at = time.monotonic()
+            try:
+                async with connect(WS_URL) as ws:
+                    self._conn_id = uuid4().hex[:8]
+                    self._seq_id = 0
+                    logger.info("connected to {} conn={}", WS_URL, self._conn_id)
+                    await self._subscribe(ws)
+                    pinger = asyncio.create_task(self._ping_loop(ws))
+                    try:
+                        await self._stream(ws)
+                    finally:
+                        pinger.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await pinger
+            except (WebSocketException, OSError) as exc:
+                logger.warning("disconnected: {}", exc)
+            if time.monotonic() - connected_at >= STABLE_CONNECTION_S:
+                backoff = RECONNECT_START_S
+            logger.warning("reconnecting in {}s", backoff)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * RECONNECT_MULTIPLIER, RECONNECT_MAX_S)
+
+    async def _subscribe(self, ws: ClientConnection) -> None:
+        """Send the l2 delta and l2Book snapshot subscriptions for every coin.
+
+        Args:
+            ws: The websocket connection to subscribe on.
+        """
+        for coin in self._coins:
+            await ws.send(_encode_text(SubscribeMessage(subscription=L2SubscribeRequest(c=coin))))
+            await ws.send(
+                _encode_text(SubscribeMessage(subscription=L2BookSubscribeRequest(coin=coin)))
+            )
+        logger.info(
+            "subscribed l2+l2Book for {} coin(s): {}", len(self._coins), ", ".join(self._coins)
+        )
+
+    async def _ping_loop(self, ws: ClientConnection) -> None:
+        """Send an application-level ping every interval to keep the connection alive.
+
+        Args:
+            ws: The websocket connection to ping.
+        """
+        while True:
+            await asyncio.sleep(PING_INTERVAL_S)
+            await ws.send(_encode_text(PingRequest()))
+
+    async def _stream(self, ws: ClientConnection) -> None:
+        """Decode and log every incoming feed message.
+
+        Args:
+            ws: The websocket connection to read from.
+
+        The arrival timestamp is captured here, as close to the websocket read
+        as possible and before any decoding, so it reflects transport latency.
+        """
+        async for raw in ws:
+            received_ts_ms = time.time_ns() // 1_000_000
+            self._handle(raw, received_ts_ms)
+
+    def _handle(self, raw: str | bytes, received_ts_ms: int) -> None:
+        """Decode one feed message, stamp its events and log/dispatch them.
+
+        Args:
+            raw: Raw websocket payload, a single JSON object.
+            received_ts_ms: Arrival timestamp in epoch milliseconds, captured at
+                websocket read.
+
+        Pongs and subscription acks consume no sequence numbers; each decoded
+        event takes the next ``seq_id`` in order.
+        """
+        text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+        envelope = self._decode(text)
+        if envelope is None:
+            self._log_undecodable(text)
+            return
+        event = self._unwrap(envelope, text)
+        if event is None:
+            return
+        stamped = self._stamp(event, self._seq_id, received_ts_ms)
+        self._seq_id += 1
+        self._log_event(stamped)
+        if self._on_event is not None:
+            self._on_event(stamped)
+
+    def _decode(self, text: str) -> WireEnvelope | None:
+        """Decode a payload into a channel-tagged envelope.
+
+        Args:
+            text: Raw JSON text.
+
+        Returns:
+            The decoded envelope, or None when the payload matches no known shape.
+        """
+        try:
+            return msgspec.json.decode(text, type=WireEnvelope)
+        except msgspec.DecodeError:
+            return None
+
+    def _unwrap(self, envelope: WireEnvelope, text: str) -> WireEvent | None:
+        """Convert a decoded envelope into a stampable wire event.
+
+        Args:
+            envelope: Decoded channel-tagged envelope.
+            text: Raw JSON text, used for warning messages.
+
+        Returns:
+            The unwrapped wire event, or None for control messages (pong, ack)
+            and malformed l2 payloads, which consume no sequence number.
+        """
+        if isinstance(envelope, PongEvent):
+            logger.debug("pong")
+            return None
+        if isinstance(envelope, SubscriptionResponseEvent):
+            logger.debug("subscription ack: {}", text[:120])
+            return None
+        if isinstance(envelope, L2BookEvent):
+            return L2BookSnapshot(
+                coin=envelope.data.coin,
+                time=envelope.data.time,
+                bids=envelope.data.levels[0],
+                asks=envelope.data.levels[1],
+            )
+        snapshot = envelope.data.s
+        delta = envelope.data.u
+        if snapshot is not None and delta is not None:
+            logger.warning("l2 message with both snapshot and delta: {}", text[:200])
+            return None
+        if snapshot is not None:
+            return L2Snapshot(
+                coin=snapshot.coin,
+                time=snapshot.time,
+                bids=snapshot.levels[0],
+                asks=snapshot.levels[1],
+            )
+        if delta is not None:
+            return L2Update(coin=delta.c, time=delta.t, upserts=delta.l, removals=delta.r)
+        logger.warning("l2 message with neither snapshot nor delta: {}", text[:200])
+        return None
+
+    def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> FeedEvent:
+        """Copy a wire event into its stamped subclass with transport metadata.
+
+        Args:
+            event: Unwrapped wire event, a pure exchange payload.
+            seq_id: Per-connection sequence number of this event.
+            received_ts_ms: Arrival timestamp in epoch milliseconds.
+
+        Returns:
+            The stamped event ready for logging and downstream dispatch.
+        """
+        if isinstance(event, L2Snapshot):
+            return StampedL2Snapshot(
+                coin=event.coin,
+                time=event.time,
+                bids=event.bids,
+                asks=event.asks,
+                conn_id=self._conn_id,
+                seq_id=seq_id,
+                received_ts_ms=received_ts_ms,
+            )
+        if isinstance(event, L2Update):
+            return StampedL2Update(
+                coin=event.coin,
+                time=event.time,
+                upserts=event.upserts,
+                removals=event.removals,
+                conn_id=self._conn_id,
+                seq_id=seq_id,
+                received_ts_ms=received_ts_ms,
+            )
+        return StampedL2BookSnapshot(
+            coin=event.coin,
+            time=event.time,
+            bids=event.bids,
+            asks=event.asks,
+            conn_id=self._conn_id,
+            seq_id=seq_id,
+            received_ts_ms=received_ts_ms,
+        )
+
+    def _log_undecodable(self, text: str) -> None:
+        """Log a message that matched no known shape.
+
+        Out-of-scope channels (e.g. trades) are ignored at debug level; a failed
+        l2/l2Book decode or a server error is a real problem and warns.
+
+        Args:
+            text: Raw JSON text of the message.
+        """
+        try:
+            ignored = msgspec.json.decode(text, type=IgnoredEnvelope)
+        except msgspec.DecodeError:
+            logger.warning("undecodable message: {}", text[:200])
+            return
+        if ignored.channel in {"l2", "l2Book", "error"}:
+            logger.warning("failed to decode {} message: {}", ignored.channel, text[:200])
+        else:
+            logger.debug("ignoring {} message", ignored.channel)
+
+    def _log_event(self, event: FeedEvent) -> None:
+        """Log a decoded feed event with its transport stamps.
+
+        Args:
+            event: Stamped l2 snapshot, l2 delta or l2Book snapshot.
+        """
+        stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
+        if isinstance(event, StampedL2Snapshot):
+            logger.info(
+                "l2_snapshot {} coin={} ts={} bids={} asks={}",
+                stamp,
+                event.coin,
+                event.time,
+                len(event.bids),
+                len(event.asks),
+            )
+        elif isinstance(event, StampedL2Update):
+            upserts = ", ".join(f"{op.p}/{op.s}" for side in event.upserts for op in side)
+            removals = ", ".join(str(index) for side in event.removals for index in side)
+            logger.info(
+                "l2_update {} coin={} ts={} up_b={} up_a={} rem_b={} rem_a={} up=[{}] rem=[{}]",
+                stamp,
+                event.coin,
+                event.time,
+                len(event.upserts[0]),
+                len(event.upserts[1]),
+                len(event.removals[0]),
+                len(event.removals[1]),
+                upserts,
+                removals,
+            )
+        else:
+            logger.info(
+                "l2_book {} coin={} ts={} bids={} asks={}",
+                stamp,
+                event.coin,
+                event.time,
+                len(event.bids),
+                len(event.asks),
+            )
