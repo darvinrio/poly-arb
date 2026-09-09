@@ -1,11 +1,13 @@
 """Generic parquet sink: buffer bus events per partition and flush each to parquet files.
 
-The sink takes an unfiltered event stream and a list of msgspec event models —
-optionally as ``(Model, "label")`` pairs for the output folder — and derives
-everything per model from the type itself: polars schema, row builder, partition
-keys and output folder. Events are buffered per ``(model, venue, hour, asset)``
-partition and each partition flushes to parquet at ``flush_rows`` rows, with
-partials flushed on shutdown. Unknown stream types are dropped.
+The sink takes an event bus and a list of msgspec event models — optionally as
+``(Model, "label")`` pairs for the output folder — and derives everything per
+model from the type itself: polars schema, row builder, partition keys and
+output folder. It subscribes to the bus with a type filter derived from the
+same model list, buffers rows per ``(model, venue, hour, asset)`` partition and
+each partition flushes to parquet at ``flush_rows`` rows, with partials flushed
+on shutdown. The registry drop on unknown types stays as a safety net for
+unfiltered/replay/test queues.
 """
 
 import asyncio
@@ -19,6 +21,7 @@ import msgspec
 import polars as pl
 from loguru import logger
 
+from src.event_stream.bus import EventBus
 from src.event_stream.schema import polars_schema, row_builder
 
 DATA_DIR: Path = Path("data")
@@ -179,7 +182,7 @@ def _write_parquet(
 class ParquetSink:
     """Buffers stamped events per (model, venue, hour, asset) partition and flushes each to parquet.
 
-    The sink drains an unfiltered stream, routes events by exact type against its
+    The sink subscribes to the bus with an exact-type filter derived from its
     model registry, buffers derived rows per partition and rotates each partition
     to ``part-{n:06d}.parquet`` at ``flush_rows`` rows. Part numbers are seeded by
     scanning the partition directory on first flush, so restarts never overwrite.
@@ -188,24 +191,26 @@ class ParquetSink:
 
     def __init__(
         self,
-        stream: asyncio.Queue[object],
+        bus: EventBus,
         models: Sequence[ModelSpec],
         out_dir: Path = DATA_DIR,
         flush_rows: int = DEFAULT_FLUSH_ROWS,
     ) -> None:
-        """Derive per-model state and start with empty buffers.
+        """Derive per-model state and subscribe to the bus, filtered to the models.
 
         Args:
-            stream: Unfiltered event stream to drain (e.g. a bus subscriber queue).
+            bus: Event bus to subscribe to; the subscription filter is derived
+                from ``models``, which stays the single control of what is logged.
             models: Models to log, optionally as ``(Model, "label")`` for the folder;
                 the label defaults to the snake-cased class name.
             out_dir: Root directory for recorded partitions.
             flush_rows: Rows buffered per partition before rotation.
         """
-        self._stream = stream
+        self._bus = bus
         self._out_dir = out_dir
         self._flush_rows = flush_rows
         self._registry: dict[type, _ModelConfig] = {}
+        model_types: set[type[msgspec.Struct]] = set()
         for spec in models:
             model, folder = spec if isinstance(spec, tuple) else (spec, _default_folder(spec))
             info = msgspec.inspect.type_info(model)
@@ -217,6 +222,13 @@ class ParquetSink:
                 build_row=row_builder(model),
                 names=frozenset(f.name for f in info.fields),
             )
+            model_types.add(model)
+        self._queue: asyncio.Queue[msgspec.Struct] = bus.subscribe(model_types)
+        logger.info(
+            "parquet sink subscribed to bus, filtered to {} model types: {}",
+            len(model_types),
+            ", ".join(sorted(t.__name__ for t in model_types)),
+        )
         self._buffers: dict[_PartitionKey, list[dict[str, object]]] = {}
         self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
         self._counters: dict[Path, int] = {}
@@ -247,9 +259,9 @@ class ParquetSink:
         self._buffers.clear()
 
     async def _pump(self) -> None:
-        """Drain the stream into the registry routing until cancelled."""
+        """Drain the filtered bus queue into the registry routing until cancelled."""
         while True:
-            event = await self._stream.get()
+            event = await self._queue.get()
             flush = self._route(event)
             if flush is not None:
                 key, config = flush
@@ -263,7 +275,8 @@ class ParquetSink:
 
         Returns:
             The partition to flush, or None when the event type is unregistered
-            or the partition is below the rotation threshold.
+            (safety net for unfiltered/replay/test queues; the bus subscription
+            is already type-filtered) or the partition is below the threshold.
         """
         config = self._registry.get(type(event))
         if config is None or not isinstance(event, msgspec.Struct):

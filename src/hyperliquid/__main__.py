@@ -94,7 +94,7 @@ def main(argv: list[str]) -> None:
     service = OutcomeBookService(coins, bus)
     feed = L2Feed(coins, on_event=bus.publish)
     sink = ParquetSink(
-        bus.subscribe(),
+        bus,
         [
             (StampedL2Snapshot, "hyperliquid_l2_snapshot"),
             (StampedL2Update, "hyperliquid_l2_update"),

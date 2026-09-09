@@ -62,7 +62,7 @@ def main(argv: list[str]) -> None:
     service = ClobBookService(args.assets, bus)
     feed = ClobMarketFeed(args.assets, on_event=bus.publish)
     sink = ParquetSink(
-        bus.subscribe(),
+        bus,
         [
             (StampedBookEvent, "polymarket_book"),
             (StampedPriceChangeEvent, "polymarket_price_change"),
