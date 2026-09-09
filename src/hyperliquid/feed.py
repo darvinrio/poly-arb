@@ -103,6 +103,8 @@ class L2Feed:
                             await pinger
             except (WebSocketException, OSError) as exc:
                 logger.warning("disconnected: {}", exc)
+            else:
+                logger.warning("connection closed cleanly")
             if time.monotonic() - connected_at >= STABLE_CONNECTION_S:
                 backoff = RECONNECT_START_S
             logger.warning("reconnecting in {}s", backoff)
