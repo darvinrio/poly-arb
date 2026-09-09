@@ -190,29 +190,5 @@ class StampedL2BookSnapshot(L2BookSnapshot, kw_only=True):
     received_ts_ms: int
 
 
-class Level(Struct, frozen=True):
-    """A single order book price level."""
-
-    price: Decimal
-    size: Decimal
-
-
-class OutcomeBook(Struct):
-    """Full order book state for one outcome coin, published on the event bus after every update.
-
-    Bids are sorted by price descending, asks ascending, so index 0 is the
-    top of book on each side. The transport stamps are copied from the
-    triggering feed event.
-    """
-
-    coin: str
-    bids: list[Level]
-    asks: list[Level]
-    timestamp_ms: int
-    conn_id: str
-    seq_id: int
-    received_ts_ms: int
-
-
 WireEvent = L2Snapshot | L2Update | L2BookSnapshot
 FeedEvent = StampedL2Snapshot | StampedL2Update | StampedL2BookSnapshot

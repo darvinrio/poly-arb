@@ -1,14 +1,13 @@
-"""Order book state maintenance and ClobBook publishing for the Polymarket CLOB feed."""
+"""Order book state maintenance and Book publishing for the Polymarket CLOB feed."""
 
 from decimal import Decimal
 
 from loguru import logger
 
+from src.common.models import POLYMARKET, Book, BookLevel
 from src.event_stream.bus import EventBus
 from src.polymarket.models import (
-    ClobBook,
     FeedEvent,
-    Level,
     StampedBookEvent,
     StampedPriceChangeEvent,
 )
@@ -30,7 +29,7 @@ def _timestamp_ms(raw: str) -> int:
         return 0
 
 
-def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[Level]:
+def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLevel]:
     """Render a level map as a sorted list of price/size pairs.
 
     Args:
@@ -41,7 +40,7 @@ def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[Level]:
         Sorted non-zero levels, best price first.
     """
     return [
-        Level(price=price, size=size)
+        BookLevel(price=price, size=size)
         for price, size in sorted(levels.items(), key=lambda item: item[0], reverse=descending)
     ]
 
@@ -54,7 +53,7 @@ class ClobBookService:
 
         Args:
             asset_ids: ERC-1155 token ids whose books we maintain.
-            bus: Event bus to publish full ClobBook updates on.
+            bus: Event bus to publish full Book updates on.
         """
         self._asset_ids = frozenset(asset_ids)
         self._bus = bus
@@ -115,7 +114,8 @@ class ClobBookService:
             event: Triggering stamped event, whose transport stamps propagate
                 into the published book and its log line.
         """
-        book = ClobBook(
+        book = Book(
+            venue=POLYMARKET,
             asset_id=asset_id,
             bids=_snapshot(self._bids[asset_id], descending=True),
             asks=_snapshot(self._asks[asset_id], descending=False),

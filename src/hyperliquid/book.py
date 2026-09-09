@@ -1,14 +1,13 @@
-"""Order book state maintenance, drift prevention and OutcomeBook publishing for the HIP-4 feed."""
+"""Order book state maintenance, drift prevention and Book publishing for the HIP-4 feed."""
 
 from decimal import Decimal
 
 from loguru import logger
 
+from src.common.models import HYPERLIQUID, Book, BookLevel
 from src.event_stream.bus import EventBus
 from src.hyperliquid.models import (
     FeedEvent,
-    Level,
-    OutcomeBook,
     StampedL2BookSnapshot,
     StampedL2Snapshot,
     StampedL2Update,
@@ -29,7 +28,7 @@ def _sorted_prices(levels: dict[Decimal, Decimal], descending: bool) -> list[Dec
     return [price for price, _ in sorted(levels.items(), key=lambda i: i[0], reverse=descending)]
 
 
-def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[Level]:
+def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLevel]:
     """Render a level map as a sorted list of price/size pairs.
 
     Args:
@@ -40,7 +39,7 @@ def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[Level]:
         Sorted non-zero levels, best price first.
     """
     return [
-        Level(price=price, size=size)
+        BookLevel(price=price, size=size)
         for price, size in sorted(levels.items(), key=lambda item: item[0], reverse=descending)
     ]
 
@@ -80,7 +79,7 @@ class OutcomeBookService:
         Args:
             coins: Outcome coins in encoded form (e.g. ``#19251``) whose books
                 we maintain.
-            bus: Event bus to publish full OutcomeBook updates on.
+            bus: Event bus to publish full Book updates on.
         """
         self._coins = frozenset(coins)
         self._bus = bus
@@ -203,8 +202,9 @@ class OutcomeBookService:
             event: Triggering stamped event, whose transport stamps propagate
                 into the published book and its log line.
         """
-        book = OutcomeBook(
-            coin=coin,
+        book = Book(
+            venue=HYPERLIQUID,
+            asset_id=coin,
             bids=_snapshot(self._bids[coin], descending=True),
             asks=_snapshot(self._asks[coin], descending=False),
             timestamp_ms=event.time,
