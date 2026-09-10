@@ -12,7 +12,7 @@ from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
 from src.sinks.parquet import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
 from src.venues.hyperliquid.book import OutcomeBookService
-from src.venues.hyperliquid.feed import L2Feed
+from src.venues.hyperliquid.feed import L2Feed, normalize_coin
 from src.venues.hyperliquid.models import (
     StampedL2BookSnapshot,
     StampedL2Snapshot,
@@ -23,29 +23,6 @@ USAGE = (
     "usage: uv run python -m src.venues.hyperliquid <outcome_encoding> [<outcome_encoding> ...]"
     " [--flush-rows N]"
 )
-
-
-def _normalize_coin(arg: str) -> str:
-    """Normalize an outcome encoding argument to its ``#<encoding>`` coin form.
-
-    Args:
-        arg: Raw argument, either ``<encoding>`` or ``#<encoding>``, where the
-            encoding is ``10 * outcome_id + side``.
-
-    Returns:
-        The normalized coin, e.g. ``19251`` or ``#19251`` -> ``#19251``.
-
-    Raises:
-        ValueError: If the argument is not a non-negative integer encoding.
-    """
-    raw = arg.removeprefix("#")
-    try:
-        encoding = int(raw)
-    except ValueError:
-        raise ValueError(f"outcome encoding must be an integer: {arg!r}") from None
-    if encoding < 0:
-        raise ValueError(f"outcome encoding must be >= 0: {arg!r}")
-    return f"#{encoding}"
 
 
 def main(argv: list[str]) -> None:
@@ -67,7 +44,7 @@ def main(argv: list[str]) -> None:
     )
     args = parser.parse_args(argv)
     try:
-        coins = [_normalize_coin(arg) for arg in args.coins]
+        coins = [normalize_coin(arg) for arg in args.coins]
     except ValueError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None

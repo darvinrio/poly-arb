@@ -1,0 +1,11 @@
+# Dual-venue ingest config for `uv run python -m script.ingest`.
+# Polymarket: ERC-1155 token ids. Hyperliquid: HIP-4 outcome encodings ('#' optional).
+
+[polymarket]
+assets = [
+    "105424657244554511014150825202397702180419919286931996082717264149902476600628",
+    "34945358399694068879260737230963453183436310658083966074000573983342060858792",
+]
+
+[hyperliquid]
+coins = ["14801", "14800"]
