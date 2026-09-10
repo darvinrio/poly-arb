@@ -1,0 +1,2891 @@
+{
+    "outcomes": [
+        {
+            "outcome": 1209,
+            "name": "template:priceTouch",
+            "description": "perp:HYPE|priceDescription:HYPE-USDC perp mark |seconds:1|target:100|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1210,
+            "name": "template:binaryPrice",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|threshold:100000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1211,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:100000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1212,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:95000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1213,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:90000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1214,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:85000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1215,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:70000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1216,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:65000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1217,
+            "name": "template:priceTouch",
+            "description": "perp:BTC|priceDescription:BTC-USDC mark|seconds:1|target:60000|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1226,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1227,
+            "name": "template:policyRateNoChange",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1228,
+            "name": "template:policyRateDecrease",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1229,
+            "name": "template:policyRateIncrease",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1230,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:CL|priceDescription:xyz:CL|seconds:1|threshold:83.196|time:20260929-2100",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1251,
+            "name": "template:priceTouch",
+            "description": "perp:HYPE|priceDescription:HYPE-USDC perp mark|seconds:3|target:90|time:20261001-0000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1472,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1473,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Arsenal",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1474,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Manchester City",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1475,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Liverpool",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1476,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Chelsea",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1477,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Manchester United",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1478,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Tottenham Hotspur",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1479,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1480,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Barcelona",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1481,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Arsenal",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1482,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Bayern Munich",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1483,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Real Madrid",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1484,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Manchester City",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1485,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Paris Saint-Germain",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1486,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1487,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Los Angeles Rams",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1488,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Buffalo Bills",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1489,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Baltimore Ravens",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1490,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Seattle Seahawks",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1491,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Kansas City Chiefs",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1492,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Dallas Cowboys",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1519,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:XYZ100|priceDescription:the Pyth US100 index price|seconds:90|threshold:28875|time:20260911-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1522,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:XYZ100|priceDescription:the Pyth US100 index price|seconds:90|threshold:29400|time:20260911-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1525,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:XYZ100|priceDescription:the Pyth US100 index price|seconds:90|threshold:29925|time:20260911-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1528,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:SP500|priceDescription:the Pyth US500 index price|seconds:90|threshold:7625|time:20260911-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1551,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:SP500|priceDescription:the Pyth US500 index price|seconds:90|threshold:7700|time:20260911-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1554,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:SP500|priceDescription:the Pyth US500 index price|seconds:90|threshold:7775|time:20260911-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1638,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1639,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Carlos Alcaraz",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1640,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Alexander Zverev",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1641,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Taylor Fritz",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1642,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Ben Shelton",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1643,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Daniil Medvedev",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1644,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Jakub Mensik",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1645,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Learner Tien",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1646,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Frances Tiafoe",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1647,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Stefanos Tsitsipas",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1648,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1649,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Aryna Sabalenka",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1650,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Coco Gauff",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1651,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Iga Swiatek",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1652,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Jessica Pegula",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1653,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Elena Rybakina",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1654,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Mirra Andreeva",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1655,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Naomi Osaka",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1656,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Amanda Anisimova",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1657,
+            "name": "template:sportsTournamentParticipant",
+            "description": "participant:Alexandra Eala",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1755,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1756,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Fenerbahce",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1757,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1758,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:AS Roma",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1759,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1760,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:PSV Eindhoven",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1761,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1762,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:FC Shakhtar Donetsk",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1763,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1764,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:FC Bayern Munich",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1765,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1766,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:FK Bodo/Glimt",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1768,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1769,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Como",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1770,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1771,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:RB Leipzig",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1772,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1773,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Manchester United",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1774,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1775,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Sabah Baku",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1776,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1777,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:SK Slavia Praha",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1778,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1779,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:RC Lens",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1846,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:New England Patriots|participantB:Seattle Seahawks|resolutionDeadline:20260910-0620|scheduledStart:20260910-0020|season:2026|shortNameA:Patriots|shortNameB:Seahawks|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1865,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:San Francisco 49ers|participantB:Los Angeles Rams|resolutionDeadline:20260911-0635|scheduledStart:20260911-0035|season:2026|shortNameA:49ers|shortNameB:Rams|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1866,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Dallas Cowboys|participantB:New York Giants|resolutionDeadline:20260914-0620|scheduledStart:20260914-0020|season:2026|shortNameA:Cowboys|shortNameB:Giants|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1867,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Green Bay Packers|participantB:Minnesota Vikings|resolutionDeadline:20260914-0225|scheduledStart:20260913-2025|season:2026|shortNameA:Packers|shortNameB:Vikings|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1868,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:New Orleans Saints|participantB:Detroit Lions|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Saints|shortNameB:Lions|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1869,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Buffalo Bills|participantB:Houston Texans|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Bills|shortNameB:Texans|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1870,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Arizona Cardinals|participantB:Los Angeles Chargers|resolutionDeadline:20260914-0225|scheduledStart:20260913-2025|season:2026|shortNameA:Cardinals|shortNameB:Chargers|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1871,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Chicago Bears|participantB:Carolina Panthers|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Bears|shortNameB:Panthers|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1872,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Washington Commanders|participantB:Philadelphia Eagles|resolutionDeadline:20260914-0225|scheduledStart:20260913-2025|season:2026|shortNameA:Commander|shortNameB:Eagles|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1873,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Cleveland Browns|participantB:Jacksonville Jaguars|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Browns|shortNameB:Jaguars|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1874,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:New York Jets|participantB:Tennessee Titans|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Jets|shortNameB:Titans|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1875,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Miami Dolphins|participantB:Las Vegas Raiders|resolutionDeadline:20260914-0225|scheduledStart:20260913-2025|season:2026|shortNameA:Dolphins|shortNameB:Raiders|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1876,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Atlanta Falcons|participantB:Pittsburgh Steelers|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Falcons|shortNameB:Steelers|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1877,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Baltimore Ravens|participantB:Indianapolis Colts|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Ravens|shortNameB:Colts|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1878,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:game|countedPlay:regulation time and any overtime|officialSource:ESPN|participantA:Tampa Bay Buccaneers|participantB:Cincinnati Bengals|resolutionDeadline:20260913-2300|scheduledStart:20260913-1700|season:2026|shortNameA:Buccaneer|shortNameB:Bengals|sport:football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 1911,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:Match|countedPlay:the full game including overtime|officialSource:National Football League (NFL)|participantA:S.Seahawks|participantB:NE.Patriots|resolutionDeadline:20260911-0020|scheduledStart:20260910-0020|season:2026|shortNameA:SEA|shortNameB:NE|sport:American Football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1912,
+            "name": "template:sportsContestWinner",
+            "description": "competition:NFL|contestType:Match|countedPlay:the full game including overtime|officialSource:National Football League (NFL)|participantA:Los Angeles Rams|participantB:San Francisco 49ers|resolutionDeadline:20260912-0035|scheduledStart:20260911-0035|season:2026|shortNameA:LAR|shortNameB:SF|sport:American Football|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1924,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1925,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Liverpool",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1926,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1927,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Atletico Madrid",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1928,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1929,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Napoli",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1930,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1931,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Arsenal",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1988,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1989,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Paris Saint Germain",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1990,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 1991,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Slovan Bratislava",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2026,
+            "name": "template:sportsContestWinner",
+            "description": "competition:UCL|contestType:game|countedPlay:regulation time, including stoppage time|officialSource:ESPN|participantA:Feyenoord|participantB:Barcelona|resolutionDeadline:20260909-2245|scheduledStart:20260909-1645|season:2026|shortNameA:Feyenoord|shortNameB:Barcelona|sport:soccer|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2027,
+            "name": "template:sportsContestWinner",
+            "description": "competition:UCL|contestType:game|countedPlay:regulation time, including stoppage time|officialSource:ESPN|participantA:Bodø/Glimt|participantB:Bayern München|resolutionDeadline:20260911-0100|scheduledStart:20260910-1900|season:2026|shortNameA:Glimt|shortNameB:Bayern|sport:soccer|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2028,
+            "name": "template:sportsContestWinner",
+            "description": "competition:UCL|contestType:game|countedPlay:regulation time, including stoppage time|officialSource:ESPN|participantA:Sabah|participantB:Manchester United|resolutionDeadline:20260911-0100|scheduledStart:20260910-1900|season:2026|shortNameA:Sabah|shortNameB:United|sport:soccer|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2029,
+            "name": "template:sportsContestWinner",
+            "description": "competition:US Open|contestType:match|countedPlay:the completed match|officialSource:ESPN|participantA:Qinwen Zheng|participantB:Elena Rybakina|resolutionDeadline:20260911-2359|scheduledStart:20260909-2359|season:2026|shortNameA:Zheng|shortNameB:Rybakina|sport:tennis|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2030,
+            "name": "template:sportsContestWinner",
+            "description": "competition:US Open|contestType:match|countedPlay:the completed match|officialSource:ESPN|participantA:Karen Khachanov|participantB:Alexander Blockx|resolutionDeadline:20260911-1400|scheduledStart:20260909-1400|season:2026|shortNameA:Khachanov|shortNameB:Blockx|sport:tennis|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2031,
+            "name": "template:sportsContestWinner",
+            "description": "competition:US Open|contestType:match|countedPlay:the completed match|officialSource:ESPN|participantA:Alexander Zverev|participantB:Botic van de Zandschulp|resolutionDeadline:20260911-1400|scheduledStart:20260909-1400|season:2026|shortNameA:Zverev|shortNameB:Zandschu|sport:tennis|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2032,
+            "name": "template:sportsContestWinner",
+            "description": "competition:US Open|contestType:match|countedPlay:the completed match|officialSource:ESPN|participantA:Mirra Andreeva|participantB:Coco Gauff|resolutionDeadline:20260911-2359|scheduledStart:20260909-2359|season:2026|shortNameA:Andreeva|shortNameB:Gauff|sport:tennis|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2041,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2042,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Sporting CP",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2043,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2044,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Galatasaray",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2061,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2062,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Chelsea",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2063,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2064,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Hull City",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2065,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2066,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Liverpool",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2067,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2068,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Fulham",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2069,
+            "name": "template fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2070,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Sunderland",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2071,
+            "name": "template:sportsContestDraw2",
+            "description": "",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2072,
+            "name": "template:sportsContestParticipant2",
+            "description": "participant:Arsenal",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2086,
+            "name": "Recurring",
+            "description": "class:priceBinary|underlying:BTC|expiry:20260910-0600|targetPrice:78905|period:1d",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2088,
+            "name": "Recurring",
+            "description": "class:priceBinary|underlying:ETH|expiry:20260910-0600|targetPrice:2496.4|period:1d",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2089,
+            "name": "Recurring",
+            "description": "class:priceBinary|underlying:SOL|expiry:20260910-0600|targetPrice:104.02|period:1d",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2090,
+            "name": "Recurring",
+            "description": "class:priceBinary|underlying:HYPE|expiry:20260910-0600|targetPrice:85.65|period:1d",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2091,
+            "name": "Recurring Fallback",
+            "description": "other",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2092,
+            "name": "Recurring Named Outcome",
+            "description": "index:0",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2093,
+            "name": "Recurring Named Outcome",
+            "description": "index:1",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2094,
+            "name": "Recurring Named Outcome",
+            "description": "index:2",
+            "sideSpecs": [
+                {
+                    "name": "Yes"
+                },
+                {
+                    "name": "No"
+                }
+            ],
+            "quoteToken": "USDC"
+        },
+        {
+            "outcome": 2108,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:SKHX|priceDescription:1-minute candle|seconds:300|threshold:1392.8|time:20260910-0005",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2109,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:SPCX|priceDescription:1-minute candle|seconds:300|threshold:151.84|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2110,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:SNDK|priceDescription:1-minute candle|seconds:300|threshold:1736.4|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2111,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:XYZ100|priceDescription:1-minute candle|seconds:300|threshold:29459|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2112,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:CL|priceDescription:1-minute candle|seconds:300|threshold:94.501|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2113,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:MU|priceDescription:1-minute candle|seconds:300|threshold:997.58|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2114,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:GOLD|priceDescription:1-minute candle|seconds:300|threshold:4432.4|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2115,
+            "name": "template:binaryPrice",
+            "description": "perp:xyz:NVDA|priceDescription:1-minute candle|seconds:300|threshold:225.1|time:20260909-2000",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2116,
+            "name": "template:sportsContestWinner",
+            "description": "competition:US Open|contestType:match|countedPlay:the completed match|officialSource:ESPN|participantA:Aryna Sabalenka|participantB:Jessica Pegula|resolutionDeadline:20260912-2300|scheduledStart:20260910-2300|season:2026|shortNameA:Sabalenka|shortNameB:Pegula|sport:tennis|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2117,
+            "name": "template:sportsContestWinner",
+            "description": "competition:US Open|contestType:match|countedPlay:the completed match|officialSource:ESPN|participantA:Frances Tiafoe|participantB:Ben Shelton|resolutionDeadline:20260913-1400|scheduledStart:20260911-1400|season:2026|shortNameA:Tiafoe|shortNameB:Shelton|sport:tennis|stage:Regular Season",
+            "sideSpecs": [
+                {
+                    "name": "template:{shortNameA}"
+                },
+                {
+                    "name": "template:{shortNameB}"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "txyz"
+        },
+        {
+            "outcome": 2132,
+            "name": "template:binaryPrice",
+            "description": "perp:BTC|priceDescription:the Hyperliquid BTC perp trade|seconds:90|threshold:78350|time:20260909-2030",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2133,
+            "name": "template:binaryPrice",
+            "description": "perp:BTC|priceDescription:the Hyperliquid BTC perp trade|seconds:90|threshold:78600|time:20260909-2030",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2134,
+            "name": "template:binaryPrice",
+            "description": "perp:BTC|priceDescription:the Hyperliquid BTC perp trade|seconds:90|threshold:78850|time:20260909-2030",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2151,
+            "name": "template:binaryPrice",
+            "description": "perp:BTC|priceDescription:BTC-USDC perp mark|seconds:60|threshold:78193|time:20260909-2015",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "out",
+            "deployerFeeScale": "1.0"
+        },
+        {
+            "outcome": 2152,
+            "name": "template:binaryPrice",
+            "description": "perp:BTC|priceDescription:the Hyperliquid BTC perp trade|seconds:90|threshold:78193|time:20260909-2100",
+            "sideSpecs": [
+                {
+                    "name": "template:Yes"
+                },
+                {
+                    "name": "template:No"
+                }
+            ],
+            "quoteToken": "USDC",
+            "venue": "skew",
+            "deployerFeeScale": "1.0"
+        }
+    ],
+    "questions": [
+        {
+            "question": 191,
+            "name": "template:policyRateDecision",
+            "description": "decisionDeadline:20261028-2359|decisionLabel:September 2026|institution:Federal Reserve's Open Market Committee|officialSource:Federal Reserve's Open Market Committee|policyMeasure:the upper bound target range for the federal funds rate|scheduledDecision:20260916-1800",
+            "fallbackOutcome": 1226,
+            "namedOutcomes": [
+                1227,
+                1228,
+                1229
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 198,
+            "name": "template:sportsTournamentWinner",
+            "description": "competition:English Premier League|officialSource:English Premier League|resolutionDeadline:20270605-1200|season:2026/2027|sport:football/soccer",
+            "fallbackOutcome": 1472,
+            "namedOutcomes": [
+                1473,
+                1474,
+                1475,
+                1476,
+                1477,
+                1478
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 199,
+            "name": "template:sportsTournamentWinner",
+            "description": "competition:UEFA Champions League|officialSource:UEFA|resolutionDeadline:20270612-1200|season:2026/2027|sport:football/soccer",
+            "fallbackOutcome": 1479,
+            "namedOutcomes": [
+                1480,
+                1481,
+                1482,
+                1483,
+                1484,
+                1485
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 200,
+            "name": "template:sportsTournamentWinner",
+            "description": "competition:USA National Football League (NFL)|officialSource:USA National Football League (NFL)|resolutionDeadline:20270221-1200|season:2027|sport:football",
+            "fallbackOutcome": 1486,
+            "namedOutcomes": [
+                1487,
+                1488,
+                1489,
+                1490,
+                1491,
+                1492
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 202,
+            "name": "template:sportsTournamentWinner",
+            "description": "competition:US Open|officialSource:ESPN|resolutionDeadline:20260914-0030|season:2026|sport:tennis",
+            "fallbackOutcome": 1638,
+            "namedOutcomes": [
+                1639,
+                1640,
+                1641,
+                1642,
+                1643,
+                1644,
+                1645,
+                1646,
+                1647
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 203,
+            "name": "template:sportsTournamentWinner",
+            "description": "competition:Womens US Open|officialSource:ESPN|resolutionDeadline:20260914-0030|season:2026|sport:tennis",
+            "fallbackOutcome": 1648,
+            "namedOutcomes": [
+                1649,
+                1650,
+                1651,
+                1652,
+                1653,
+                1654,
+                1655,
+                1656,
+                1657
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 211,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Fenerbahce|participantB:AS Roma|resolutionDeadline:20260911-1645|scheduledStart:20260910-1645|season:2026/27|sport:Football|stage:Matchday 1",
+            "fallbackOutcome": 1755,
+            "namedOutcomes": [
+                1756,
+                1757,
+                1758
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 212,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:PSV Eindhoven|participantB:FC Shakhtar Donetsk|resolutionDeadline:20260911-1645|scheduledStart:20260910-1645|season:2026/27|sport:Football|stage:Matchday 1",
+            "fallbackOutcome": 1759,
+            "namedOutcomes": [
+                1760,
+                1761,
+                1762
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 213,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:FC Bayern Munich|participantB:FK Bodo/Glimt|resolutionDeadline:20260911-1900|scheduledStart:20260910-1900|season:2026/27|sport:Football|stage:Matchday 1",
+            "fallbackOutcome": 1763,
+            "namedOutcomes": [
+                1764,
+                1765,
+                1766
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 214,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Como|participantB:RB Leipzig|resolutionDeadline:20260911-1900|scheduledStart:20260910-1900|season:2026/27|sport:Football|stage:Matchday 1",
+            "fallbackOutcome": 1768,
+            "namedOutcomes": [
+                1769,
+                1770,
+                1771
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 215,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Manchester United|participantB:Sabah Baku|resolutionDeadline:20260911-1900|scheduledStart:20260910-1900|season:2026/27|sport:Football|stage:Matchday 1",
+            "fallbackOutcome": 1772,
+            "namedOutcomes": [
+                1773,
+                1774,
+                1775
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 216,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:SK Slavia Praha|participantB:RC Lens|resolutionDeadline:20260911-1900|scheduledStart:20260910-1900|season:2026/27|sport:Football|stage:Matchday 1",
+            "fallbackOutcome": 1776,
+            "namedOutcomes": [
+                1777,
+                1778,
+                1779
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 220,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Liverpool|participantB:Atletico Madrid|resolutionDeadline:20260910-1900|scheduledStart:20260909-1900|season:2026/27|sport:Soccer|stage:Matchday 1",
+            "fallbackOutcome": 1924,
+            "namedOutcomes": [
+                1925,
+                1926,
+                1927
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 221,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Napoli|participantB:Arsenal|resolutionDeadline:20260910-1900|scheduledStart:20260909-1900|season:2026/27|sport:Soccer|stage:Matchday 1",
+            "fallbackOutcome": 1928,
+            "namedOutcomes": [
+                1929,
+                1930,
+                1931
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 226,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Paris Saint-Germain|participantB:S.Bratislava|resolutionDeadline:20260910-1900|scheduledStart:20260909-1900|season:2026/27|sport:Soccer|stage:Matchday 1",
+            "fallbackOutcome": 1988,
+            "namedOutcomes": [
+                1989,
+                1990,
+                1991
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 229,
+            "name": "template:sportsContestResult",
+            "description": "competition:UEFA Champions League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:Union of European Football Associations|participantA:Sporting CP|participantB:Galatasaray|resolutionDeadline:20260910-1900|scheduledStart:20260909-1900|season:2026/27|sport:Soccer|stage:Matchday 1",
+            "fallbackOutcome": 2041,
+            "namedOutcomes": [
+                2042,
+                2043,
+                2044
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 231,
+            "name": "template:sportsContestResult",
+            "description": "competition:English Premier League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:English Premier League|participantA:Chelsea|participantB:Hull City|resolutionDeadline:20260913-1400|scheduledStart:20260912-1400|season:2026/27|sport:Soccer|stage:Matchday 4",
+            "fallbackOutcome": 2061,
+            "namedOutcomes": [
+                2062,
+                2063,
+                2064
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 232,
+            "name": "template:sportsContestResult",
+            "description": "competition:English Premier League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:English Premier League|participantA:Liverpool|participantB:Fulham|resolutionDeadline:20260913-1400|scheduledStart:20260912-1400|season:2026/27|sport:Soccer|stage:Matchday 4",
+            "fallbackOutcome": 2065,
+            "namedOutcomes": [
+                2066,
+                2067,
+                2068
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 233,
+            "name": "template:sportsContestResult",
+            "description": "competition:English Premier League|contestType:Match|countedPlay:regulation time, 90 minutes plus stoppage time|officialSource:English Premier League|participantA:Sunderland|participantB:Arsenal|resolutionDeadline:20260913-1900|scheduledStart:20260912-1900|season:2026/27|sport:Soccer|stage:Matchday 4",
+            "fallbackOutcome": 2069,
+            "namedOutcomes": [
+                2070,
+                2071,
+                2072
+            ],
+            "settledNamedOutcomes": []
+        },
+        {
+            "question": 234,
+            "name": "Recurring",
+            "description": "class:priceBucket|underlying:BTC|expiry:20260910-0600|priceThresholds:77326,80483|period:1d",
+            "fallbackOutcome": 2091,
+            "namedOutcomes": [
+                2092,
+                2093,
+                2094
+            ],
+            "settledNamedOutcomes": []
+        }
+    ],
+    "deployers": [
+        {
+            "deployer": "0x08e9c89f46dccee91bdb85c6532eb93a4c335efe",
+            "venue": "skew",
+            "subDeployers": [
+                [
+                    "registerAndAssociateNamedOutcomeFromTemplate",
+                    [
+                        "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+                    ]
+                ],
+                [
+                    "registerQuestionFromTemplate",
+                    [
+                        "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+                    ]
+                ],
+                [
+                    "registerStandaloneOutcomeFromTemplate",
+                    [
+                        "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+                    ]
+                ],
+                [
+                    "settleOutcome",
+                    [
+                        "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+                    ]
+                ],
+                [
+                    "settleQuestion",
+                    [
+                        "0x1c867861e0cffb0eba07d9d94f716189c130dac6"
+                    ]
+                ]
+            ]
+        },
+        {
+            "deployer": "0x0c46eb73fae2816f219fcf11f50d6d3c59b5819e",
+            "venue": "out",
+            "subDeployers": [
+                [
+                    "registerAndAssociateNamedOutcomeFromTemplate",
+                    [
+                        "0x6947a610ef50f8b5d4b59abcd94dd75aaaa645b9",
+                        "0xf1923927d7d2847191fb7ef8b1a16028aa5ae754"
+                    ]
+                ],
+                [
+                    "registerQuestionFromTemplate",
+                    [
+                        "0x6947a610ef50f8b5d4b59abcd94dd75aaaa645b9",
+                        "0xf1923927d7d2847191fb7ef8b1a16028aa5ae754"
+                    ]
+                ],
+                [
+                    "registerStandaloneOutcomeFromTemplate",
+                    [
+                        "0x6947a610ef50f8b5d4b59abcd94dd75aaaa645b9",
+                        "0xf1923927d7d2847191fb7ef8b1a16028aa5ae754"
+                    ]
+                ],
+                [
+                    "settleOutcome",
+                    [
+                        "0x6947a610ef50f8b5d4b59abcd94dd75aaaa645b9",
+                        "0xf1923927d7d2847191fb7ef8b1a16028aa5ae754"
+                    ]
+                ],
+                [
+                    "settleQuestion",
+                    [
+                        "0x6947a610ef50f8b5d4b59abcd94dd75aaaa645b9",
+                        "0xf1923927d7d2847191fb7ef8b1a16028aa5ae754"
+                    ]
+                ]
+            ]
+        },
+        {
+            "deployer": "0x7aca09667816a4817b8bc697fb239ad42ff9f553",
+            "venue": "txyz",
+            "subDeployers": [
+                [
+                    "registerAndAssociateNamedOutcomeFromTemplate",
+                    [
+                        "0x8ef95fa212d22448c9c7eafa277b4c8bbf3f9d57"
+                    ]
+                ],
+                [
+                    "registerQuestionFromTemplate",
+                    [
+                        "0x8ef95fa212d22448c9c7eafa277b4c8bbf3f9d57"
+                    ]
+                ],
+                [
+                    "registerStandaloneOutcomeFromTemplate",
+                    [
+                        "0x8ef95fa212d22448c9c7eafa277b4c8bbf3f9d57"
+                    ]
+                ],
+                [
+                    "settleOutcome",
+                    [
+                        "0x8ef95fa212d22448c9c7eafa277b4c8bbf3f9d57"
+                    ]
+                ],
+                [
+                    "settleQuestion",
+                    [
+                        "0x8ef95fa212d22448c9c7eafa277b4c8bbf3f9d57"
+                    ]
+                ]
+            ]
+        }
+    ],
+    "feeScale": "1.0"
+}

@@ -1,0 +1,428 @@
+[
+    {
+        "id": "binaryPrice",
+        "role": {
+            "standaloneOutcome": {
+                "sideNames": [
+                    "Yes",
+                    "No"
+                ]
+            }
+        },
+        "name": "{perp} above {threshold} at {time}?",
+        "description": "The market resolves to Yes if the {perp} price is above {threshold} at {time}, and otherwise resolves to No. Settlement is according to the {seconds}-second TWAP of {priceDescription} price ending at {time}. If {perp} is delisted before this market settles, settlement is instead according to the {perp} settlement price at delisting. metadata=category:price|subCategory:N/A|semanticRestriction:This market must refer to the price of a Hyperliquid perp.",
+        "keywords": [
+            [
+                "perp",
+                "hlPerp"
+            ],
+            [
+                "priceDescription",
+                "string"
+            ],
+            [
+                "seconds",
+                "uInt"
+            ],
+            [
+                "threshold",
+                "uDecimal"
+            ],
+            [
+                "time",
+                "dateTime"
+            ]
+        ]
+    },
+    {
+        "id": "policyRateDecision",
+        "role": "question",
+        "name": "{institution} {decisionLabel} rate decision",
+        "description": "This market has three possible results: No change, Decrease, or Increase. Exactly one corresponding named outcome resolves to Yes; the other two and the protocol-created fallback resolve to No. It covers the {decisionLabel} {institution} decision concerning {policyMeasure}, scheduled for {scheduledDecision} UTC (the \"Decision\"). The Decision Value is the numeric value of {policyMeasure} announced by {officialSource}. The Prior Value is the value of that same measure in effect immediately before the Decision. No change resolves to Yes if the Decision Value equals the Prior Value. Decrease resolves to Yes if the Decision Value is lower. Increase resolves to Yes if the Decision Value is higher. If the Decision is rescheduled, the rescheduled decision applies if {officialSource} publishes it by {decisionDeadline} UTC. If the Decision is canceled or postponed without a replacement decision, or no official Decision Value is published by {decisionDeadline} UTC, No change resolves to Yes. Policy changes outside the scheduled Decision are ignored except when establishing the Prior Value. If {institution} replaces {policyMeasure}, the closest official successor measure identified by {officialSource} is used. Resolution uses the initially published decision; later revisions do not change the resolution. {officialSource} is the primary resolution source; independent reputable reporting may be used if it has not published the relevant decision. No change resolves to Yes under the deadline rule above only if neither {officialSource} nor independent reputable reporting establishes a Decision Value by {decisionDeadline} UTC. metadata=category:economics|subCategory:N/A|semanticRestriction:This market must refer to a scheduled policy rate decision by an official institution.",
+        "keywords": [
+            [
+                "decisionDeadline",
+                "dateTime"
+            ],
+            [
+                "decisionLabel",
+                "string"
+            ],
+            [
+                "institution",
+                "string"
+            ],
+            [
+                "officialSource",
+                "string"
+            ],
+            [
+                "policyMeasure",
+                "string"
+            ],
+            [
+                "scheduledDecision",
+                "dateTime"
+            ]
+        ]
+    },
+    {
+        "id": "policyRateDecrease",
+        "role": {
+            "questionOutcome": {
+                "parent": "policyRateDecision"
+            }
+        },
+        "name": "Decrease",
+        "description": "This outcome resolves to Yes if the Decision Value is lower than the Prior Value under the parent question's rules.",
+        "keywords": []
+    },
+    {
+        "id": "policyRateIncrease",
+        "role": {
+            "questionOutcome": {
+                "parent": "policyRateDecision"
+            }
+        },
+        "name": "Increase",
+        "description": "This outcome resolves to Yes if the Decision Value is higher than the Prior Value under the parent question's rules.",
+        "keywords": []
+    },
+    {
+        "id": "policyRateNoChange",
+        "role": {
+            "questionOutcome": {
+                "parent": "policyRateDecision"
+            }
+        },
+        "name": "No change",
+        "description": "This outcome resolves to Yes if the Decision Value equals the Prior Value, or if the parent question's cancellation, postponement, or decision-deadline rule applies.",
+        "keywords": []
+    },
+    {
+        "id": "priceTouch",
+        "role": {
+            "standaloneOutcome": {
+                "sideNames": [
+                    "Yes",
+                    "No"
+                ]
+            }
+        },
+        "name": "{perp} touches {target} by {time}",
+        "description": "The market resolves to Yes if the {perp} price touches {target} at or before {time}, and otherwise resolves to No. The price counts as touched once the {seconds}-second TWAP of {priceDescription} price equals or crosses {target} at any time after this market is deployed and at or before {time}; the market can settle as soon as a touch occurs. If {perp} is delisted before this market settles, the {perp} settlement price at delisting counts as the final price for the touch determination, and the market can settle at delisting if the price has not touched {target} by then. metadata=category:price|subCategory:N/A|semanticRestriction:This market must refer to the price of a Hyperliquid perp.",
+        "keywords": [
+            [
+                "perp",
+                "hlPerp"
+            ],
+            [
+                "priceDescription",
+                "string"
+            ],
+            [
+                "seconds",
+                "uInt"
+            ],
+            [
+                "target",
+                "uDecimal"
+            ],
+            [
+                "time",
+                "dateTime"
+            ]
+        ]
+    },
+    {
+        "id": "scalarPrice",
+        "role": {
+            "standaloneOutcome": {
+                "sideNames": [
+                    "Long",
+                    "Short"
+                ]
+            }
+        },
+        "name": "{perp} from {low} to {high} at {time}",
+        "description": "If the {perp} price is at or above {high} at {time}, Long tokens pay out $1 each. If the price is at or below {low}, Long tokens pay out $0 each. Otherwise, Long tokens pay out $1 times (price - {low}) / ({high} - {low}) each. In each case, Short tokens pay out $1 minus the Long payout each. Settlement is according to the {seconds}-second TWAP of {priceDescription} price ending at {time}. If {perp} is delisted before this market settles, settlement is instead according to the {perp} settlement price at delisting. metadata=category:price|subCategory:N/A|semanticRestriction:This market must refer to the price of a Hyperliquid perp.",
+        "keywords": [
+            [
+                "high",
+                "uDecimal"
+            ],
+            [
+                "low",
+                "uDecimal"
+            ],
+            [
+                "perp",
+                "hlPerp"
+            ],
+            [
+                "priceDescription",
+                "string"
+            ],
+            [
+                "seconds",
+                "uInt"
+            ],
+            [
+                "time",
+                "dateTime"
+            ]
+        ]
+    },
+    {
+        "id": "sportsContestDraw2",
+        "role": {
+            "questionOutcome": {
+                "parent": "sportsContestResult"
+            }
+        },
+        "name": "Draw",
+        "description": "This outcome resolves to Yes if, under the parent question's rules, the Contest Result is a draw or the Residual Conditions apply, and otherwise resolves to No.",
+        "keywords": []
+    },
+    {
+        "id": "sportsContestParticipant2",
+        "role": {
+            "questionOutcome": {
+                "parent": "sportsContestResult"
+            }
+        },
+        "name": "{participant}",
+        "description": "This outcome resolves to Yes if {participant} is the sole winner of the Contest under the parent question's rules, and otherwise resolves to No.",
+        "keywords": [
+            [
+                "participant",
+                "string"
+            ]
+        ]
+    },
+    {
+        "id": "sportsContestResult",
+        "role": "question",
+        "name": "{competition} {stage}: {participantA} v {participantB}",
+        "description": "This {sport} market has three possible results: {participantA}, Draw, or {participantB}. Exactly one corresponding named outcome resolves to Yes; the other two and the fallback resolve to No. It covers the {contestType} between {participantA} and {participantB} in the {season} {competition} {stage}, scheduled for {scheduledStart} UTC (the \"Contest\"). The Counted Play is {countedPlay}. The Contest Result is the official record of the Counted Play. Play outside the Counted Play, including any extra time, overtime, shoot-out, or tiebreak, is disregarded, and a winner decided by such play is not the winner of the Counted Play, even if any source treats it as part of the Contest. A participant is the sole winner if the Contest Result names it the sole winner of the Counted Play or, where it names none, if it has the better score or placing under the Contest rules when the Counted Play ends. The Contest Result is a draw if it records a draw, tie, or co-winners, or names no winner of the Counted Play with the scores level when it ends. {participantA} or {participantB} resolves to Yes if that participant is the sole winner; Draw resolves to Yes if the Contest Result is a draw. Draw also resolves to Yes if the Contest Result records a no contest or no winner, names an unlisted winner, or is not established by {resolutionDeadline} UTC (the \"Residual Conditions\"). A result that {officialSource} records for the Contest by administrative or rules-based decision, including but not limited to a decision following abandonment, walkover, forfeit, disqualification, or retirement, is the Contest Result if the Counted Play was not completed; a completed Counted Play is resolved on its record alone. A postponed, suspended, or rescheduled Contest, or one replayed because the Counted Play was not completed, between the same participants in the same {competition} {stage} remains the Contest. A result or status is established when {officialSource} publishes it or, failing that by {resolutionDeadline} UTC, when a clear consensus of independent reputable reporting available by that deadline supports it; otherwise it is not established. The Contest Result is fixed as {officialSource}'s record stands one hour after {officialSource} first publishes on any official channel that the Counted Play is complete, including by recording play beyond it, or that a result has been recorded by decision, or at {resolutionDeadline} UTC if earlier or if it rests on reporting; later appeals, corrections, reversals, or reassignments do not change it. This market is not sponsored by, endorsed by, or affiliated with {officialSource} or any competition, league, governing body, organizer, team, club, participant, or other person or entity referenced in this market. All names and trademarks are the property of the respective rights holders and are descriptive only. metadata=category:sports|subCategory:{sport}|semanticRestriction:This market must refer to a single scheduled sports contest.",
+        "keywords": [
+            [
+                "competition",
+                "string"
+            ],
+            [
+                "contestType",
+                "string"
+            ],
+            [
+                "countedPlay",
+                "string"
+            ],
+            [
+                "officialSource",
+                "string"
+            ],
+            [
+                "participantA",
+                "string"
+            ],
+            [
+                "participantB",
+                "string"
+            ],
+            [
+                "resolutionDeadline",
+                "dateTime"
+            ],
+            [
+                "scheduledStart",
+                "dateTime"
+            ],
+            [
+                "season",
+                "string"
+            ],
+            [
+                "sport",
+                "string"
+            ],
+            [
+                "stage",
+                "string"
+            ]
+        ]
+    },
+    {
+        "id": "sportsContestWinner",
+        "role": {
+            "standaloneOutcome": {
+                "sideNames": [
+                    "{shortNameA}",
+                    "{shortNameB}"
+                ]
+            }
+        },
+        "name": "{competition} {stage}: {participantA} v {participantB}",
+        "description": "This {sport} market has two sides, {shortNameA} for {participantA} and {shortNameB} for {participantB}. It covers the {contestType} between {participantA} and {participantB} in the {season} {competition} {stage}, scheduled for {scheduledStart} UTC (the \"Contest\"). The Counted Play is {countedPlay}. The Contest Result is the official record of the Counted Play. Play outside the Counted Play, including any extra time, overtime, shoot-out, or tiebreak, is disregarded, and a winner decided by such play is not the winner of the Counted Play, even if any source treats it as part of the Contest. A participant is the sole winner if the Contest Result names it the sole winner of the Counted Play or, where it names none, if it has the better score or placing under the Contest rules when the Counted Play ends. The Contest Result is a draw if it records a draw, tie, or co-winners, or names no winner of the Counted Play with the scores level when it ends. The market resolves to {shortNameA} if {participantA} is the sole winner, and resolves to {shortNameB} if {participantB} is the sole winner. The market resolves to 0.5 if the Contest Result is a draw, records a no contest or no winner, names an unlisted winner, or is not established by {resolutionDeadline} UTC. A result that {officialSource} records for the Contest by administrative or rules-based decision, including but not limited to a decision following abandonment, walkover, forfeit, disqualification, or retirement, is the Contest Result if the Counted Play was not completed; a completed Counted Play is resolved on its record alone. A postponed, suspended, or rescheduled Contest, or one replayed because the Counted Play was not completed, between the same participants in the same {competition} {stage} remains the Contest, subject to the same rules and deadline. A result or status is established when {officialSource} publishes it or, failing that by {resolutionDeadline} UTC, when a clear consensus of independent reputable reporting available by that deadline supports it; otherwise it is not established. The Contest Result is fixed as {officialSource}'s record stands one hour after {officialSource} first publishes on any official channel that the Counted Play is complete, including by recording play beyond it, or that a result has been recorded by decision, or at {resolutionDeadline} UTC if earlier or if it rests on reporting; later appeals, corrections, reversals, or reassignments do not change it. This market is not sponsored by, endorsed by, or affiliated with {officialSource} or any competition, league, governing body, organizer, team, club, participant, or other person or entity referenced in this market. All names and trademarks are the property of the respective rights holders and are descriptive only. metadata=category:sports|subCategory:{sport}|semanticRestriction:This market must refer to a single scheduled sports contest.",
+        "keywords": [
+            [
+                "competition",
+                "string"
+            ],
+            [
+                "contestType",
+                "string"
+            ],
+            [
+                "countedPlay",
+                "string"
+            ],
+            [
+                "officialSource",
+                "string"
+            ],
+            [
+                "participantA",
+                "string"
+            ],
+            [
+                "participantB",
+                "string"
+            ],
+            [
+                "resolutionDeadline",
+                "dateTime"
+            ],
+            [
+                "scheduledStart",
+                "dateTime"
+            ],
+            [
+                "season",
+                "string"
+            ],
+            [
+                "shortNameA",
+                "shortString"
+            ],
+            [
+                "shortNameB",
+                "shortString"
+            ],
+            [
+                "sport",
+                "string"
+            ],
+            [
+                "stage",
+                "string"
+            ]
+        ]
+    },
+    {
+        "id": "sportsScalarMarket",
+        "role": {
+            "standaloneOutcome": {
+                "sideNames": [
+                    "Over",
+                    "Under"
+                ]
+            }
+        },
+        "name": "{event}: {measure} from {low} to {high}",
+        "description": "This {sport} market has two sides, Over and Under. It covers {measure} in the {event}, scheduled for {scheduledStart} UTC (the \"Contest\"). The Counted Play is {countedPlay}. The Final Value is the value of {measure} over the Counted Play only, taken from the official record of the Contest. Play outside the Counted Play, including any extra time, overtime, shoot-out, or tiebreak, is disregarded even if {officialSource} or any other source includes it in the Contest or in its published totals. Where {officialSource} publishes no total scoped to the Counted Play, the Final Value is determined from the period-level or event-level data in its official record. If the Final Value is at or above {high}, Over tokens pay out $1 each. If the Final Value is at or below {low}, Over tokens pay out $0 each. Otherwise, Over tokens pay out $1 times (Final Value - {low}) / ({high} - {low}) each, rounded down to the nearest $0.00000001. In each case, Under tokens pay out $1 minus the Over payout each. A postponed, suspended, or rescheduled Contest, or one replayed because the Counted Play was not completed, remains the Contest, subject to the same rules and deadline. If the Contest is shortened, abandoned, or decided by administrative or rules-based decision but {officialSource} publishes an official final value of {measure} for the Contest, that value, counting only the Counted Play, is the Final Value. A participant takes part in the Counted Play if {officialSource}'s record shows it in play at any point during the Counted Play. The market resolves to 0.5 if {low} is not less than {high}, if any individual participant to whom {measure} refers does not take part in the Counted Play, if the Final Value cannot be determined from the official record, or if no Final Value is established by {resolutionDeadline} UTC. A value or status is established when {officialSource} publishes it or, failing that by {resolutionDeadline} UTC, when a clear consensus of independent reputable reporting available by that deadline supports it; otherwise it is not established. The Final Value is fixed as {officialSource}'s record stands one hour after {officialSource} first publishes on any official channel that the Counted Play is complete, including by recording play beyond it, or that a value has been recorded by decision, or at {resolutionDeadline} UTC if earlier or if it rests on reporting; later appeals, corrections, reversals, or reassignments do not change it. This market is not sponsored by, endorsed by, or affiliated with {officialSource} or any competition, league, governing body, organizer, team, club, participant, or other person or entity referenced in this market. All names and trademarks are the property of the respective rights holders and are descriptive only. metadata=category:sports|subCategory:{sport}|semanticRestriction:This market must refer to an officially reported statistic from a single scheduled sports contest.",
+        "keywords": [
+            [
+                "countedPlay",
+                "string"
+            ],
+            [
+                "event",
+                "string"
+            ],
+            [
+                "high",
+                "uDecimal"
+            ],
+            [
+                "low",
+                "uDecimal"
+            ],
+            [
+                "measure",
+                "string"
+            ],
+            [
+                "officialSource",
+                "string"
+            ],
+            [
+                "resolutionDeadline",
+                "dateTime"
+            ],
+            [
+                "scheduledStart",
+                "dateTime"
+            ],
+            [
+                "sport",
+                "string"
+            ]
+        ]
+    },
+    {
+        "id": "sportsTournamentNoWinner2",
+        "role": {
+            "questionOutcome": {
+                "parent": "sportsTournamentWinner"
+            }
+        },
+        "name": "No winner",
+        "description": "This outcome resolves to Yes if the parent question's fallback conditions apply, and otherwise resolves to No.",
+        "keywords": []
+    },
+    {
+        "id": "sportsTournamentParticipant",
+        "role": {
+            "questionOutcome": {
+                "parent": "sportsTournamentWinner"
+            }
+        },
+        "name": "{participant}",
+        "description": "This outcome resolves to Yes if {participant} is named the sole winner of the Tournament under the parent question's rules, and resolves to No once the parent question's rules show that {participant} can no longer win the Tournament or that the fallback conditions apply.",
+        "keywords": [
+            [
+                "participant",
+                "string"
+            ]
+        ]
+    },
+    {
+        "id": "sportsTournamentWinner",
+        "role": "question",
+        "name": "{season} {competition} winner",
+        "description": "This {sport} market has one named outcome per listed participant in the {season} {competition} (the \"Tournament\") plus the fallback. Exactly one outcome resolves to Yes; every other outcome resolves to No. The Tournament Result is the final result of the Tournament, including every contest, period, and tiebreak procedure that {officialSource} treats as part of the Tournament, as determined under the source rules below. A named outcome resolves to Yes if the Tournament Result names the corresponding participant the sole winner. A named outcome resolves to No once {officialSource}'s record shows that the corresponding participant can no longer win the Tournament under its rules, including upon elimination from the Tournament. A named outcome that has resolved to No is final and is not affected by any later change in {officialSource}'s record, including reinstatement of the corresponding participant. If any part of the Tournament is postponed, delayed, suspended, or rescheduled, the Tournament as ultimately completed applies if completed by {resolutionDeadline} UTC. If {officialSource} names a listed participant whose outcome has not already resolved to No the sole winner without a completed Tournament, including but not limited to a decision following abandonment, walkover, forfeit, disqualification, or withdrawal, that participant's outcome resolves to Yes. The fallback resolves to Yes and every named outcome not already resolved resolves to No if the Tournament Result records no winner, names co-winners, names anyone other than a listed participant the winner, names a participant whose outcome has already resolved to No, or is not established by {resolutionDeadline} UTC. The fallback resolves to Yes via a named outcome called No winner that is registered after every other named outcome has resolved to No. A result or status is established when {officialSource} publishes it or, failing that by {resolutionDeadline} UTC, when a clear consensus of independent reputable reporting available by that deadline supports it; otherwise it is not established. The Tournament Result is fixed as {officialSource}'s record stands one hour after {officialSource} first publishes on any official channel the final result of the Tournament or a winner by decision, or at {resolutionDeadline} UTC if earlier or if it rests on reporting; later appeals, corrections, reversals, or reassignments do not change it. This market is not sponsored by, endorsed by, or affiliated with {officialSource} or any competition, league, governing body, organizer, team, club, participant, or other person or entity referenced in this market. All names and trademarks are the property of the respective rights holders and are descriptive only. metadata=category:sports|subCategory:{sport}|semanticRestriction:This market must refer to the overall winner of a sports tournament.",
+        "keywords": [
+            [
+                "competition",
+                "string"
+            ],
+            [
+                "officialSource",
+                "string"
+            ],
+            [
+                "resolutionDeadline",
+                "dateTime"
+            ],
+            [
+                "season",
+                "string"
+            ],
+            [
+                "sport",
+                "string"
+            ]
+        ]
+    }
+]
