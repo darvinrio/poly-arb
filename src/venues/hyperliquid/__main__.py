@@ -7,6 +7,7 @@ from pathlib import Path
 
 from loguru import logger
 
+from src.common.logs import setup_logging
 from src.common.models import Book
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
@@ -34,6 +35,7 @@ def main(argv: list[str]) -> None:
     Raises:
         SystemExit: If no encodings are given or an encoding is invalid.
     """
+    setup_logging("hyperliquid")
     parser = argparse.ArgumentParser(usage=USAGE)
     parser.add_argument("coins", nargs="+", help="Outcome encodings to subscribe to")
     parser.add_argument(

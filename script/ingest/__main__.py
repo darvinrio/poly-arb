@@ -15,6 +15,7 @@ from typing import Final
 from loguru import logger
 
 from script.ingest.config import ConfigError, ResolvedIngest, load_config, resolve
+from src.common.logs import setup_logging
 from src.common.models import Book
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
@@ -107,6 +108,7 @@ def main(argv: list[str]) -> None:
     Raises:
         SystemExit: Exit 1 on a malformed config.
     """
+    setup_logging("ingest")
     parser = argparse.ArgumentParser(usage=USAGE)
     parser.add_argument("config", type=Path, help="Path to the ingest TOML config")
     parser.add_argument(
