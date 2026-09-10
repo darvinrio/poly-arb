@@ -60,5 +60,5 @@ coins = ["14801", "14800"]                        # outcome encodings, '#' optio
 | # | Task | Human reviewer criterion | Commit |
 |---|---|---|---|
 | 1 | Config model + loader + validation/warnings + example TOML + `--dry-run` in `__main__` | `uv run python -m script.ingest script/ingest/example.toml --dry-run` → counts + ids logged, exit 0, no warnings; a 101-PM-asset config → PM cap warning; `coins = ["abc"]` → clear error, exit 1; unknown TOML key → clear error, exit 1 | 2ab552d2fe9703b9febb878a5f2a8f27ec27078b |
-| 2 | Dual-venue wiring: merged sink model list, 4 services, `run_all` | Real run with sample ids ~1 min → Ctrl-C → `data/book/venue=polymarket/…` **and** `venue=hyperliquid/…` plus both venues' event folders populated; startup logs show 5 services' topology | — |
+| 2 | Dual-venue wiring: merged sink model list, 4 services, `run_all` | Real run with sample ids ~1 min → Ctrl-C → `data/book/venue=polymarket/…` **and** `venue=hyperliquid/…` plus both venues' event folders populated; startup logs show 5 services' topology | cda71be7ed121d0e0c3f2185f45c654e73da9420 |
 | 3 | Verification pass | `uv run ruff format .` / `ruff check .` / `ty check` all clean; `--help` prints usage | — |
