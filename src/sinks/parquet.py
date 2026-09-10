@@ -20,8 +20,8 @@ import msgspec
 import polars as pl
 from loguru import logger
 
-from src.event_stream.bus import EventBus
-from src.event_stream.schema import polars_schema, row_builder
+from src.core.bus import EventBus
+from src.sinks.schema import polars_schema, row_builder
 
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""

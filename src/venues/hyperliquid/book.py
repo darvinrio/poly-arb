@@ -6,8 +6,8 @@ from decimal import Decimal
 from loguru import logger
 
 from src.common.models import HYPERLIQUID, Book, BookLevel
-from src.event_stream.bus import EventBus
-from src.hyperliquid.models import (
+from src.core.bus import EventBus
+from src.venues.hyperliquid.models import (
     FeedEvent,
     StampedL2BookSnapshot,
     StampedL2Snapshot,

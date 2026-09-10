@@ -6,8 +6,8 @@ from decimal import Decimal
 from loguru import logger
 
 from src.common.models import POLYMARKET, Book, BookLevel
-from src.event_stream.bus import EventBus
-from src.polymarket.models import (
+from src.core.bus import EventBus
+from src.venues.polymarket.models import (
     FeedEvent,
     StampedBookEvent,
     StampedPriceChangeEvent,

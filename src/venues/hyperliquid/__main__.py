@@ -8,19 +8,19 @@ from pathlib import Path
 from loguru import logger
 
 from src.common.models import Book
-from src.event_stream.bus import EventBus
-from src.event_stream.parquet_sink import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
-from src.event_stream.service import Service, ensure_sigint, run_all
-from src.hyperliquid.book import OutcomeBookService
-from src.hyperliquid.feed import L2Feed
-from src.hyperliquid.models import (
+from src.core.bus import EventBus
+from src.core.service import Service, ensure_sigint, run_all
+from src.sinks.parquet import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
+from src.venues.hyperliquid.book import OutcomeBookService
+from src.venues.hyperliquid.feed import L2Feed
+from src.venues.hyperliquid.models import (
     StampedL2BookSnapshot,
     StampedL2Snapshot,
     StampedL2Update,
 )
 
 USAGE = (
-    "usage: uv run python -m src.hyperliquid <outcome_encoding> [<outcome_encoding> ...]"
+    "usage: uv run python -m src.venues.hyperliquid <outcome_encoding> [<outcome_encoding> ...]"
     " [--flush-rows N]"
 )
 

@@ -8,14 +8,14 @@ from pathlib import Path
 from loguru import logger
 
 from src.common.models import Book
-from src.event_stream.bus import EventBus
-from src.event_stream.parquet_sink import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
-from src.event_stream.service import Service, ensure_sigint, run_all
-from src.polymarket.book import ClobBookService
-from src.polymarket.feed import ClobMarketFeed
-from src.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
+from src.core.bus import EventBus
+from src.core.service import Service, ensure_sigint, run_all
+from src.sinks.parquet import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
+from src.venues.polymarket.book import ClobBookService
+from src.venues.polymarket.feed import ClobMarketFeed
+from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
 
-USAGE = "usage: uv run python -m src.polymarket <asset_id> [<asset_id> ...] [--flush-rows N]"
+USAGE = "usage: uv run python -m src.venues.polymarket <asset_id> [<asset_id> ...] [--flush-rows N]"
 
 
 def main(argv: list[str]) -> None:

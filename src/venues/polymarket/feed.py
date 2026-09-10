@@ -12,7 +12,7 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
-from src.polymarket.models import (
+from src.venues.polymarket.models import (
     BookEvent,
     FeedEvent,
     IgnoredEvent,

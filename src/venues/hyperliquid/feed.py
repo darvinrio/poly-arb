@@ -12,7 +12,7 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
-from src.hyperliquid.models import (
+from src.venues.hyperliquid.models import (
     FeedEvent,
     IgnoredEnvelope,
     L2BookEvent,

@@ -4,7 +4,7 @@ import asyncio
 import random
 
 from src.common.models import IntMessage, StringMessage
-from src.event_stream.bus import EventBus
+from src.core.bus import EventBus
 
 
 async def publish(stream):
