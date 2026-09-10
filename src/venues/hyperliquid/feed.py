@@ -335,7 +335,7 @@ class L2Feed(Publisher):
         elif isinstance(event, StampedL2Update):
             upserts = ", ".join(f"{op.p}/{op.s}" for side in event.upserts for op in side)
             removals = ", ".join(str(index) for side in event.removals for index in side)
-            logger.info(
+            logger.debug(
                 "l2_update {} coin={} ts={} up_b={} up_a={} rem_b={} rem_a={} up=[{}] rem=[{}]",
                 stamp,
                 event.coin,
