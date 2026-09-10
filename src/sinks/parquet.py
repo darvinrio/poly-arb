@@ -21,6 +21,7 @@ import polars as pl
 from loguru import logger
 
 from src.core.bus import EventBus
+from src.core.service import Subscriber
 from src.sinks.schema import polars_schema, row_builder
 
 DATA_DIR: Path = Path("data")
@@ -178,7 +179,7 @@ def _write_parquet(
     pl.DataFrame(rows, schema=schema).write_parquet(path)
 
 
-class ParquetSink:
+class ParquetSink(Subscriber):
     """Buffers stamped events per (model, venue, hour, asset) partition and flushes each to parquet.
 
     The sink subscribes to the bus with an exact-type filter derived from its
@@ -205,7 +206,7 @@ class ParquetSink:
             out_dir: Root directory for recorded partitions.
             flush_rows: Rows buffered per partition before rotation.
         """
-        self._bus = bus
+        super().__init__(bus)
         self._out_dir = out_dir
         self._flush_rows = flush_rows
         self._registry: dict[type, _ModelConfig] = {}
@@ -222,7 +223,7 @@ class ParquetSink:
                 names=frozenset(f.name for f in info.fields),
             )
             model_types.add(model)
-        self._queue: asyncio.Queue[msgspec.Struct] = bus.subscribe(model_types)
+        self._queue: asyncio.Queue[msgspec.Struct] = self.subscribe(model_types)
         logger.info(
             "parquet sink subscribed to bus, filtered to {} model types: {}",
             len(model_types),

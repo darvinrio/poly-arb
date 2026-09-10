@@ -51,7 +51,7 @@ def main(argv: list[str]) -> None:
         flush_rows=args.flush_rows,
     )
     book = ClobBookService(args.assets, bus)
-    feed = ClobMarketFeed(args.assets, on_event=bus.publish)
+    feed = ClobMarketFeed(args.assets, bus)
     services: list[Service] = [sink, book, feed]
     try:
         ensure_sigint()

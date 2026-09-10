@@ -84,7 +84,7 @@ def main(argv: list[str]) -> None:
         flush_rows=args.flush_rows,
     )
     book = OutcomeBookService(coins, bus)
-    feed = L2Feed(coins, on_event=bus.publish)
+    feed = L2Feed(coins, bus)
     services: list[Service] = [sink, book, feed]
     try:
         ensure_sigint()

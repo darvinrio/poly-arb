@@ -7,6 +7,7 @@ from loguru import logger
 
 from src.common.models import POLYMARKET, Book, BookLevel
 from src.core.bus import EventBus
+from src.core.service import Publisher, Subscriber
 from src.venues.polymarket.models import (
     FeedEvent,
     StampedBookEvent,
@@ -46,7 +47,7 @@ def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLeve
     ]
 
 
-class ClobBookService:
+class ClobBookService(Publisher, Subscriber):
     """Maintains per-asset book state from feed events and publishes full books to the bus."""
 
     def __init__(self, asset_ids: list[str], bus: EventBus) -> None:
@@ -58,8 +59,8 @@ class ClobBookService:
                 to its own feed-event queue and publishes full Book updates back.
         """
         self._asset_ids = frozenset(asset_ids)
-        self._bus = bus
-        self._queue: asyncio.Queue[FeedEvent] = bus.subscribe(
+        super().__init__(bus)
+        self._queue: asyncio.Queue[FeedEvent] = self.subscribe(
             {StampedBookEvent, StampedPriceChangeEvent}
         )
         self._bids: dict[str, dict[Decimal, Decimal]] = {asset: {} for asset in asset_ids}
@@ -73,9 +74,6 @@ class ClobBookService:
         """
         while True:
             self.handle_event(await self._queue.get())
-
-    async def shutdown(self) -> None:
-        """No-op: the run task is cancelled by the runner and nothing else to release."""
 
     def handle_event(self, event: FeedEvent) -> None:
         """Apply a stamped feed event to the book state.
@@ -141,7 +139,7 @@ class ClobBookService:
             seq_id=event.seq_id,
             received_ts_ms=event.received_ts_ms,
         )
-        self._bus.publish(book)
+        self.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
         logger.info(

@@ -2,7 +2,7 @@
 
 import asyncio
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from contextlib import suppress
 from typing import Final
 from uuid import uuid4
@@ -12,6 +12,8 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
+from src.core.bus import EventBus
+from src.core.service import Publisher
 from src.venues.hyperliquid.models import (
     FeedEvent,
     IgnoredEnvelope,
@@ -53,26 +55,23 @@ def _encode_text(message: object) -> str:
     return msgspec.json.encode(message).decode("utf-8")
 
 
-class L2Feed:
+class L2Feed(Publisher):
     """Streams raw HIP-4 l2 and l2Book channel events for the given outcome coins."""
 
-    def __init__(
-        self, coins: Sequence[str], on_event: Callable[[FeedEvent], None] | None = None
-    ) -> None:
-        """Store the outcome coins to subscribe to and the optional event sink.
+    def __init__(self, coins: Sequence[str], bus: EventBus) -> None:
+        """Store the outcome coins to subscribe to and wire the feed to the bus.
 
         Args:
             coins: Outcome coins in encoded form (e.g. ``#19251``) to stream books for.
-            on_event: Callback invoked with each decoded feed event, or None
-                to only log raw events.
+            bus: Event bus to publish stamped feed events to.
 
         Raises:
             ValueError: If no coins are given.
         """
         if not coins:
             raise ValueError("at least one outcome coin is required")
+        super().__init__(bus)
         self._coins = list(coins)
-        self._on_event = on_event
         self._conn_id = ""
         self._seq_id = 0
 
@@ -110,9 +109,6 @@ class L2Feed:
             logger.warning("reconnecting in {}s", backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * RECONNECT_MULTIPLIER, RECONNECT_MAX_S)
-
-    async def shutdown(self) -> None:
-        """No-op: the websocket closes when the run task is cancelled."""
 
     async def _subscribe(self, ws: ClientConnection) -> None:
         """Send the l2 delta and l2Book snapshot subscriptions for every coin.
@@ -153,7 +149,7 @@ class L2Feed:
             self._handle(raw, received_ts_ms)
 
     def _handle(self, raw: str | bytes, received_ts_ms: int) -> None:
-        """Decode one feed message, stamp its events and log/dispatch them.
+        """Decode one feed message, stamp its events and log/publish them.
 
         Args:
             raw: Raw websocket payload, a single JSON object.
@@ -174,8 +170,7 @@ class L2Feed:
         stamped = self._stamp(event, self._seq_id, received_ts_ms)
         self._seq_id += 1
         self._log_event(stamped)
-        if self._on_event is not None:
-            self._on_event(stamped)
+        self.publish(stamped)
 
     def _decode(self, text: str) -> WireEnvelope | None:
         """Decode a payload into a channel-tagged envelope.

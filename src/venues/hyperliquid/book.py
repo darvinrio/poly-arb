@@ -7,6 +7,7 @@ from loguru import logger
 
 from src.common.models import HYPERLIQUID, Book, BookLevel
 from src.core.bus import EventBus
+from src.core.service import Publisher, Subscriber
 from src.venues.hyperliquid.models import (
     FeedEvent,
     StampedL2BookSnapshot,
@@ -71,7 +72,7 @@ def _side_drift(maintained: dict[Decimal, Decimal], snapshot: list[WsLevel], sid
     return f"{side}: {len(wrong)} level(s) differ ({sample})"
 
 
-class OutcomeBookService:
+class OutcomeBookService(Publisher, Subscriber):
     """Maintains per-coin book state from feed events and publishes full books to the bus."""
 
     def __init__(self, coins: list[str], bus: EventBus) -> None:
@@ -84,8 +85,8 @@ class OutcomeBookService:
                 to its own feed-event queue and publishes full Book updates back.
         """
         self._coins = frozenset(coins)
-        self._bus = bus
-        self._queue: asyncio.Queue[FeedEvent] = bus.subscribe(
+        super().__init__(bus)
+        self._queue: asyncio.Queue[FeedEvent] = self.subscribe(
             {StampedL2Snapshot, StampedL2Update, StampedL2BookSnapshot}
         )
         self._bids: dict[str, dict[Decimal, Decimal]] = {coin: {} for coin in coins}
@@ -101,9 +102,6 @@ class OutcomeBookService:
         """
         while True:
             self.handle_event(await self._queue.get())
-
-    async def shutdown(self) -> None:
-        """No-op: the run task is cancelled by the runner and nothing else to release."""
 
     def handle_event(self, event: FeedEvent) -> None:
         """Apply a stamped feed event to the book state.
@@ -229,7 +227,7 @@ class OutcomeBookService:
             seq_id=event.seq_id,
             received_ts_ms=event.received_ts_ms,
         )
-        self._bus.publish(book)
+        self.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
         logger.info(

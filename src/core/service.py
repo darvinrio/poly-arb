@@ -1,34 +1,73 @@
-"""Uniform service composition: the Service protocol and the compose-and-run runner.
+"""Service hierarchy and the compose-and-run runner.
 
-Services run concurrently until the first one exits; the runner then cancels
-the rest and shuts every service down in reverse order, so the last-listed
-dependency-independent cleanup (the sink's final flush) happens after every
-producer has stopped.
+A service is wired only via the bus: ``Service`` is an ABC holding the bus,
+``Publisher`` and ``Subscriber`` expose the bus capabilities, and concrete
+services declare what they are by their bases. Services run concurrently until
+the first one exits; the runner then cancels the rest and shuts every service
+down in reverse order, so the last-listed dependency-independent cleanup (the
+sink's final flush) happens after every producer has stopped.
 """
 
 import asyncio
 import signal
+from abc import ABC, abstractmethod
 from collections.abc import Sequence
-from typing import Protocol
 
 from loguru import logger
 
+from src.core.bus import EventBus
 
-class Service(Protocol):
-    """A long-running component with a uniform lifecycle.
 
-    Implementations conform structurally: ``run`` pumps or streams until
+class Service(ABC):
+    """A long-running component wired to the event bus.
+
+    Subclasses pick their capabilities via the ``Publisher``/``Subscriber``
+    mixins; the bus is set in the constructor. ``run`` pumps or streams until
     cancelled, ``shutdown`` releases resources idempotently and is called
     only after every run task has stopped.
     """
 
+    def __init__(self, bus: EventBus) -> None:
+        """Wire the service to the event bus.
+
+        Args:
+            bus: The bus this service publishes to or subscribes on.
+        """
+        self.bus = bus
+
+    @abstractmethod
     async def run(self) -> None:
         """Run until cancelled by the runner."""
-        ...
 
-    async def shutdown(self) -> None:
+    async def shutdown(self) -> None:  # noqa: B027 — deliberate no-op default; only the sink overrides
         """Release resources; idempotent and safe to call after run was cancelled."""
-        ...
+
+
+class Publisher(Service):
+    """A service capability mixin that publishes events to the bus."""
+
+    def publish(self, event: object) -> None:
+        """Publish an event to the bus.
+
+        Args:
+            event: The event to broadcast to subscribers.
+        """
+        self.bus.publish(event)
+
+
+class Subscriber(Service):
+    """A service capability mixin that subscribes to bus event types."""
+
+    def subscribe[T](self, event_types: set[type[T]] | None = None) -> asyncio.Queue[T]:
+        """Subscribe to events of the specified types.
+
+        Args:
+            event_types: Exact event types to receive, or None to receive every event.
+
+        Returns:
+            A typed queue delivering the subscribed events.
+        """
+        return self.bus.subscribe(event_types)
 
 
 def ensure_sigint() -> None:
