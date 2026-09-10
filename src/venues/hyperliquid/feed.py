@@ -42,6 +42,29 @@ RECONNECT_MULTIPLIER: Final = 2.0
 STABLE_CONNECTION_S: Final = 60.0
 
 
+def normalize_coin(arg: str) -> str:
+    """Normalize an outcome encoding argument to its ``#<encoding>`` coin form.
+
+    Args:
+        arg: Raw argument, either ``<encoding>`` or ``#<encoding>``, where the
+            encoding is ``10 * outcome_id + side``.
+
+    Returns:
+        The normalized coin, e.g. ``19251`` or ``#19251`` -> ``#19251``.
+
+    Raises:
+        ValueError: If the argument is not a non-negative integer encoding.
+    """
+    raw = arg.removeprefix("#")
+    try:
+        encoding = int(raw)
+    except ValueError:
+        raise ValueError(f"outcome encoding must be an integer: {arg!r}") from None
+    if encoding < 0:
+        raise ValueError(f"outcome encoding must be >= 0: {arg!r}")
+    return f"#{encoding}"
+
+
 def _encode_text(message: object) -> str:
     """Encode a message to JSON text, not bytes.
 
