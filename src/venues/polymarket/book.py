@@ -1,12 +1,14 @@
 """Order book state maintenance and Book publishing for the Polymarket CLOB feed."""
 
+import asyncio
 from decimal import Decimal
 
 from loguru import logger
 
 from src.common.models import POLYMARKET, Book, BookLevel
-from src.event_stream.bus import EventBus
-from src.polymarket.models import (
+from src.core.bus import EventBus
+from src.core.service import Publisher, ServiceMessages, Subscriber
+from src.venues.polymarket.models import (
     FeedEvent,
     StampedBookEvent,
     StampedPriceChangeEvent,
@@ -45,20 +47,37 @@ def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLeve
     ]
 
 
-class ClobBookService:
+class ClobBookService(Publisher, Subscriber):
     """Maintains per-asset book state from feed events and publishes full books to the bus."""
 
+    SUBSCRIBES_TO: ServiceMessages = (StampedBookEvent, StampedPriceChangeEvent)
+
+    PUBLISHES: ServiceMessages = (Book,)
+
     def __init__(self, asset_ids: list[str], bus: EventBus) -> None:
-        """Store subscribed assets and start with empty books.
+        """Store subscribed assets, subscribe to stamped feed events and start with empty books.
 
         Args:
             asset_ids: ERC-1155 token ids whose books we maintain.
-            bus: Event bus to publish full Book updates on.
+            bus: Event bus carrying stamped feed events; this service subscribes
+                to its own feed-event queue and publishes full Book updates back.
         """
         self._asset_ids = frozenset(asset_ids)
-        self._bus = bus
+        super().__init__(bus)
+        self._queue: asyncio.Queue[FeedEvent] = self.subscribe(
+            {StampedBookEvent, StampedPriceChangeEvent}
+        )
         self._bids: dict[str, dict[Decimal, Decimal]] = {asset: {} for asset in asset_ids}
         self._asks: dict[str, dict[Decimal, Decimal]] = {asset: {} for asset in asset_ids}
+
+    async def run(self) -> None:
+        """Pump stamped feed events from the bus into book state until cancelled.
+
+        The queue is type-filtered to stamped feed events, so no other bus
+        traffic reaches book state.
+        """
+        while True:
+            self.handle_event(await self._queue.get())
 
     def handle_event(self, event: FeedEvent) -> None:
         """Apply a stamped feed event to the book state.
@@ -124,7 +143,7 @@ class ClobBookService:
             seq_id=event.seq_id,
             received_ts_ms=event.received_ts_ms,
         )
-        self._bus.publish(book)
+        self.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
         logger.info(
