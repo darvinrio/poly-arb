@@ -58,6 +58,12 @@ def _encode_text(message: object) -> str:
 class L2Feed(Publisher):
     """Streams raw HIP-4 l2 and l2Book channel events for the given outcome coins."""
 
+    PUBLISHES: tuple[type[object], ...] = (
+        StampedL2Snapshot,
+        StampedL2Update,
+        StampedL2BookSnapshot,
+    )
+
     def __init__(self, coins: Sequence[str], bus: EventBus) -> None:
         """Store the outcome coins to subscribe to and wire the feed to the bus.
 

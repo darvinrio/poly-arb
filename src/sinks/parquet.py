@@ -223,6 +223,7 @@ class ParquetSink(Subscriber):
                 names=frozenset(f.name for f in info.fields),
             )
             model_types.add(model)
+        self.SUBSCRIBES_TO = tuple(self._registry)
         self._queue: asyncio.Queue[msgspec.Struct] = self.subscribe(model_types)
         logger.info(
             "parquet sink subscribed to bus, filtered to {} model types: {}",

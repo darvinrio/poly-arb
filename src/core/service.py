@@ -2,10 +2,13 @@
 
 A service is wired only via the bus: ``Service`` is an ABC holding the bus,
 ``Publisher`` and ``Subscriber`` expose the bus capabilities, and concrete
-services declare what they are by their bases. Services run concurrently until
-the first one exits; the runner then cancels the rest and shuts every service
-down in reverse order, so the last-listed dependency-independent cleanup (the
-sink's final flush) happens after every producer has stopped.
+services declare what they are by their bases. Every service also declares its
+wiring as class-level ``SUBSCRIBES_TO``/``PUBLISHES`` tuples, which the runner
+logs at startup so the declared topology is verifiable on every run. Services
+run concurrently until the first one exits; the runner then cancels the rest
+and shuts every service down in reverse order, so the last-listed
+dependency-independent cleanup (the sink's final flush) happens after every
+producer has stopped.
 """
 
 import asyncio
@@ -24,8 +27,16 @@ class Service(ABC):
     Subclasses pick their capabilities via the ``Publisher``/``Subscriber``
     mixins; the bus is set in the constructor. ``run`` pumps or streams until
     cancelled, ``shutdown`` releases resources idempotently and is called
-    only after every run task has stopped.
+    only after every run task has stopped. Subclasses also declare their bus
+    wiring with ``SUBSCRIBES_TO``/``PUBLISHES`` tuples, so grepping those
+    names gives the full topology map.
     """
+
+    SUBSCRIBES_TO: tuple[type[object], ...] = ()
+    """Event types this service consumes; ``()`` when none are subscribed or derived at runtime."""
+
+    PUBLISHES: tuple[type[object], ...] = ()
+    """Event types this service produces; ``()`` when it publishes nothing."""
 
     def __init__(self, bus: EventBus) -> None:
         """Wire the service to the event bus.
@@ -86,7 +97,8 @@ async def run_all(services: Sequence[Service]) -> None:
     Fail-fast: when any service exits — normally or with an error — the
     remaining run tasks are cancelled and each service shuts down in reverse
     order. The first service error is re-raised after cleanup completes, so
-    shutdown (and the sink's final flush) always runs.
+    shutdown (and the sink's final flush) always runs. Before starting, the
+    declared topology of every service is logged, one line per service.
 
     Args:
         services: Services to run, in start order; shutdown reverses this order.
@@ -94,6 +106,13 @@ async def run_all(services: Sequence[Service]) -> None:
     Raises:
         BaseException: The exception raised by the first failing service, if any.
     """
+    for service in services:
+        logger.info(
+            "{} topology: subscribes=[{}] publishes=[{}]",
+            type(service).__name__,
+            ", ".join(t.__name__ for t in service.SUBSCRIBES_TO),
+            ", ".join(t.__name__ for t in service.PUBLISHES),
+        )
     tasks = [asyncio.create_task(s.run(), name=type(s).__name__) for s in services]
     error: BaseException | None = None
     try:

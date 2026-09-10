@@ -36,6 +36,8 @@ STABLE_CONNECTION_S: Final = 60.0
 class ClobMarketFeed(Publisher):
     """Streams raw CLOB market channel events for the given assets."""
 
+    PUBLISHES: tuple[type[object], ...] = (StampedBookEvent, StampedPriceChangeEvent)
+
     def __init__(self, asset_ids: Sequence[str], bus: EventBus) -> None:
         """Store the asset ids to subscribe to and wire the feed to the bus.
 

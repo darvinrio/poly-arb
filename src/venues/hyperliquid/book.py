@@ -75,6 +75,14 @@ def _side_drift(maintained: dict[Decimal, Decimal], snapshot: list[WsLevel], sid
 class OutcomeBookService(Publisher, Subscriber):
     """Maintains per-coin book state from feed events and publishes full books to the bus."""
 
+    SUBSCRIBES_TO: tuple[type[object], ...] = (
+        StampedL2Snapshot,
+        StampedL2Update,
+        StampedL2BookSnapshot,
+    )
+
+    PUBLISHES: tuple[type[object], ...] = (Book,)
+
     def __init__(self, coins: list[str], bus: EventBus) -> None:
         """Store subscribed coins, subscribe to stamped feed events and start with empty books.
 
