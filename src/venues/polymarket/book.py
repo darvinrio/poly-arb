@@ -7,7 +7,7 @@ from loguru import logger
 
 from src.common.models import POLYMARKET, Book, BookLevel
 from src.core.bus import EventBus
-from src.core.service import Publisher, Subscriber
+from src.core.service import Publisher, ServiceMessages, Subscriber
 from src.venues.polymarket.models import (
     FeedEvent,
     StampedBookEvent,
@@ -50,9 +50,9 @@ def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLeve
 class ClobBookService(Publisher, Subscriber):
     """Maintains per-asset book state from feed events and publishes full books to the bus."""
 
-    SUBSCRIBES_TO: tuple[type[object], ...] = (StampedBookEvent, StampedPriceChangeEvent)
+    SUBSCRIBES_TO: ServiceMessages = (StampedBookEvent, StampedPriceChangeEvent)
 
-    PUBLISHES: tuple[type[object], ...] = (Book,)
+    PUBLISHES: ServiceMessages = (Book,)
 
     def __init__(self, asset_ids: list[str], bus: EventBus) -> None:
         """Store subscribed assets, subscribe to stamped feed events and start with empty books.

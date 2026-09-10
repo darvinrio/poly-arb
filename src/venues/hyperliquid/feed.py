@@ -13,7 +13,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
 from src.core.bus import EventBus
-from src.core.service import Publisher
+from src.core.service import Publisher, ServiceMessages
 from src.venues.hyperliquid.models import (
     FeedEvent,
     IgnoredEnvelope,
@@ -58,7 +58,7 @@ def _encode_text(message: object) -> str:
 class L2Feed(Publisher):
     """Streams raw HIP-4 l2 and l2Book channel events for the given outcome coins."""
 
-    PUBLISHES: tuple[type[object], ...] = (
+    PUBLISHES: ServiceMessages = (
         StampedL2Snapshot,
         StampedL2Update,
         StampedL2BookSnapshot,

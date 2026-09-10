@@ -7,7 +7,7 @@ from loguru import logger
 
 from src.common.models import HYPERLIQUID, Book, BookLevel
 from src.core.bus import EventBus
-from src.core.service import Publisher, Subscriber
+from src.core.service import Publisher, ServiceMessages, Subscriber
 from src.venues.hyperliquid.models import (
     FeedEvent,
     StampedL2BookSnapshot,
@@ -75,13 +75,13 @@ def _side_drift(maintained: dict[Decimal, Decimal], snapshot: list[WsLevel], sid
 class OutcomeBookService(Publisher, Subscriber):
     """Maintains per-coin book state from feed events and publishes full books to the bus."""
 
-    SUBSCRIBES_TO: tuple[type[object], ...] = (
+    SUBSCRIBES_TO: ServiceMessages = (
         StampedL2Snapshot,
         StampedL2Update,
         StampedL2BookSnapshot,
     )
 
-    PUBLISHES: tuple[type[object], ...] = (Book,)
+    PUBLISHES: ServiceMessages = (Book,)
 
     def __init__(self, coins: list[str], bus: EventBus) -> None:
         """Store subscribed coins, subscribe to stamped feed events and start with empty books.

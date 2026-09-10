@@ -13,7 +13,7 @@ from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
 from src.core.bus import EventBus
-from src.core.service import Publisher
+from src.core.service import Publisher, ServiceMessages
 from src.venues.polymarket.models import (
     BookEvent,
     FeedEvent,
@@ -36,7 +36,7 @@ STABLE_CONNECTION_S: Final = 60.0
 class ClobMarketFeed(Publisher):
     """Streams raw CLOB market channel events for the given assets."""
 
-    PUBLISHES: tuple[type[object], ...] = (StampedBookEvent, StampedPriceChangeEvent)
+    PUBLISHES: ServiceMessages = (StampedBookEvent, StampedPriceChangeEvent)
 
     def __init__(self, asset_ids: Sequence[str], bus: EventBus) -> None:
         """Store the asset ids to subscribe to and wire the feed to the bus.

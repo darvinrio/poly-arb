@@ -20,6 +20,9 @@ from loguru import logger
 
 from src.core.bus import EventBus
 
+type ServiceMessages = tuple[type[object], ...]
+"""Bus message types declared by a service, for ``SUBSCRIBES_TO``/``PUBLISHES`` wiring."""
+
 
 class Service(ABC):
     """A long-running component wired to the event bus.
@@ -32,10 +35,10 @@ class Service(ABC):
     names gives the full topology map.
     """
 
-    SUBSCRIBES_TO: tuple[type[object], ...] = ()
+    SUBSCRIBES_TO: ServiceMessages = ()
     """Event types this service consumes; ``()`` when none are subscribed or derived at runtime."""
 
-    PUBLISHES: tuple[type[object], ...] = ()
+    PUBLISHES: ServiceMessages = ()
     """Event types this service produces; ``()`` when it publishes nothing."""
 
     def __init__(self, bus: EventBus) -> None:
