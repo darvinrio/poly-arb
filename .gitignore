@@ -22,3 +22,6 @@ wheels/
 
 # Logs
 *.log
+
+# HTML
+*.html
