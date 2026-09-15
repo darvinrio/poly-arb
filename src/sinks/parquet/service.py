@@ -22,7 +22,7 @@ from loguru import logger
 
 from src.core.bus import EventBus
 from src.core.service import Subscriber
-from src.sinks.schema import polars_schema, row_builder
+from src.sinks.parquet.schema import polars_schema, row_builder
 
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""
