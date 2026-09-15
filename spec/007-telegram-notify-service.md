@@ -48,4 +48,4 @@ Add a Telegram sink in `src/sinks/telegram/` that subscribes to the `EventBus` v
 |---|---|---|---|
 | 1 | Chore: restructure `src/sinks/` into `src/sinks/parquet/` package, update the 4 import sites | Short PM main run (~1 min → Ctrl-C) still records `data/polymarket_book/...` exactly as before; `script/ingest` imports resolve; `ruff`/`ty` clean | 41e37ab |
 | 2 | Deps + config + `TelegramService` + standalone `__main__` (sample publisher, Int/String handlers) | `uv run python -m src.sinks.telegram` → a Telegram message lands in the chat every 1–5s; Ctrl-C exits clean; `ruff`/`ty` clean | 05c6bd5 |
-| 3 | Hardening: 429 `retry_after` backoff, 4096-char truncation, drop-warning rate limiting | Same run still delivers; with a deliberately wrong chat id the service logs drop warnings and keeps running instead of crashing | — |
+| 3 | Hardening: 429 `retry_after` backoff, 4096-char truncation, drop-warning rate limiting | Same run still delivers; with a deliberately wrong chat id the service logs drop warnings and keeps running instead of crashing | f4ffbc2 |
