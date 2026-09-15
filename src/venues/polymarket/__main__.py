@@ -11,7 +11,7 @@ from src.common.logs import setup_logging
 from src.common.models import Book
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
-from src.sinks.parquet import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
+from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
 from src.venues.polymarket.book import ClobBookService
 from src.venues.polymarket.feed import ClobMarketFeed
 from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
