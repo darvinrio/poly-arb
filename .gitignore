@@ -28,3 +28,6 @@ wheels/
 
 # Mac OS
 .DS_Store
+
+# JSON
+*.json
