@@ -2,12 +2,14 @@
 
 Loads the TOML config (optional venue sections, ``[arb]`` detector defaults and
 ``[[pairs]]`` whose legs must reference subscribed instruments), validates it
-fail-fast and logs the resolved instruments and pairs so the config state is
-human-verifiable. This step is validation-only; the detector and sink wiring
-are composed here once they land.
+fail-fast and logs the resolved instruments and pairs. With ``--dry-run`` it
+stops there; otherwise it composes the venue feeds/books and the
+``ArbDetectService`` on one bus — the detector keeps the latest book per pair
+asset and publishes ``ArbSignal`` when a pair's long condition fires.
 """
 
 import argparse
+import asyncio
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -17,6 +19,13 @@ from loguru import logger
 
 from script.arb.config import ConfigError, ResolvedArb, load_config, resolve
 from src.common.logs import setup_logging
+from src.core.bus import EventBus
+from src.core.service import Service, ensure_sigint, run_all
+from src.strategies.arb.service import ArbDetectService
+from src.venues.hyperliquid.book import OutcomeBookService
+from src.venues.hyperliquid.feed import L2Feed
+from src.venues.polymarket.book import ClobBookService
+from src.venues.polymarket.feed import ClobMarketFeed
 
 USAGE = "usage: uv run python -m script.arb <config.toml> [--dry-run]"
 
@@ -82,8 +91,31 @@ def _log_dry_run(resolved: ResolvedArb) -> None:
     logger.info("dry-run ok: config valid, no connections made")
 
 
+def _wire(resolved: ResolvedArb) -> list[Service]:
+    """Compose the arb pipeline: one bus, the detector and the configured venues' services.
+
+    Args:
+        resolved: Validated arb inputs; each venue section present becomes a
+            feed/book service pair, and every pair leg references one of them.
+
+    Returns:
+        Services in start order (detector first, mirroring the sink-first
+        ingest wiring); ``run_all`` shuts them down in reverse.
+    """
+    bus = EventBus()
+    detector = ArbDetectService(bus, resolved.pairs)
+    services: list[Service] = [detector]
+    if resolved.polymarket_assets:
+        services.append(ClobBookService(list(resolved.polymarket_assets), bus))
+        services.append(ClobMarketFeed(resolved.polymarket_assets, bus))
+    if resolved.hyperliquid_coins:
+        services.append(OutcomeBookService(list(resolved.hyperliquid_coins), bus))
+        services.append(L2Feed(resolved.hyperliquid_coins, bus))
+    return services
+
+
 def main(argv: list[str]) -> None:
-    """Load and validate the config and log the resolved instruments and pairs.
+    """Load and validate the config; with ``--dry-run`` log the resolved state, else run.
 
     Args:
         argv: Config path plus optional flags (usually sys.argv[1:]).
@@ -105,9 +137,15 @@ def main(argv: list[str]) -> None:
     except ConfigError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
-    _log_dry_run(resolved)
-    if not args.dry_run:
-        logger.info("detector wiring not wired yet — this run validated the config only")
+    if args.dry_run:
+        _log_dry_run(resolved)
+        return
+    services = _wire(resolved)
+    try:
+        ensure_sigint()
+        asyncio.run(run_all(services))
+    except KeyboardInterrupt:
+        logger.info("stopped by user")
 
 
 if __name__ == "__main__":

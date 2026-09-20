@@ -40,7 +40,7 @@ legs = [
     { venue = "hyperliquid", asset = "41651", weight = "1" },
 ]
 
-# Same-venue long: buy man u win YES and NO on Polymarket.
+# Same-venue long: buy fulham win YES and NO on Polymarket.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
 id = 2
