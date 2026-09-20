@@ -40,10 +40,85 @@ legs = [
     { venue = "hyperliquid", asset = "41651", weight = "1" },
 ]
 
+# Cross-venue long: buy ful win YES on Hyperliquid and NO on Polymarket.
+# Fires when 1*ask_yes + 1*ask_no < 1.0 - edge at top of book.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+edge = "0.02"
+cooldown_ms = "5000"
+legs = [
+    { venue = "hyperliquid", asset = "41650", weight = "1" },
+    { venue = "polymarket", asset = "14806184849412534828748368371376026132404824404617182562523267822894903069912", weight = "1" },
+]
+
+# Cross-venue long: buy draw YES on Polymarket and NO on Hyperliquid.
+# Fires when 1*ask_yes + 1*ask_no < 1.0 - edge at top of book.
+[[pairs]]
+id = 3
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+edge = "0.02"
+cooldown_ms = "5000"
+legs = [
+    { venue = "polymarket", asset = "53078199907939452692695612743913759607314774497028541947439905165965966783194", weight = "1" },
+    { venue = "hyperliquid", asset = "41661", weight = "1" },
+]
+
+# Cross-venue long: buy draw YES on Hyperliquid and NO on Polymarket.
+# Fires when 1*ask_yes + 1*ask_no < 1.0 - edge at top of book.
+[[pairs]]
+id = 4
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+edge = "0.02"
+cooldown_ms = "5000"
+legs = [
+    { venue = "hyperliquid", asset = "41660", weight = "1" },
+    { venue = "polymarket", asset = "45558229298058113616641940439416028798832024402004374235162993991106451845818", weight = "1" },
+]
+
+# Cross-venue long: buy man u win YES on Polymarket and NO on Hyperliquid.
+# Fires when 1*ask_yes + 1*ask_no < 1.0 - edge at top of book.
+[[pairs]]
+id = 5
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+edge = "0.02"
+cooldown_ms = "5000"
+legs = [
+    { venue = "polymarket", asset = "81766879303002931068560593238963759948525221955495621233699520563712062067630", weight = "1" },
+    { venue = "hyperliquid", asset = "41671", weight = "1" },
+]
+
+# Cross-venue long: buy man u win YES on Hyperliquid and NO on Polymarket.
+# Fires when 1*ask_yes + 1*ask_no < 1.0 - edge at top of book.
+[[pairs]]
+id = 6
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+edge = "0.02"
+cooldown_ms = "5000"
+legs = [
+    { venue = "hyperliquid", asset = "41670", weight = "1" },
+    { venue = "polymarket", asset = "65566326292745293176528733169569029574274305032259956228524644635462777168823", weight = "1" },
+]
+
 # Same-venue long: buy fulham win YES and NO on Polymarket.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
-id = 2
+id = 7
 condition = "long"
 target = "1.0"
 min_size = "10"
@@ -56,7 +131,7 @@ legs = [
 # Same-venue long: buy draw YES and NO on Polymarket.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
-id = 2
+id = 8
 condition = "long"
 target = "1.0"
 min_size = "10"
@@ -69,7 +144,7 @@ legs = [
 # Same-venue long: buy man u win YES and NO on Polymarket.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
-id = 2
+id = 9
 condition = "long"
 target = "1.0"
 min_size = "10"
@@ -83,7 +158,7 @@ legs = [
 # Same-venue long: buy fulham win YES and NO on hyperliquid.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
-id = 2
+id = 10
 condition = "long"
 target = "1.0"
 min_size = "10"
@@ -96,7 +171,7 @@ legs = [
 # Same-venue long: buy draw YES and NO on hyperliquid.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
-id = 2
+id = 11
 condition = "long"
 target = "1.0"
 min_size = "10"
@@ -109,7 +184,7 @@ legs = [
 # Same-venue long: buy man u win YES and NO on hyperliquid.
 # Falls back to the [arb] defaults for edge and cooldown_ms.
 [[pairs]]
-id = 2
+id = 12
 condition = "long"
 target = "1.0"
 min_size = "10"
