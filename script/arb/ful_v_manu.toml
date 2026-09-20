@@ -78,3 +78,43 @@ legs = [
     { venue = "polymarket", asset = "81766879303002931068560593238963759948525221955495621233699520563712062067630", weight = "1" },
     { venue = "polymarket", asset = "65566326292745293176528733169569029574274305032259956228524644635462777168823", weight = "1" },
 ]
+
+
+# Same-venue long: buy fulham win YES and NO on hyperliquid.
+# Falls back to the [arb] defaults for edge and cooldown_ms.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+legs = [
+    { venue = "hyperliquid", asset = "41650", weight = "1" },
+    { venue = "hyperliquid", asset = "41651", weight = "1" },
+]
+
+# Same-venue long: buy draw YES and NO on hyperliquid.
+# Falls back to the [arb] defaults for edge and cooldown_ms.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+legs = [
+    { venue = "hyperliquid", asset = "41660", weight = "1" },
+    { venue = "hyperliquid", asset = "41661", weight = "1" },
+]
+
+# Same-venue long: buy man u win YES and NO on hyperliquid.
+# Falls back to the [arb] defaults for edge and cooldown_ms.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+legs = [
+    { venue = "hyperliquid", asset = "41670", weight = "1" },
+    { venue = "hyperliquid", asset = "41671", weight = "1" },
+]
