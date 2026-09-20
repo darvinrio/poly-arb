@@ -52,3 +52,29 @@ legs = [
     { venue = "polymarket", asset = "46900714887042582173014189973791547161533309084052128107556579142189816434541", weight = "1" },
     { venue = "polymarket", asset = "14806184849412534828748368371376026132404824404617182562523267822894903069912", weight = "1" },
 ]
+
+# Same-venue long: buy draw YES and NO on Polymarket.
+# Falls back to the [arb] defaults for edge and cooldown_ms.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+legs = [
+    { venue = "polymarket", asset = "53078199907939452692695612743913759607314774497028541947439905165965966783194", weight = "1" },
+    { venue = "polymarket", asset = "45558229298058113616641940439416028798832024402004374235162993991106451845818", weight = "1" },
+]
+
+# Same-venue long: buy man u win YES and NO on Polymarket.
+# Falls back to the [arb] defaults for edge and cooldown_ms.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+legs = [
+    { venue = "polymarket", asset = "81766879303002931068560593238963759948525221955495621233699520563712062067630", weight = "1" },
+    { venue = "polymarket", asset = "65566326292745293176528733169569029574274305032259956228524644635462777168823", weight = "1" },
+]
