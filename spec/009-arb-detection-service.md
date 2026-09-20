@@ -83,5 +83,5 @@ Existing venue services unchanged. Telegram gets `ArbSignal` formatter via the h
 |---|---|---|---|
 | 1 | `script/arb` config + `__main__` with `--dry-run` only: superset structs, strict validation incl. leg⊆instruments cross-check, sample TOML | `uv run python -m script.arb script/arb/manu_v_manc.toml --dry-run` logs resolved assets/coins/pairs/legs; malformed config exits 1 with a clear error | — |
 | 2 | models + `ArbDetectService`: book store, asset→pairs index, long condition, edge+cooldown firing, min_size gate; wire into main | Live run: DEBUG per-pair evaluation lines track cost/edge/state; a satisfied pair fires an INFO `arb_signal` line with pair_id, cost, edge, size | 0d0092a |
-| 3 | Parquet wiring: `(Book,"book")` + `(ArbSignal,"arb_signal")`; `--flush-rows` | `data/book/` and `data/arb_signal/` populate on a live run; `--test-alert` lands one synthetic `arb_signal` row | — |
+| 3 | Parquet wiring: `(Book,"book")` + `(ArbSignal,"arb_signal")`; `--flush-rows` | `data/book/` and `data/arb_signal/` populate on a live run; `--test-alert` lands one synthetic `arb_signal` row | 06ad2b1 |
 | 4 | Telegram: `format_signal` handler + wiring; `--test-alert` full path | `--test-alert` → message lands in chat (pair_id/edge/size/legs); a real fire also messages | — |
