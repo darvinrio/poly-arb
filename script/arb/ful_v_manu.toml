@@ -1,0 +1,54 @@
+# Arb detection config for `uv run python -m script.arb`.
+# Superset of the ingest config: [polymarket]/[hyperliquid] subscribe the
+# instruments (at least one venue required), [arb] carries the detector
+# defaults, and [[pairs]] declares arb pairs whose legs must reference
+# subscribed instruments.
+
+[arb]
+edge = "0.01"         # fire when cost < target - edge
+cooldown_ms = "2000"  # re-arm wait after a fire, per pair
+
+[polymarket]
+assets = [
+    "1000837890757751559514924356059032106512243932014716981666925130313828925440", # ful win - yes
+    "1000837890757751559514924356059032106512243932014716981666925130313828925441", # ful win - no
+    "1000837890757751559514924356059032106512243932014716981666925130313828925696", # draw - yes
+    "1000837890757751559514924356059032106512243932014716981666925130313828925697", # draw - no
+    "1000837890757751559514924356059032106512243932014716981666925130313828925952", # man u win - yes
+    "1000837890757751559514924356059032106512243932014716981666925130313828925953", # man u win - no
+]
+
+[hyperliquid]
+coins = [
+    "41650", "41651", # Fulham win - yes, no
+    "41660", "41661", # Draw - yes, no
+    "41670", "41671", # Man U win - yes, no
+]
+
+# Cross-venue long: buy ful win YES on Polymarket and NO on Hyperliquid.
+# Fires when 1*ask_yes + 1*ask_no < 1.0 - edge at top of book.
+[[pairs]]
+id = 1
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"      # inert in the detector; for the execution stage
+edge = "0.02"
+cooldown_ms = "5000"
+legs = [
+    { venue = "polymarket", asset = "1000837890757751559514924356059032106512243932014716981666925130313828925440", weight = "1" },
+    { venue = "hyperliquid", asset = "41651", weight = "1" },
+]
+
+# Same-venue long: buy man u win YES and NO on Polymarket.
+# Falls back to the [arb] defaults for edge and cooldown_ms.
+[[pairs]]
+id = 2
+condition = "long"
+target = "1.0"
+min_size = "10"
+max_size = "500"
+legs = [
+    { venue = "polymarket", asset = "1000837890757751559514924356059032106512243932014716981666925130313828925440", weight = "1" },
+    { venue = "polymarket", asset = "1000837890757751559514924356059032106512243932014716981666925130313828925441", weight = "1" },
+]
