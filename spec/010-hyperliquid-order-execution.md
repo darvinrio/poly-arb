@@ -22,8 +22,21 @@ A standalone, in-memory **execution SDK**: a venue-agnostic `StandardOrder` (`ve
 - **Signing is ported, not hand-rolled**: port `action_hash` / phantom-agent EIP-712 / `sign_l1_action` from `hyperliquid-python-sdk` verbatim (msgpack action hash → `source="a"`, chainId `1337`, domain `Exchange` v1, `verifyingContract=0x0`). Deps `msgpack`, `eth-account`, `eth-utils`. No sync `requests`/`websocket-client`.
 - **Exact msgpack field order**: action `{"type":"order","orders":[{a,b,p,s,r,t[,c]}],"grouping":"na"}` built in insertion order; price/size encoded as plain decimal strings (no exponent, no trailing-zero drift).
 - **Nonce**: monotonic epoch-ms counter held in the client (`max(now_ms, last + 1)`), assigned with no intervening `await` so concurrent calls cannot collide or regress. No `expiresAfter`.
-- **Error boundary**: non-200 or top-level `{"status":"err","response":...}` (bad signature, rate limit) raises `ExecutionError`. Per-order `statuses` entries — `resting`, `filled`, or `{error}` — become an `OrderResult`; the documented batch-level single-error case maps onto the single order's result. Cancel `statuses` become `CancelResult`.
-- **Idempotency**: `client_order_id` is sent as `c`; a generated cloid lets a failed transport be retried/cancelled safely. No automatic retries.
+- **Error boundary**: non-200 or top-level `{"status":"err","response":...}` (bad signature, rate limit) raises `ExecutionError` (carrying the assigned `client_order_id` when present). Per-order `statuses` entries — `resting`, `filled`, or `{error}` — become an `OrderResult`; the documented batch-level single-error case maps onto the single order's result. Cancel `statuses` become `CancelResult`.
+- **No automatic retries (v1)**: the client performs exactly one POST per call and never resubmits. `client_order_id` is still sent as `c` (a generated cloid when absent) so a failed transport can be manually reconciled or cancelled. Transport and non-200 failures raise `ExecutionError` carrying the assigned `client_order_id`.
+- **Failure taxonomy** (drives the no-retry rule):
+
+| Failure | Processed? | Policy |
+|---|---|---|
+| `ConnectError`, `ConnectTimeout`, `PoolTimeout`, DNS/TLS | No — never left the client | future-safe retry candidate; v1 surfaces anyway |
+| HTTP `429` (rate limit) | No — rejected pre-processing | future-safe retry candidate; v1 surfaces |
+| HTTP `200` top-level `{"status":"err"}` | No | definitive failure → `ExecutionError` |
+| HTTP `200` per-order `{error}` | No | definitive → `OrderResult(status="error")` |
+| `ReadTimeout`/`WriteTimeout`/`ReadError`/`RemoteProtocolError`, any post-send failure, `5xx` | Unknown — may have landed | **never** silently retried; surface `ExecutionError` + `client_order_id` |
+
+- A timed-out place is the dangerous case: the operator's only safe recovery is `cancelByCloid` (proving absence) then re-place. Cancels are idempotent — a duplicate cancel returns `MissingOrder` ("never placed, already canceled, or filled", `docs/hyperliquid/orders/Errors.md`).
+- **Idempotency**: `client_order_id` is sent as `c`; a generated cloid lets a failed transport be cancelled safely. Whether the exchange itself rejects a reused cloid is **unverified** (TODO 5) and must not be relied on for automatic retries.
+- **cloid on errors**: `ExecutionError` carries `client_order_id` (`str | None`); the client logs it on any ambiguous transport failure so a timed-out place is recoverable without retrying.
 - **Secrets**: `DOSAI_PK` read from env via `load_dotenv` in `script/exec/config.py` (same pattern as `src/sinks/telegram/config.py`); the private key is never logged. The wallet address is derived with `eth_account.Account.from_key(...).address`, lowercased.
 - **Offline signing proof**: `--selfcheck` recovers the signer from a signed action and asserts it equals the configured address — catches the `SigningIssues.md` failure class without touching the exchange.
 - **Mainnet only**: `base_url` fixed to `https://api.hyperliquid.xyz/exchange`; dummy account + small live trade is the confirmation gate for the inferred grid.
@@ -41,16 +54,17 @@ A standalone, in-memory **execution SDK**: a venue-agnostic `StandardOrder` (`ve
 | EIP-712 | domain `Exchange` v1, chainId `1337`, `verifyingContract 0x0`; source `a` (mainnet) |
 | Nonce | monotonic epoch ms |
 | cloid | `0x` + 32 hex (128-bit) |
+| Automatic retries (v1) | `0` |
 | Default timeout | 10s |
 | Env var | `DOSAI_PK` |
 | Deps added | `msgpack`, `eth-account`, `eth-utils` |
-| CLI | `uv run python -m script.exec place|cancel|cancel-by-cloid [...] [--dry-run] [--selfcheck]` |
+| CLI | `uv run python -m script.exec` with subcommands `place [--cloid 0x...]`, `cancel`, `cancel-by-cloid`; global `[--dry-run] [--selfcheck]` |
 
 ## Standard models (fields, zero code)
 - `StandardOrder`: `venue` (Literal["hyperliquid"]), `asset_id` (str), `direction` (Literal["buy","sell"]), `size` (Decimal), `price` (Decimal), `order_type` (Literal["limit"] = "limit"), `tif` (Literal["gtc","ioc","alo"] = "gtc"), `reduce_only` (bool = False), `client_order_id` (str | None = None)
 - `OrderResult`: `status` (Literal["resting","filled","error"]), `oid` (int | None), `filled_size` (Decimal | None), `avg_price` (Decimal | None), `error` (str | None), `client_order_id` (str | None)
 - `CancelResult`: `status` (Literal["success","error"]), `error` (str | None)
-- `ExecutionError`: raised for transport / non-200 / top-level `status == "err"`
+- `ExecutionError`: raised for transport / non-200 / top-level `status == "err"`; carries `client_order_id` (`str | None`) so an ambiguous timed-out place can be reconciled
 
 ## Service topology (target state)
 | Service | Bases | SUBSCRIBES_TO | PUBLISHES |
@@ -78,3 +92,4 @@ No bus service is added or changed. The client is a plain object; a future strat
 | 2 | `src/venues/hyperliquid/signing.py` (ported) + `--selfcheck` | `uv run python -m script.exec --selfcheck` signs a fixed action and logs `recovered == configured address`; a deliberately wrong key reports mismatch | — |
 | 3 | Live `place_order` on mainnet dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px>` returns an `OrderResult` (resting/filled) with oid logged; the outcome grid (5dp price, integer size, $10 min) is confirmed against the exchange | — |
 | 4 | `cancel` by oid and `cancel_by_cloid` | `uv run python -m script.exec cancel --asset <coin> --oid <oid>` and `... cancel-by-cloid --asset <coin> --cloid <cloid>` each log a `CancelResult`; cancelling the task-3 order succeeds | — |
+| 5 | Verify cloid idempotency + `ExecutionError.client_order_id` on live dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px> --cloid 0x<fixed>` twice: the second submit is rejected with an explicit error (not a second working order) and the first remains the only order on the book; the exact error string is logged to lock the manual-recovery procedure; a forced timeout surfaces an `ExecutionError` whose `client_order_id` matches the submitted cloid | — |
