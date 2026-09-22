@@ -1,0 +1,603 @@
+"""Hyperliquid HIP-4 execution: validation, conversion, signing and transport.
+
+This module owns the HIP-4 grid, inferred from live outcome books because
+``outcomeMeta`` exposes no ``szDecimals`` or tick and the official SDK's
+``asset_to_sz_decimals`` only covers ``spotMeta``: prices carry at most 5
+decimal places, sizes are integral (``szDecimals = 0``), notional is at least
+10 USDC and ``0 < price <= 1``. Validation fails closed — if quantization
+would change a value the order is rejected, never silently rounded.
+
+Order conversion produces the exchange's ``a,b,p,s,r,t,c`` wire shape and
+:class:`HyperliquidExecutionClient` signs and POSTs it over one long-lived
+``httpx.AsyncClient``. The client performs exactly one POST per call and never
+retries: an ambiguous transport failure raises ``ExecutionError`` carrying the
+assigned cloid so the operator can cancel-by-cloid before re-placing.
+"""
+
+import secrets
+import time
+from decimal import Decimal, InvalidOperation
+from typing import Any, Final, Literal
+
+import httpx
+from eth_account.signers.local import LocalAccount
+from loguru import logger
+from msgspec import Struct
+
+from src.execution.client import ExecutionError
+from src.execution.models import (
+    CancelResult,
+    ExecutionVenue,
+    OrderResult,
+    StandardOrder,
+    TimeInForce,
+)
+from src.venues.hyperliquid.feed import normalize_coin
+from src.venues.hyperliquid.signing import sign_l1_action
+
+EXCHANGE_URL: Final = "https://api.hyperliquid.xyz/exchange"
+"""Mainnet exchange endpoint; the only environment in v1."""
+
+DEFAULT_TIMEOUT_S: Final = 10.0
+"""Default HTTP timeout for one exchange call, in seconds."""
+
+OUTCOME_ASSET_OFFSET: Final = 100_000_000
+"""HIP-4 outcome asset id offset: ``asset = OUTCOME_ASSET_OFFSET + encoding``."""
+
+MAX_PRICE_DECIMALS: Final = 5
+"""Maximum decimal places the exchange accepts on an outcome price."""
+
+MIN_NOTIONAL: Final = Decimal("1")
+"""Minimum order value in USDC (``size * price``)."""
+
+HlTif = Literal["Alo", "Ioc", "Gtc"]
+"""Hyperliquid limit time-in-force wire values."""
+
+TIF_WIRE: Final[dict[TimeInForce, HlTif]] = {"gtc": "Gtc", "ioc": "Ioc", "alo": "Alo"}
+"""Standard time-in-force to Hyperliquid wire value."""
+
+
+class HlLimitType(Struct):
+    """Hyperliquid limit order type wire value."""
+
+    tif: HlTif
+
+
+class HlOrderType(Struct):
+    """Hyperliquid order type wire value; v1 only carries the limit variant."""
+
+    limit: HlLimitType
+
+
+class HlOrder(Struct):
+    """A Hyperliquid order wire (``a,b,p,s,r,t,c``) ready for signing.
+
+    Field order is the exchange's wire order and must not change: the action
+    hash is msgpack over these keys in insertion order.
+    """
+
+    a: int
+    b: bool
+    p: str
+    s: str
+    r: bool
+    t: HlOrderType
+    c: str
+
+
+def hl_asset_id(asset_id: str) -> int:
+    """Convert a venue-native outcome coin to its Hyperliquid asset id.
+
+    Args:
+        asset_id: Outcome coin, ``<encoding>`` or ``#<encoding>``, where the
+            encoding is ``10 * outcome_id + side``.
+
+    Returns:
+        The exchange asset id ``OUTCOME_ASSET_OFFSET + encoding``.
+
+    Raises:
+        ExecutionError: If the asset id is not a non-negative integer encoding.
+    """
+    try:
+        encoding = int(normalize_coin(asset_id).removeprefix("#"))
+    except ValueError as exc:
+        raise ExecutionError(f"malformed asset id (expected '#<encoding>'): {asset_id!r}") from exc
+    return OUTCOME_ASSET_OFFSET + encoding
+
+
+def _decimal_to_wire(value: Decimal) -> str:
+    """Render a grid-valid Decimal as a plain wire string.
+
+    Normalizes away trailing zeros and always emits fixed-point notation, so a
+    value never drifts into scientific notation on the signed payload.
+
+    Args:
+        value: A finite Decimal already validated against the venue grid.
+
+    Returns:
+        The value as a plain decimal string, e.g. ``0.5`` or ``20``.
+    """
+    text = format(value.normalize(), "f")
+    return "0" if text == "-0" else text
+
+
+def _validate_cloid(cloid: str) -> str:
+    """Validate a client order id and normalize it to lowercase.
+
+    Args:
+        cloid: Candidate ``0x`` + 32 hex character string.
+
+    Returns:
+        The lowercased cloid.
+
+    Raises:
+        ExecutionError: If the cloid is not ``0x`` followed by exactly 32 hex chars.
+    """
+    if not cloid.startswith("0x") or len(cloid) != 34:
+        raise ExecutionError(f"malformed client order id (expected 0x + 32 hex): {cloid!r}")
+    try:
+        int(cloid[2:], 16)
+    except ValueError as exc:
+        raise ExecutionError(
+            f"malformed client order id (expected 0x + 32 hex): {cloid!r}"
+        ) from exc
+    return cloid.lower()
+
+
+def generate_cloid() -> str:
+    """Generate a fresh 128-bit client order id.
+
+    Returns:
+        A ``0x`` + 32 hex character cloid.
+    """
+    return f"0x{secrets.token_hex(16)}"
+
+
+def _validate_size(size: Decimal) -> None:
+    """Check a size against the HIP-4 grid.
+
+    Args:
+        size: Candidate order size.
+
+    Raises:
+        ExecutionError: If the size is not finite, not > 0 or not integral.
+    """
+    if not size.is_finite():
+        raise ExecutionError(f"size must be finite: {size}")
+    if size <= 0:
+        raise ExecutionError(f"size must be > 0: {size}")
+    if size != size.to_integral_value():
+        raise ExecutionError(f"size must be integral (szDecimals is 0): {size}")
+
+
+def _validate_price(price: Decimal) -> None:
+    """Check a price against the HIP-4 grid.
+
+    Args:
+        price: Candidate limit price.
+
+    Raises:
+        ExecutionError: If the price is not finite, not within ``(0, 1]`` or
+            carries more than ``MAX_PRICE_DECIMALS`` decimal places.
+    """
+    if not price.is_finite():
+        raise ExecutionError(f"price must be finite: {price}")
+    if price <= 0:
+        raise ExecutionError(f"price must be > 0: {price}")
+    if price > 1:
+        raise ExecutionError(f"price must be <= 1: {price}")
+    quantum = Decimal(1).scaleb(-MAX_PRICE_DECIMALS)
+    try:
+        quantized = price.quantize(quantum)
+    except InvalidOperation as exc:
+        raise ExecutionError(f"price must have at most {MAX_PRICE_DECIMALS} dp: {price}") from exc
+    if quantized != price:
+        raise ExecutionError(f"price must have at most {MAX_PRICE_DECIMALS} dp: {price}")
+
+
+def convert_order(order: StandardOrder) -> HlOrder:
+    """Validate a standardized order against the HIP-4 grid and convert it to a wire order.
+
+    Validation fails closed: a price beyond 5 decimal places, a fractional size,
+    a non-positive value or a notional below 10 USDC is rejected rather than
+    rounded onto the grid.
+
+    Args:
+        order: The standardized limit order.
+
+    Returns:
+        The Hyperliquid wire order with the asset id, wire price/size strings
+        and the cloid that was supplied or generated.
+
+    Raises:
+        ExecutionError: If the venue is unsupported, the asset id is malformed or
+            any grid constraint is violated.
+    """
+    if order.venue != "hyperliquid":
+        raise ExecutionError(f"unsupported venue: {order.venue!r}")
+    _validate_size(order.size)
+    _validate_price(order.price)
+    if order.size * order.price < MIN_NOTIONAL:
+        raise ExecutionError(
+            f"notional {order.size * order.price} < {MIN_NOTIONAL} USDC minimum:"
+            f" size {order.size} * price {order.price}"
+        )
+    cloid = _validate_cloid(order.client_order_id) if order.client_order_id else generate_cloid()
+    return HlOrder(
+        a=hl_asset_id(order.asset_id),
+        b=order.direction == "buy",
+        p=_decimal_to_wire(order.price),
+        s=_decimal_to_wire(order.size),
+        r=order.reduce_only,
+        t=HlOrderType(limit=HlLimitType(tif=TIF_WIRE[order.tif])),
+        c=cloid,
+    )
+
+
+def order_action(order: HlOrder) -> dict[str, Any]:
+    """Wrap one wire order in the exchange's ``order`` action.
+
+    Keys are inserted in the exchange's order — ``type``, ``orders``,
+    ``grouping`` and within each order ``a,b,p,s,r,t,c`` — because the action is
+    msgpack-hashed in insertion order before signing (``SigningIssues.md``). The
+    returned dict is used both as the signed action and the POST payload.
+
+    Args:
+        order: A converted Hyperliquid wire order.
+
+    Returns:
+        The single-order action with ``grouping`` set to ``"na"``.
+    """
+    return {
+        "type": "order",
+        "orders": [
+            {
+                "a": order.a,
+                "b": order.b,
+                "p": order.p,
+                "s": order.s,
+                "r": order.r,
+                "t": {"limit": {"tif": order.t.limit.tif}},
+                "c": order.c,
+            }
+        ],
+        "grouping": "na",
+    }
+
+
+def cancel_action(asset_id: str, oid: int) -> dict[str, Any]:
+    """Build the exchange's ``cancel`` action for one order id.
+
+    Keys are inserted in the exchange's order (``type``, then each cancel's
+    ``a``/``o``) because the action is msgpack-hashed in insertion order before
+    signing. The optional ``fast`` flag is omitted: the exchange rejects actions
+    hashed with ``f: false`` (``Exchange.md``).
+
+    Args:
+        asset_id: Venue-native outcome coin the order lives on.
+        oid: Exchange order id to cancel.
+
+    Returns:
+        The single-cancel action, ready to sign and POST.
+
+    Raises:
+        ExecutionError: If the asset id is malformed.
+    """
+    return {"type": "cancel", "cancels": [{"a": hl_asset_id(asset_id), "o": oid}]}
+
+
+def cancel_by_cloid_action(asset_id: str, cloid: str) -> dict[str, Any]:
+    """Build the exchange's ``cancelByCloid`` action for one client order id.
+
+    Keys are inserted in the exchange's order (``type``, then each cancel's
+    ``asset``/``cloid``) because the action is msgpack-hashed in insertion order
+    before signing. The optional ``fast`` flag is omitted: the exchange rejects
+    actions hashed with ``f: false`` (``Exchange.md``). This is the safe recovery
+    path for an ambiguous timed-out place.
+
+    Args:
+        asset_id: Venue-native outcome coin the order lives on.
+        cloid: Client order id (``0x`` + 32 hex) assigned at placement.
+
+    Returns:
+        The single-cancel action, ready to sign and POST.
+
+    Raises:
+        ExecutionError: If the asset id or cloid is malformed.
+    """
+    return {
+        "type": "cancelByCloid",
+        "cancels": [{"asset": hl_asset_id(asset_id), "cloid": _validate_cloid(cloid)}],
+    }
+
+
+def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
+    """Map one exchange response body onto a single-order result.
+
+    Args:
+        body: Decoded ``POST /exchange`` JSON body.
+        cloid: Cloid sent (or generated) for the order.
+
+    Returns:
+        ``resting``/``filled`` with the exchange oid, or ``error`` with the
+        venue rejection string.
+
+    Raises:
+        ExecutionError: If the top-level status is not ``ok`` or the response
+            does not contain exactly one per-order status.
+    """
+    if body.get("status") != "ok":
+        raise ExecutionError(
+            f"exchange rejected order: {body.get('response')!r}", client_order_id=cloid
+        )
+    response = body.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if not isinstance(statuses, list) or len(statuses) != 1:
+        raise ExecutionError(f"unexpected order response shape: {body!r}", client_order_id=cloid)
+    status = statuses[0]
+    if not isinstance(status, dict):
+        raise ExecutionError(f"unexpected order status shape: {status!r}", client_order_id=cloid)
+    if "resting" in status:
+        return OrderResult(
+            status="resting", oid=int(status["resting"]["oid"]), client_order_id=cloid
+        )
+    if "filled" in status:
+        filled = status["filled"]
+        return OrderResult(
+            status="filled",
+            oid=int(filled["oid"]),
+            filled_size=Decimal(filled["totalSz"]),
+            avg_price=Decimal(filled["avgPx"]),
+            client_order_id=cloid,
+        )
+    if "error" in status:
+        return OrderResult(status="error", error=str(status["error"]), client_order_id=cloid)
+    raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
+
+
+def _parse_cancel_response(body: dict[str, Any], cloid: str | None) -> CancelResult:
+    """Map one exchange cancel response body onto a single-cancel result.
+
+    A ``MissingOrder`` per-cancel error (``"Order was never placed, already
+    canceled, or filled."``) is an ``error`` result, not a failure: cancels are
+    idempotent, so a duplicate cancel reports the missing order rather than
+    raising.
+
+    Args:
+        body: Decoded ``POST /exchange`` JSON body.
+        cloid: Cloid the cancel targeted, carried on any failure; ``None`` when
+            cancelling by order id.
+
+    Returns:
+        ``success``, or ``error`` with the venue rejection string.
+
+    Raises:
+        ExecutionError: If the top-level status is not ``ok`` or the response
+            does not contain exactly one per-cancel status.
+    """
+    if body.get("status") != "ok":
+        raise ExecutionError(
+            f"exchange rejected cancel: {body.get('response')!r}", client_order_id=cloid
+        )
+    response = body.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if not isinstance(statuses, list) or len(statuses) != 1:
+        raise ExecutionError(f"unexpected cancel response shape: {body!r}", client_order_id=cloid)
+    status = statuses[0]
+    if status == "success":
+        return CancelResult(status="success")
+    if isinstance(status, dict) and "error" in status:
+        return CancelResult(status="error", error=str(status["error"]))
+    raise ExecutionError(f"unrecognized cancel status: {status!r}", client_order_id=cloid)
+
+
+class HlExecutionConfig(Struct):
+    """Transport configuration for :class:`HyperliquidExecutionClient`.
+
+    Mainnet is the only environment in v1; the defaults are the fixed exchange
+    endpoint and the 10 second per-call timeout.
+    """
+
+    base_url: str = EXCHANGE_URL
+    timeout_s: float = DEFAULT_TIMEOUT_S
+
+
+class HyperliquidExecutionClient:
+    """Signs and submits HIP-4 orders to the Hyperliquid exchange.
+
+    The client owns one lazily created long-lived ``httpx.AsyncClient`` and is
+    used as an async context manager or closed explicitly with :meth:`aclose`.
+    It performs exactly one POST per call and never retries: a transport failure
+    whose outcome is unknown raises ``ExecutionError`` carrying the cloid so the
+    order can be reconciled via ``cancelByCloid``.
+    """
+
+    def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:
+        """Store the signing account and transport config.
+
+        Args:
+            account: Mainnet master EOA used to sign L1 actions.
+            config: Transport config; defaults to mainnet with a 10s timeout.
+        """
+        self._account = account
+        self._config = config if config is not None else HlExecutionConfig()
+        self._http: httpx.AsyncClient | None = None
+        self._last_nonce = 0
+
+    async def __aenter__(self) -> "HyperliquidExecutionClient":
+        """Enter the async context, creating the transport on first use.
+
+        Returns:
+            This client.
+        """
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Close the transport on context exit.
+
+        Args:
+            exc_info: Unused exception triple from the context manager protocol.
+        """
+        await self.aclose()
+
+    def _transport(self) -> httpx.AsyncClient:
+        """Return the long-lived HTTP client, creating it on first use.
+
+        Returns:
+            The shared ``httpx.AsyncClient``.
+        """
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=self._config.timeout_s)
+        return self._http
+
+    def _next_nonce(self) -> int:
+        """Return a strictly monotonic epoch-millisecond nonce.
+
+        The nonce is assigned with no intervening ``await`` so concurrent calls
+        cannot collide or regress.
+
+        Returns:
+            ``max(now_ms, last + 1)``.
+        """
+        nonce = max(time.time_ns() // 1_000_000, self._last_nonce + 1)
+        self._last_nonce = nonce
+        return nonce
+
+    async def _sign_and_post(self, action: dict[str, Any], cloid: str | None) -> dict[str, Any]:
+        """Assign a nonce, sign one action and POST it exactly once.
+
+        Args:
+            action: The action dict, built in the exchange's key order.
+            cloid: Cloid the action belongs to, carried on any failure; ``None``
+                for actions without a client order id (e.g. cancel-by-oid).
+
+        Returns:
+            The decoded JSON response body.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response or a
+                non-JSON body.
+        """
+        nonce = self._next_nonce()
+        signature = sign_l1_action(self._account, action, None, nonce, None, True)
+        return await self._post(
+            {
+                "action": action,
+                "nonce": nonce,
+                "signature": {"r": signature.r, "s": signature.s, "v": signature.v},
+            },
+            cloid,
+        )
+
+    async def _post(self, payload: dict[str, Any], cloid: str | None) -> dict[str, Any]:
+        """POST one signed payload to the exchange, classifying transport failures.
+
+        Args:
+            payload: The ``action``/``nonce``/``signature`` request body.
+            cloid: Cloid the payload belongs to, carried on any failure.
+
+        Returns:
+            The decoded JSON response body.
+
+        Raises:
+            ExecutionError: On a transport failure, a non-200 response or a
+                non-JSON body.
+        """
+        ref = cloid if cloid is not None else "-"
+        try:
+            response = await self._transport().post(self._config.base_url, json=payload)
+        except httpx.HTTPError as exc:
+            logger.warning("exchange POST failed (cloid {}): {}", ref, exc)
+            raise ExecutionError(
+                f"exchange transport failure: {exc}", client_order_id=cloid
+            ) from exc
+        if response.status_code != 200:
+            logger.warning("exchange returned HTTP {} (cloid {})", response.status_code, ref)
+            raise ExecutionError(
+                f"exchange returned HTTP {response.status_code}", client_order_id=cloid
+            )
+        try:
+            body: dict[str, Any] = response.json()
+        except ValueError as exc:
+            raise ExecutionError(
+                "exchange returned a non-JSON response", client_order_id=cloid
+            ) from exc
+        return body
+
+    async def place_order(self, order: StandardOrder) -> OrderResult:
+        """Validate, sign and submit one limit order exactly once.
+
+        Args:
+            order: The standardized order to place.
+
+        Returns:
+            The per-order result: resting, filled or rejected.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or a top-level ``{"status": "err"}`` payload. The
+                error carries the order's cloid when it was assigned.
+        """
+        wire = convert_order(order)
+        action = order_action(wire)
+        body = await self._sign_and_post(action, wire.c)
+        return _parse_order_response(body, wire.c)
+
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int) -> CancelResult:
+        """Cancel one resting order by its exchange order id, exactly once.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on.
+            oid: Exchange order id returned when the order was placed.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or a top-level ``{"status": "err"}`` payload.
+        """
+        if venue != "hyperliquid":
+            raise ExecutionError(f"unsupported venue: {venue!r}")
+        if oid <= 0:
+            raise ExecutionError(f"order id must be > 0: {oid}")
+        body = await self._sign_and_post(cancel_action(asset_id, oid), None)
+        return _parse_cancel_response(body, None)
+
+    async def cancel_by_cloid(
+        self, venue: ExecutionVenue, asset_id: str, cloid: str
+    ) -> CancelResult:
+        """Cancel one order by its client order id, exactly once.
+
+        This is the safe recovery path for an ambiguous timed-out place: it
+        proves whether the order exists without resubmitting it.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on.
+            cloid: Client order id (``0x`` + 32 hex) assigned at placement.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or a top-level ``{"status": "err"}`` payload. The
+                error carries the targeted cloid.
+        """
+        if venue != "hyperliquid":
+            raise ExecutionError(f"unsupported venue: {venue!r}")
+        normalized = _validate_cloid(cloid)
+        body = await self._sign_and_post(cancel_by_cloid_action(asset_id, normalized), normalized)
+        return _parse_cancel_response(body, normalized)
+
+    async def aclose(self) -> None:
+        """Close the underlying transport, releasing its connections."""
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None

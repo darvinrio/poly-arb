@@ -34,8 +34,9 @@ A standalone, in-memory **execution SDK**: a venue-agnostic `StandardOrder` (`ve
 | HTTP `200` per-order `{error}` | No | definitive → `OrderResult(status="error")` |
 | `ReadTimeout`/`WriteTimeout`/`ReadError`/`RemoteProtocolError`, any post-send failure, `5xx` | Unknown — may have landed | **never** silently retried; surface `ExecutionError` + `client_order_id` |
 
-- A timed-out place is the dangerous case: the operator's only safe recovery is `cancelByCloid` (proving absence) then re-place. Cancels are idempotent — a duplicate cancel returns `MissingOrder` ("never placed, already canceled, or filled", `docs/hyperliquid/orders/Errors.md`).
-- **Idempotency**: `client_order_id` is sent as `c`; a generated cloid lets a failed transport be cancelled safely. Whether the exchange itself rejects a reused cloid is **unverified** (TODO 5) and must not be relied on for automatic retries.
+- A timed-out place is the dangerous case: **assume it landed**, so the operator's only safe recovery is `cancelByCloid` (idempotent — succeeds if present, `MissingOrder` if absent) followed by a re-place. Cancels are idempotent — a duplicate cancel returns `MissingOrder` ("never placed, already canceled, or filled", `docs/hyperliquid/orders/Errors.md`).
+- **cloid semantics (verified, TODO 5)**: a reused cloid is **accepted**, not rejected. The exchange re-binds the cloid to the newest order, so the prior order loses its cloid reference and can only be cancelled/referenced by `oid`. The exchange therefore does **not** guard idempotency and we never rely on a rejected reuse. Treat an ambiguous place as if it landed: recover with `cancelByCloid` before re-placing.
+- **Single-live-order invariant**: never place a second order under a cloid while an order referencing it rests, or the first order is orphaned to `oid`-only cancellation. Enforcing cloid uniqueness is the caller's responsibility in v1; a future client-side live-cloid registry (optionally reconciled from `openOrders` / `orderUpdates`, resynced on reconnect) is the structural follow-up.
 - **cloid on errors**: `ExecutionError` carries `client_order_id` (`str | None`); the client logs it on any ambiguous transport failure so a timed-out place is recoverable without retrying.
 - **Secrets**: `DOSAI_PK` read from env via `load_dotenv` in `script/exec/config.py` (same pattern as `src/sinks/telegram/config.py`); the private key is never logged. The wallet address is derived with `eth_account.Account.from_key(...).address`, lowercased.
 - **Offline signing proof**: `--selfcheck` recovers the signer from a signed action and asserts it equals the configured address — catches the `SigningIssues.md` failure class without touching the exchange.
@@ -53,12 +54,12 @@ A standalone, in-memory **execution SDK**: a venue-agnostic `StandardOrder` (`ve
 | TIF wire map | `gtc → Gtc`, `ioc → Ioc`, `alo → Alo` |
 | EIP-712 | domain `Exchange` v1, chainId `1337`, `verifyingContract 0x0`; source `a` (mainnet) |
 | Nonce | monotonic epoch ms |
-| cloid | `0x` + 32 hex (128-bit) |
+| cloid | `0x` + 32 hex (128-bit); reuse is accepted and re-binds to the newest order, orphaning the prior order to `oid`-only |
 | Automatic retries (v1) | `0` |
-| Default timeout | 10s |
+| Default timeout | 10s (per-command `--timeout <s>` overrides it, for forcing a transport timeout) |
 | Env var | `DOSAI_PK` |
 | Deps added | `msgpack`, `eth-account`, `eth-utils` |
-| CLI | `uv run python -m script.exec` with subcommands `place [--cloid 0x...]`, `cancel`, `cancel-by-cloid`; global `[--dry-run] [--selfcheck]` |
+| CLI | `uv run python -m script.exec` with subcommands `place [--cloid 0x...]`, `cancel`, `cancel-by-cloid`; global `[--dry-run] [--selfcheck]`, per-command `[--timeout <s>]` |
 
 ## Standard models (fields, zero code)
 - `StandardOrder`: `venue` (Literal["hyperliquid"]), `asset_id` (str), `direction` (Literal["buy","sell"]), `size` (Decimal), `price` (Decimal), `order_type` (Literal["limit"] = "limit"), `tif` (Literal["gtc","ioc","alo"] = "gtc"), `reduce_only` (bool = False), `client_order_id` (str | None = None)
@@ -88,8 +89,8 @@ No bus service is added or changed. The client is a plain object; a future strat
 ## TODO
 | # | Task | Verifiable end state (human criterion) | Commit |
 |---|---|---|---|
-| 1 | `src/execution/models.py` + client-side validation/conversion in `src/venues/hyperliquid/execution.py` + `script/exec` `place --dry-run` (no network) | `uv run python -m script.exec place --asset #12090 --direction buy --size 20 --price 0.5 --dry-run` logs the converted `a/b/p/s/r/t`, and bad inputs (price `0.123456`, size `1.5`, notional `$5`, price `1.2`) exit 1 with a clear validation error | — |
-| 2 | `src/venues/hyperliquid/signing.py` (ported) + `--selfcheck` | `uv run python -m script.exec --selfcheck` signs a fixed action and logs `recovered == configured address`; a deliberately wrong key reports mismatch | — |
-| 3 | Live `place_order` on mainnet dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px>` returns an `OrderResult` (resting/filled) with oid logged; the outcome grid (5dp price, integer size, $10 min) is confirmed against the exchange | — |
-| 4 | `cancel` by oid and `cancel_by_cloid` | `uv run python -m script.exec cancel --asset <coin> --oid <oid>` and `... cancel-by-cloid --asset <coin> --cloid <cloid>` each log a `CancelResult`; cancelling the task-3 order succeeds | — |
-| 5 | Verify cloid idempotency + `ExecutionError.client_order_id` on live dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px> --cloid 0x<fixed>` twice: the second submit is rejected with an explicit error (not a second working order) and the first remains the only order on the book; the exact error string is logged to lock the manual-recovery procedure; a forced timeout surfaces an `ExecutionError` whose `client_order_id` matches the submitted cloid | — |
+| 1 | `src/execution/models.py` + client-side validation/conversion in `src/venues/hyperliquid/execution.py` + `script/exec` `place --dry-run` (no network) | `uv run python -m script.exec place --asset #12090 --direction buy --size 20 --price 0.5 --dry-run` logs the converted `a/b/p/s/r/t`, and bad inputs (price `0.123456`, size `1.5`, notional `$5`, price `1.2`) exit 1 with a clear validation error | 3d180f4 |
+| 2 | `src/venues/hyperliquid/signing.py` (ported) + `--selfcheck` | `uv run python -m script.exec --selfcheck` signs a fixed action and logs `recovered == configured address`; a deliberately wrong key reports mismatch | cc62b5a |
+| 3 | Live `place_order` on mainnet dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px>` returns an `OrderResult` (resting/filled) with oid logged; the outcome grid (5dp price, integer size, $10 min) is confirmed against the exchange | 21a68c7 |
+| 4 | `cancel` by oid and `cancel_by_cloid` | `uv run python -m script.exec cancel --asset <coin> --oid <oid>` and `... cancel-by-cloid --asset <coin> --cloid <cloid>` each log a `CancelResult`; cancelling the task-3 order succeeds | b9360d5 |
+| 5 | (ran — assumption **disproved**) Live cloid-reuse test | Placing twice with the same fixed `--cloid` succeeded on the second submit; the cloid re-bound to the newer order and the older order became cancelable only by its `oid`. The exchange does not reject cloid reuse. Remaining: a forced timeout surfaces an `ExecutionError` whose `client_order_id` matches the submitted cloid. Follow-up recorded in Design decisions. | — |
