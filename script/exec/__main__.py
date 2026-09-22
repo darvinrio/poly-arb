@@ -9,7 +9,9 @@ order exactly once and logs the resulting ``OrderResult``. ``cancel`` (by order
 id) and ``cancel-by-cloid`` sign and POST a single cancel each and log the
 resulting ``CancelResult``; a duplicate cancel reports the missing order rather
 than failing, and ``cancel-by-cloid`` is the safe recovery path for an ambiguous
-timed-out place.
+timed-out place. Each command accepts ``--timeout <seconds>`` to override the
+per-call HTTP deadline; a tiny value forces the ambiguous transport-timeout path
+on a live account so the attached cloid can be verified.
 """
 
 import argparse
@@ -53,10 +55,12 @@ SELFCHECK_ORDER: Final = StandardOrder(
 
 USAGE = (
     "usage: uv run python -m script.exec place --asset #<encoding> --direction buy|sell"
-    " --size <n> --price <px> [--tif gtc|ioc|alo] [--reduce-only] [--cloid 0x...] [--dry-run]\n"
-    "       uv run python -m script.exec cancel --asset #<encoding> --oid <oid> [--dry-run]\n"
+    " --size <n> --price <px> [--tif gtc|ioc|alo] [--reduce-only] [--cloid 0x...]"
+    " [--timeout <s>] [--dry-run]\n"
+    "       uv run python -m script.exec cancel --asset #<encoding> --oid <oid>"
+    " [--timeout <s>] [--dry-run]\n"
     "       uv run python -m script.exec cancel-by-cloid --asset #<encoding> --cloid 0x..."
-    " [--dry-run]"
+    " [--timeout <s>] [--dry-run]"
 )
 
 
@@ -178,7 +182,7 @@ def _place(args: argparse.Namespace) -> None:
         _log_wire(order)
         return
     try:
-        client = load_client()
+        client = load_client(args.timeout)
     except RuntimeError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
@@ -217,7 +221,7 @@ def _cancel(args: argparse.Namespace) -> None:
         logger.info("dry-run cancel: {}", action)
         return
     try:
-        client = load_client()
+        client = load_client(args.timeout)
     except RuntimeError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
@@ -248,7 +252,7 @@ def _cancel_by_cloid(args: argparse.Namespace) -> None:
         logger.info("dry-run cancel-by-cloid: {}", action)
         return
     try:
-        client = load_client()
+        client = load_client(args.timeout)
     except RuntimeError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
@@ -311,6 +315,12 @@ def main(argv: list[str]) -> None:
         "--dry-run",
         action="store_true",
         help="Validate and log the converted order without any network access",
+    )
+    common.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-call HTTP timeout in seconds; a tiny value forces a transport timeout",
     )
     place = subparsers.add_parser("place", parents=[common], help="Place a limit order")
     place.add_argument("--asset", required=True, help="Outcome coin, e.g. '#12090'")

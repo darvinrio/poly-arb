@@ -47,7 +47,7 @@ OUTCOME_ASSET_OFFSET: Final = 100_000_000
 MAX_PRICE_DECIMALS: Final = 5
 """Maximum decimal places the exchange accepts on an outcome price."""
 
-MIN_NOTIONAL: Final = Decimal("10")
+MIN_NOTIONAL: Final = Decimal("1")
 """Minimum order value in USDC (``size * price``)."""
 
 HlTif = Literal["Alo", "Ioc", "Gtc"]

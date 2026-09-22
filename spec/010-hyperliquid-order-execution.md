@@ -55,10 +55,10 @@ A standalone, in-memory **execution SDK**: a venue-agnostic `StandardOrder` (`ve
 | Nonce | monotonic epoch ms |
 | cloid | `0x` + 32 hex (128-bit) |
 | Automatic retries (v1) | `0` |
-| Default timeout | 10s |
+| Default timeout | 10s (per-command `--timeout <s>` overrides it, for forcing a transport timeout) |
 | Env var | `DOSAI_PK` |
 | Deps added | `msgpack`, `eth-account`, `eth-utils` |
-| CLI | `uv run python -m script.exec` with subcommands `place [--cloid 0x...]`, `cancel`, `cancel-by-cloid`; global `[--dry-run] [--selfcheck]` |
+| CLI | `uv run python -m script.exec` with subcommands `place [--cloid 0x...]`, `cancel`, `cancel-by-cloid`; global `[--dry-run] [--selfcheck]`, per-command `[--timeout <s>]` |
 
 ## Standard models (fields, zero code)
 - `StandardOrder`: `venue` (Literal["hyperliquid"]), `asset_id` (str), `direction` (Literal["buy","sell"]), `size` (Decimal), `price` (Decimal), `order_type` (Literal["limit"] = "limit"), `tif` (Literal["gtc","ioc","alo"] = "gtc"), `reduce_only` (bool = False), `client_order_id` (str | None = None)
@@ -91,5 +91,5 @@ No bus service is added or changed. The client is a plain object; a future strat
 | 1 | `src/execution/models.py` + client-side validation/conversion in `src/venues/hyperliquid/execution.py` + `script/exec` `place --dry-run` (no network) | `uv run python -m script.exec place --asset #12090 --direction buy --size 20 --price 0.5 --dry-run` logs the converted `a/b/p/s/r/t`, and bad inputs (price `0.123456`, size `1.5`, notional `$5`, price `1.2`) exit 1 with a clear validation error | 3d180f4 |
 | 2 | `src/venues/hyperliquid/signing.py` (ported) + `--selfcheck` | `uv run python -m script.exec --selfcheck` signs a fixed action and logs `recovered == configured address`; a deliberately wrong key reports mismatch | cc62b5a |
 | 3 | Live `place_order` on mainnet dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px>` returns an `OrderResult` (resting/filled) with oid logged; the outcome grid (5dp price, integer size, $10 min) is confirmed against the exchange | 21a68c7 |
-| 4 | `cancel` by oid and `cancel_by_cloid` | `uv run python -m script.exec cancel --asset <coin> --oid <oid>` and `... cancel-by-cloid --asset <coin> --cloid <cloid>` each log a `CancelResult`; cancelling the task-3 order succeeds | — |
+| 4 | `cancel` by oid and `cancel_by_cloid` | `uv run python -m script.exec cancel --asset <coin> --oid <oid>` and `... cancel-by-cloid --asset <coin> --cloid <cloid>` each log a `CancelResult`; cancelling the task-3 order succeeds | b9360d5 |
 | 5 | Verify cloid idempotency + `ExecutionError.client_order_id` on live dummy account | `uv run python -m script.exec place --asset <coin> --direction buy --size <n> --price <px> --cloid 0x<fixed>` twice: the second submit is rejected with an explicit error (not a second working order) and the first remains the only order on the book; the exact error string is logged to lock the manual-recovery procedure; a forced timeout surfaces an `ExecutionError` whose `client_order_id` matches the submitted cloid | — |
