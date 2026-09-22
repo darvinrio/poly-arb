@@ -1,4 +1,4 @@
-"""Hyperliquid HIP-4 execution: validation and conversion of standardized orders.
+"""Hyperliquid HIP-4 execution: validation, conversion, signing and transport.
 
 This module owns the HIP-4 grid, inferred from live outcome books because
 ``outcomeMeta`` exposes no ``szDecimals`` or tick and the official SDK's
@@ -7,19 +7,27 @@ decimal places, sizes are integral (``szDecimals = 0``), notional is at least
 10 USDC and ``0 < price <= 1``. Validation fails closed — if quantization
 would change a value the order is rejected, never silently rounded.
 
-Order conversion produces the exchange's ``a,b,p,s,r,t,c`` wire shape. Signing
-and transport live in the client added alongside :func:`convert_order`.
+Order conversion produces the exchange's ``a,b,p,s,r,t,c`` wire shape and
+:class:`HyperliquidExecutionClient` signs and POSTs it over one long-lived
+``httpx.AsyncClient``. The client performs exactly one POST per call and never
+retries: an ambiguous transport failure raises ``ExecutionError`` carrying the
+assigned cloid so the operator can cancel-by-cloid before re-placing.
 """
 
 import secrets
+import time
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Literal
 
+import httpx
+from eth_account.signers.local import LocalAccount
+from loguru import logger
 from msgspec import Struct
 
 from src.execution.client import ExecutionError
-from src.execution.models import StandardOrder, TimeInForce
+from src.execution.models import OrderResult, StandardOrder, TimeInForce
 from src.venues.hyperliquid.feed import normalize_coin
+from src.venues.hyperliquid.signing import sign_l1_action
 
 EXCHANGE_URL: Final = "https://api.hyperliquid.xyz/exchange"
 """Mainnet exchange endpoint; the only environment in v1."""
@@ -249,3 +257,189 @@ def order_action(order: HlOrder) -> dict[str, Any]:
         ],
         "grouping": "na",
     }
+
+
+def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
+    """Map one exchange response body onto a single-order result.
+
+    Args:
+        body: Decoded ``POST /exchange`` JSON body.
+        cloid: Cloid sent (or generated) for the order.
+
+    Returns:
+        ``resting``/``filled`` with the exchange oid, or ``error`` with the
+        venue rejection string.
+
+    Raises:
+        ExecutionError: If the top-level status is not ``ok`` or the response
+            does not contain exactly one per-order status.
+    """
+    if body.get("status") != "ok":
+        raise ExecutionError(
+            f"exchange rejected order: {body.get('response')!r}", client_order_id=cloid
+        )
+    response = body.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if not isinstance(statuses, list) or len(statuses) != 1:
+        raise ExecutionError(f"unexpected order response shape: {body!r}", client_order_id=cloid)
+    status = statuses[0]
+    if not isinstance(status, dict):
+        raise ExecutionError(f"unexpected order status shape: {status!r}", client_order_id=cloid)
+    if "resting" in status:
+        return OrderResult(
+            status="resting", oid=int(status["resting"]["oid"]), client_order_id=cloid
+        )
+    if "filled" in status:
+        filled = status["filled"]
+        return OrderResult(
+            status="filled",
+            oid=int(filled["oid"]),
+            filled_size=Decimal(filled["totalSz"]),
+            avg_price=Decimal(filled["avgPx"]),
+            client_order_id=cloid,
+        )
+    if "error" in status:
+        return OrderResult(status="error", error=str(status["error"]), client_order_id=cloid)
+    raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
+
+
+class HlExecutionConfig(Struct):
+    """Transport configuration for :class:`HyperliquidExecutionClient`.
+
+    Mainnet is the only environment in v1; the defaults are the fixed exchange
+    endpoint and the 10 second per-call timeout.
+    """
+
+    base_url: str = EXCHANGE_URL
+    timeout_s: float = DEFAULT_TIMEOUT_S
+
+
+class HyperliquidExecutionClient:
+    """Signs and submits HIP-4 orders to the Hyperliquid exchange.
+
+    The client owns one lazily created long-lived ``httpx.AsyncClient`` and is
+    used as an async context manager or closed explicitly with :meth:`aclose`.
+    It performs exactly one POST per call and never retries: a transport failure
+    whose outcome is unknown raises ``ExecutionError`` carrying the cloid so the
+    order can be reconciled via ``cancelByCloid``.
+    """
+
+    def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:
+        """Store the signing account and transport config.
+
+        Args:
+            account: Mainnet master EOA used to sign L1 actions.
+            config: Transport config; defaults to mainnet with a 10s timeout.
+        """
+        self._account = account
+        self._config = config if config is not None else HlExecutionConfig()
+        self._http: httpx.AsyncClient | None = None
+        self._last_nonce = 0
+
+    async def __aenter__(self) -> "HyperliquidExecutionClient":
+        """Enter the async context, creating the transport on first use.
+
+        Returns:
+            This client.
+        """
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Close the transport on context exit.
+
+        Args:
+            exc_info: Unused exception triple from the context manager protocol.
+        """
+        await self.aclose()
+
+    def _transport(self) -> httpx.AsyncClient:
+        """Return the long-lived HTTP client, creating it on first use.
+
+        Returns:
+            The shared ``httpx.AsyncClient``.
+        """
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=self._config.timeout_s)
+        return self._http
+
+    def _next_nonce(self) -> int:
+        """Return a strictly monotonic epoch-millisecond nonce.
+
+        The nonce is assigned with no intervening ``await`` so concurrent calls
+        cannot collide or regress.
+
+        Returns:
+            ``max(now_ms, last + 1)``.
+        """
+        nonce = max(time.time_ns() // 1_000_000, self._last_nonce + 1)
+        self._last_nonce = nonce
+        return nonce
+
+    async def _post(self, payload: dict[str, Any], cloid: str) -> dict[str, Any]:
+        """POST one signed payload to the exchange, classifying transport failures.
+
+        Args:
+            payload: The ``action``/``nonce``/``signature`` request body.
+            cloid: Cloid the payload belongs to, carried on any failure.
+
+        Returns:
+            The decoded JSON response body.
+
+        Raises:
+            ExecutionError: On a transport failure, a non-200 response or a
+                non-JSON body.
+        """
+        try:
+            response = await self._transport().post(self._config.base_url, json=payload)
+        except httpx.HTTPError as exc:
+            logger.warning("exchange POST failed (cloid {}): {}", cloid, exc)
+            raise ExecutionError(
+                f"exchange transport failure: {exc}", client_order_id=cloid
+            ) from exc
+        if response.status_code != 200:
+            logger.warning("exchange returned HTTP {} (cloid {})", response.status_code, cloid)
+            raise ExecutionError(
+                f"exchange returned HTTP {response.status_code}", client_order_id=cloid
+            )
+        try:
+            body: dict[str, Any] = response.json()
+        except ValueError as exc:
+            raise ExecutionError(
+                "exchange returned a non-JSON response", client_order_id=cloid
+            ) from exc
+        return body
+
+    async def place_order(self, order: StandardOrder) -> OrderResult:
+        """Validate, sign and submit one limit order exactly once.
+
+        Args:
+            order: The standardized order to place.
+
+        Returns:
+            The per-order result: resting, filled or rejected.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or a top-level ``{"status": "err"}`` payload. The
+                error carries the order's cloid when it was assigned.
+        """
+        wire = convert_order(order)
+        action = order_action(wire)
+        nonce = self._next_nonce()
+        signature = sign_l1_action(self._account, action, None, nonce, None, True)
+        body = await self._post(
+            {
+                "action": action,
+                "nonce": nonce,
+                "signature": {"r": signature.r, "s": signature.s, "v": signature.v},
+            },
+            wire.c,
+        )
+        return _parse_order_response(body, wire.c)
+
+    async def aclose(self) -> None:
+        """Close the underlying transport, releasing its connections."""
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None

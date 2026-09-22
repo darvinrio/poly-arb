@@ -1,26 +1,31 @@
 """Entry point: manually place and cancel Hyperliquid HIP-4 outcome orders.
 
-The CLI is the human-verifiable surface for the execution SDK. Task 1 ships the
-offline ``place --dry-run`` path: the standardized order is validated against
-the HIP-4 grid and the converted ``a/b/p/s/r/t/c`` wire fields are logged, with
-no network access. Task 2 adds ``--selfcheck``, which signs a fixed action with
-the configured key and proves the recovered signer matches that key offline.
-Live placement and cancels are wired in later steps of
-``spec/010-hyperliquid-order-execution.md``.
+The CLI is the human-verifiable surface for the execution SDK. ``place
+--dry-run`` validates the standardized order against the HIP-4 grid and logs
+the converted ``a/b/p/s/r/t/c`` wire fields with no network access, while
+``--selfcheck`` signs a fixed action with the configured key and proves the
+recovered signer matches that key offline. A live ``place`` signs and POSTs the
+order exactly once and logs the resulting ``OrderResult``. Cancels are wired in
+later steps of ``spec/010-hyperliquid-order-execution.md``.
 """
 
 import argparse
+import asyncio
 import sys
 from decimal import Decimal, InvalidOperation
 from typing import Final
 
 from loguru import logger
 
-from script.exec.config import load_account
+from script.exec.config import load_account, load_client
 from src.common.logs import setup_logging
 from src.execution.client import ExecutionError
-from src.execution.models import Direction, StandardOrder, TimeInForce
-from src.venues.hyperliquid.execution import convert_order, order_action
+from src.execution.models import Direction, OrderResult, StandardOrder, TimeInForce
+from src.venues.hyperliquid.execution import (
+    HyperliquidExecutionClient,
+    convert_order,
+    order_action,
+)
 from src.venues.hyperliquid.signing import recover_l1_signer, sign_l1_action
 
 SELFCHECK_NONCE: Final = 0
@@ -59,14 +64,55 @@ def _decimal_arg(raw: str) -> Decimal:
         raise argparse.ArgumentTypeError(f"not a decimal number: {raw!r}") from None
 
 
+def _log_wire(order: StandardOrder) -> None:
+    """Validate and log the converted wire order without any network access.
+
+    Args:
+        order: The standardized order to convert.
+
+    Raises:
+        SystemExit: If validation fails.
+    """
+    try:
+        wire = convert_order(order)
+    except ExecutionError as exc:
+        logger.error("{}", exc)
+        raise SystemExit(1) from None
+    logger.info(
+        "dry-run place: asset={} a={} b={} p={} s={} r={} t={} c={}",
+        order.asset_id,
+        wire.a,
+        wire.b,
+        wire.p,
+        wire.s,
+        wire.r,
+        wire.t.limit.tif,
+        wire.c,
+    )
+
+
+async def _submit(client: HyperliquidExecutionClient, order: StandardOrder) -> OrderResult:
+    """Place one order through the client and close its transport.
+
+    Args:
+        client: The configured execution client.
+        order: The standardized order to place.
+
+    Returns:
+        The per-order result.
+    """
+    async with client:
+        return await client.place_order(order)
+
+
 def _place(args: argparse.Namespace) -> None:
-    """Build, validate and (dry-run) convert a place command.
+    """Build, validate and place (or dry-run) a place command.
 
     Args:
         args: Parsed ``place`` arguments.
 
     Raises:
-        SystemExit: If validation fails or live placement is requested.
+        SystemExit: If validation, configuration or live placement fails.
     """
     direction: Direction = args.direction
     tif: TimeInForce = args.tif
@@ -80,24 +126,27 @@ def _place(args: argparse.Namespace) -> None:
         reduce_only=args.reduce_only,
         client_order_id=args.cloid,
     )
+    if args.dry_run:
+        _log_wire(order)
+        return
     try:
-        wire = convert_order(order)
-    except ExecutionError as exc:
+        client = load_client()
+    except RuntimeError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
-    if not args.dry_run:
-        logger.error("live placement is not implemented yet; re-run with --dry-run")
-        raise SystemExit(1)
+    try:
+        result = asyncio.run(_submit(client, order))
+    except ExecutionError as exc:
+        logger.error("place failed (cloid {}): {}", exc.client_order_id, exc)
+        raise SystemExit(1) from None
     logger.info(
-        "dry-run place: asset={} a={} b={} p={} s={} r={} t={} c={}",
-        order.asset_id,
-        wire.a,
-        wire.b,
-        wire.p,
-        wire.s,
-        wire.r,
-        wire.t.limit.tif,
-        wire.c,
+        "place result: status={} oid={} filled_size={} avg_price={} error={} cloid={}",
+        result.status,
+        result.oid,
+        result.filled_size,
+        result.avg_price,
+        result.error,
+        result.client_order_id,
     )
 
 
