@@ -25,7 +25,13 @@ from loguru import logger
 from msgspec import Struct
 
 from src.execution.client import ExecutionError
-from src.execution.models import OrderResult, StandardOrder, TimeInForce
+from src.execution.models import (
+    CancelResult,
+    ExecutionVenue,
+    OrderResult,
+    StandardOrder,
+    TimeInForce,
+)
 from src.venues.hyperliquid.feed import normalize_coin
 from src.venues.hyperliquid.signing import sign_l1_action
 
@@ -259,6 +265,52 @@ def order_action(order: HlOrder) -> dict[str, Any]:
     }
 
 
+def cancel_action(asset_id: str, oid: int) -> dict[str, Any]:
+    """Build the exchange's ``cancel`` action for one order id.
+
+    Keys are inserted in the exchange's order (``type``, then each cancel's
+    ``a``/``o``) because the action is msgpack-hashed in insertion order before
+    signing. The optional ``fast`` flag is omitted: the exchange rejects actions
+    hashed with ``f: false`` (``Exchange.md``).
+
+    Args:
+        asset_id: Venue-native outcome coin the order lives on.
+        oid: Exchange order id to cancel.
+
+    Returns:
+        The single-cancel action, ready to sign and POST.
+
+    Raises:
+        ExecutionError: If the asset id is malformed.
+    """
+    return {"type": "cancel", "cancels": [{"a": hl_asset_id(asset_id), "o": oid}]}
+
+
+def cancel_by_cloid_action(asset_id: str, cloid: str) -> dict[str, Any]:
+    """Build the exchange's ``cancelByCloid`` action for one client order id.
+
+    Keys are inserted in the exchange's order (``type``, then each cancel's
+    ``asset``/``cloid``) because the action is msgpack-hashed in insertion order
+    before signing. The optional ``fast`` flag is omitted: the exchange rejects
+    actions hashed with ``f: false`` (``Exchange.md``). This is the safe recovery
+    path for an ambiguous timed-out place.
+
+    Args:
+        asset_id: Venue-native outcome coin the order lives on.
+        cloid: Client order id (``0x`` + 32 hex) assigned at placement.
+
+    Returns:
+        The single-cancel action, ready to sign and POST.
+
+    Raises:
+        ExecutionError: If the asset id or cloid is malformed.
+    """
+    return {
+        "type": "cancelByCloid",
+        "cancels": [{"asset": hl_asset_id(asset_id), "cloid": _validate_cloid(cloid)}],
+    }
+
+
 def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
     """Map one exchange response body onto a single-order result.
 
@@ -302,6 +354,43 @@ def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
     if "error" in status:
         return OrderResult(status="error", error=str(status["error"]), client_order_id=cloid)
     raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
+
+
+def _parse_cancel_response(body: dict[str, Any], cloid: str | None) -> CancelResult:
+    """Map one exchange cancel response body onto a single-cancel result.
+
+    A ``MissingOrder`` per-cancel error (``"Order was never placed, already
+    canceled, or filled."``) is an ``error`` result, not a failure: cancels are
+    idempotent, so a duplicate cancel reports the missing order rather than
+    raising.
+
+    Args:
+        body: Decoded ``POST /exchange`` JSON body.
+        cloid: Cloid the cancel targeted, carried on any failure; ``None`` when
+            cancelling by order id.
+
+    Returns:
+        ``success``, or ``error`` with the venue rejection string.
+
+    Raises:
+        ExecutionError: If the top-level status is not ``ok`` or the response
+            does not contain exactly one per-cancel status.
+    """
+    if body.get("status") != "ok":
+        raise ExecutionError(
+            f"exchange rejected cancel: {body.get('response')!r}", client_order_id=cloid
+        )
+    response = body.get("response")
+    data = response.get("data") if isinstance(response, dict) else None
+    statuses = data.get("statuses") if isinstance(data, dict) else None
+    if not isinstance(statuses, list) or len(statuses) != 1:
+        raise ExecutionError(f"unexpected cancel response shape: {body!r}", client_order_id=cloid)
+    status = statuses[0]
+    if status == "success":
+        return CancelResult(status="success")
+    if isinstance(status, dict) and "error" in status:
+        return CancelResult(status="error", error=str(status["error"]))
+    raise ExecutionError(f"unrecognized cancel status: {status!r}", client_order_id=cloid)
 
 
 class HlExecutionConfig(Struct):
@@ -376,7 +465,33 @@ class HyperliquidExecutionClient:
         self._last_nonce = nonce
         return nonce
 
-    async def _post(self, payload: dict[str, Any], cloid: str) -> dict[str, Any]:
+    async def _sign_and_post(self, action: dict[str, Any], cloid: str | None) -> dict[str, Any]:
+        """Assign a nonce, sign one action and POST it exactly once.
+
+        Args:
+            action: The action dict, built in the exchange's key order.
+            cloid: Cloid the action belongs to, carried on any failure; ``None``
+                for actions without a client order id (e.g. cancel-by-oid).
+
+        Returns:
+            The decoded JSON response body.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response or a
+                non-JSON body.
+        """
+        nonce = self._next_nonce()
+        signature = sign_l1_action(self._account, action, None, nonce, None, True)
+        return await self._post(
+            {
+                "action": action,
+                "nonce": nonce,
+                "signature": {"r": signature.r, "s": signature.s, "v": signature.v},
+            },
+            cloid,
+        )
+
+    async def _post(self, payload: dict[str, Any], cloid: str | None) -> dict[str, Any]:
         """POST one signed payload to the exchange, classifying transport failures.
 
         Args:
@@ -390,15 +505,16 @@ class HyperliquidExecutionClient:
             ExecutionError: On a transport failure, a non-200 response or a
                 non-JSON body.
         """
+        ref = cloid if cloid is not None else "-"
         try:
             response = await self._transport().post(self._config.base_url, json=payload)
         except httpx.HTTPError as exc:
-            logger.warning("exchange POST failed (cloid {}): {}", cloid, exc)
+            logger.warning("exchange POST failed (cloid {}): {}", ref, exc)
             raise ExecutionError(
                 f"exchange transport failure: {exc}", client_order_id=cloid
             ) from exc
         if response.status_code != 200:
-            logger.warning("exchange returned HTTP {} (cloid {})", response.status_code, cloid)
+            logger.warning("exchange returned HTTP {} (cloid {})", response.status_code, ref)
             raise ExecutionError(
                 f"exchange returned HTTP {response.status_code}", client_order_id=cloid
             )
@@ -426,17 +542,59 @@ class HyperliquidExecutionClient:
         """
         wire = convert_order(order)
         action = order_action(wire)
-        nonce = self._next_nonce()
-        signature = sign_l1_action(self._account, action, None, nonce, None, True)
-        body = await self._post(
-            {
-                "action": action,
-                "nonce": nonce,
-                "signature": {"r": signature.r, "s": signature.s, "v": signature.v},
-            },
-            wire.c,
-        )
+        body = await self._sign_and_post(action, wire.c)
         return _parse_order_response(body, wire.c)
+
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int) -> CancelResult:
+        """Cancel one resting order by its exchange order id, exactly once.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on.
+            oid: Exchange order id returned when the order was placed.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or a top-level ``{"status": "err"}`` payload.
+        """
+        if venue != "hyperliquid":
+            raise ExecutionError(f"unsupported venue: {venue!r}")
+        if oid <= 0:
+            raise ExecutionError(f"order id must be > 0: {oid}")
+        body = await self._sign_and_post(cancel_action(asset_id, oid), None)
+        return _parse_cancel_response(body, None)
+
+    async def cancel_by_cloid(
+        self, venue: ExecutionVenue, asset_id: str, cloid: str
+    ) -> CancelResult:
+        """Cancel one order by its client order id, exactly once.
+
+        This is the safe recovery path for an ambiguous timed-out place: it
+        proves whether the order exists without resubmitting it.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on.
+            cloid: Client order id (``0x`` + 32 hex) assigned at placement.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or a top-level ``{"status": "err"}`` payload. The
+                error carries the targeted cloid.
+        """
+        if venue != "hyperliquid":
+            raise ExecutionError(f"unsupported venue: {venue!r}")
+        normalized = _validate_cloid(cloid)
+        body = await self._sign_and_post(cancel_by_cloid_action(asset_id, normalized), normalized)
+        return _parse_cancel_response(body, normalized)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

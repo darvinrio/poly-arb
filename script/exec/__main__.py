@@ -5,8 +5,11 @@ The CLI is the human-verifiable surface for the execution SDK. ``place
 the converted ``a/b/p/s/r/t/c`` wire fields with no network access, while
 ``--selfcheck`` signs a fixed action with the configured key and proves the
 recovered signer matches that key offline. A live ``place`` signs and POSTs the
-order exactly once and logs the resulting ``OrderResult``. Cancels are wired in
-later steps of ``spec/010-hyperliquid-order-execution.md``.
+order exactly once and logs the resulting ``OrderResult``. ``cancel`` (by order
+id) and ``cancel-by-cloid`` sign and POST a single cancel each and log the
+resulting ``CancelResult``; a duplicate cancel reports the missing order rather
+than failing, and ``cancel-by-cloid`` is the safe recovery path for an ambiguous
+timed-out place.
 """
 
 import argparse
@@ -20,9 +23,17 @@ from loguru import logger
 from script.exec.config import load_account, load_client
 from src.common.logs import setup_logging
 from src.execution.client import ExecutionError
-from src.execution.models import Direction, OrderResult, StandardOrder, TimeInForce
+from src.execution.models import (
+    CancelResult,
+    Direction,
+    OrderResult,
+    StandardOrder,
+    TimeInForce,
+)
 from src.venues.hyperliquid.execution import (
     HyperliquidExecutionClient,
+    cancel_action,
+    cancel_by_cloid_action,
     convert_order,
     order_action,
 )
@@ -42,7 +53,10 @@ SELFCHECK_ORDER: Final = StandardOrder(
 
 USAGE = (
     "usage: uv run python -m script.exec place --asset #<encoding> --direction buy|sell"
-    " --size <n> --price <px> [--tif gtc|ioc|alo] [--reduce-only] [--cloid 0x...] [--dry-run]"
+    " --size <n> --price <px> [--tif gtc|ioc|alo] [--reduce-only] [--cloid 0x...] [--dry-run]\n"
+    "       uv run python -m script.exec cancel --asset #<encoding> --oid <oid> [--dry-run]\n"
+    "       uv run python -m script.exec cancel-by-cloid --asset #<encoding> --cloid 0x..."
+    " [--dry-run]"
 )
 
 
@@ -105,6 +119,40 @@ async def _submit(client: HyperliquidExecutionClient, order: StandardOrder) -> O
         return await client.place_order(order)
 
 
+async def _submit_cancel(
+    client: HyperliquidExecutionClient, asset_id: str, oid: int
+) -> CancelResult:
+    """Cancel one order by oid through the client and close its transport.
+
+    Args:
+        client: The configured execution client.
+        asset_id: Venue-native outcome coin the order lives on.
+        oid: Exchange order id to cancel.
+
+    Returns:
+        The cancel result.
+    """
+    async with client:
+        return await client.cancel("hyperliquid", asset_id, oid)
+
+
+async def _submit_cancel_by_cloid(
+    client: HyperliquidExecutionClient, asset_id: str, cloid: str
+) -> CancelResult:
+    """Cancel one order by cloid through the client and close its transport.
+
+    Args:
+        client: The configured execution client.
+        asset_id: Venue-native outcome coin the order lives on.
+        cloid: Client order id assigned at placement.
+
+    Returns:
+        The cancel result.
+    """
+    async with client:
+        return await client.cancel_by_cloid("hyperliquid", asset_id, cloid)
+
+
 def _place(args: argparse.Namespace) -> None:
     """Build, validate and place (or dry-run) a place command.
 
@@ -148,6 +196,68 @@ def _place(args: argparse.Namespace) -> None:
         result.error,
         result.client_order_id,
     )
+
+
+def _cancel(args: argparse.Namespace) -> None:
+    """Build and submit (or dry-run) a cancel-by-oid command.
+
+    Args:
+        args: Parsed ``cancel`` arguments.
+
+    Raises:
+        SystemExit: If the asset is malformed, configuration is missing or the
+            live cancel fails.
+    """
+    if args.dry_run:
+        try:
+            action = cancel_action(args.asset, args.oid)
+        except ExecutionError as exc:
+            logger.error("{}", exc)
+            raise SystemExit(1) from None
+        logger.info("dry-run cancel: {}", action)
+        return
+    try:
+        client = load_client()
+    except RuntimeError as exc:
+        logger.error("{}", exc)
+        raise SystemExit(1) from None
+    try:
+        result = asyncio.run(_submit_cancel(client, args.asset, args.oid))
+    except ExecutionError as exc:
+        logger.error("cancel failed (cloid {}): {}", exc.client_order_id, exc)
+        raise SystemExit(1) from None
+    logger.info("cancel result: status={} error={}", result.status, result.error)
+
+
+def _cancel_by_cloid(args: argparse.Namespace) -> None:
+    """Build and submit (or dry-run) a cancel-by-cloid command.
+
+    Args:
+        args: Parsed ``cancel-by-cloid`` arguments.
+
+    Raises:
+        SystemExit: If the asset or cloid is malformed, configuration is missing
+            or the live cancel fails.
+    """
+    if args.dry_run:
+        try:
+            action = cancel_by_cloid_action(args.asset, args.cloid)
+        except ExecutionError as exc:
+            logger.error("{}", exc)
+            raise SystemExit(1) from None
+        logger.info("dry-run cancel-by-cloid: {}", action)
+        return
+    try:
+        client = load_client()
+    except RuntimeError as exc:
+        logger.error("{}", exc)
+        raise SystemExit(1) from None
+    try:
+        result = asyncio.run(_submit_cancel_by_cloid(client, args.asset, args.cloid))
+    except ExecutionError as exc:
+        logger.error("cancel failed (cloid {}): {}", exc.client_order_id, exc)
+        raise SystemExit(1) from None
+    logger.info("cancel-by-cloid result: status={} error={}", result.status, result.error)
 
 
 def _selfcheck() -> None:
@@ -215,8 +325,23 @@ def main(argv: list[str]) -> None:
     )
     place.add_argument("--reduce-only", action="store_true", help="Mark the order reduce-only")
     place.add_argument("--cloid", default=None, help="Client order id, 0x + 32 hex")
+    cancel = subparsers.add_parser(
+        "cancel", parents=[common], help="Cancel a limit order by exchange order id"
+    )
+    cancel.add_argument("--asset", required=True, help="Outcome coin, e.g. '#12090'")
+    cancel.add_argument("--oid", required=True, type=int, help="Exchange order id")
+    cancel_cloid = subparsers.add_parser(
+        "cancel-by-cloid", parents=[common], help="Cancel a limit order by client order id"
+    )
+    cancel_cloid.add_argument("--asset", required=True, help="Outcome coin, e.g. '#12090'")
+    cancel_cloid.add_argument("--cloid", required=True, help="Client order id, 0x + 32 hex")
     args = parser.parse_args(argv)
-    _place(args)
+    if args.command == "cancel":
+        _cancel(args)
+    elif args.command == "cancel-by-cloid":
+        _cancel_by_cloid(args)
+    else:
+        _place(args)
 
 
 if __name__ == "__main__":

@@ -12,3 +12,14 @@ directory commands:
 # add current directory to PYTHONPATH
 export PYTHONPATH=$PYTHONPATH:$(pwd)
 ```
+
+hyperliquid order commands:
+```sh
+# place order
+uv run python -m script.exec place --asset 14740 --direction buy --size 40 --price 0.374
+```
+
+```sh
+# cancel order by cloid
+uv run python -m script.exec cancel-by-cloid --asset 14740 --cloid 0x8db739d3cc1519ad62f0d476d489fa4b
+```
