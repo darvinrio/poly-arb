@@ -33,8 +33,12 @@ DEFAULT_FLUSH_ROWS: int = 100_000
 _ASSET_FIELDS: tuple[str, ...] = ("asset_id", "coin")
 """Model field names consulted in order for the partition asset key."""
 
-_HOUR_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp")
-"""Model field names consulted in order for the partition hour; string ms or int ms."""
+_HOUR_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp", "detected_ts_ms")
+"""Model field names consulted in order for the partition hour; string ms or int ms.
+
+``detected_ts_ms`` covers signal-style events whose only stamp is the local
+detection time (e.g. ``ArbSignal``), which otherwise sit in the epoch-hour bucket.
+"""
 
 _RECEIVED_FIELD: str = "received_ts_ms"
 """Transport arrival stamp used as the hour fallback when the feed stamp is missing or 0."""
