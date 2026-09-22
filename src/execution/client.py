@@ -1,0 +1,101 @@
+"""The venue-agnostic execution seam: the client protocol and its error boundary.
+
+``ExecutionError`` is raised for everything that fails before a venue returns a
+per-order result — transport failures, non-200 responses and top-level
+``{"status": "err"}`` payloads. It carries the offending order's client order id
+when one exists, because an ambiguous timed-out place is only recoverable via
+``cancel_by_cloid``; the protocol itself never retries.
+"""
+
+from typing import Protocol
+
+from src.execution.models import CancelResult, ExecutionVenue, OrderResult, StandardOrder
+
+
+class ExecutionError(Exception):
+    """A place or cancel failed before a venue per-order result could be produced.
+
+    Covers transport failures, non-200 responses and top-level
+    ``{"status": "err"}`` payloads (bad signature, rate limit). When the failure
+    belongs to a place, ``client_order_id`` holds the cloid that was sent (or
+    generated) so an ambiguous submission can be reconciled or cancelled.
+    """
+
+    def __init__(self, message: str, client_order_id: str | None = None) -> None:
+        """Build the error, attaching the offending order's client order id.
+
+        Args:
+            message: Human-readable failure description.
+            client_order_id: Cloid of the order the failure belongs to, if any.
+        """
+        super().__init__(message)
+        self.client_order_id = client_order_id
+
+
+class ExecutionClient(Protocol):
+    """Venue-agnostic order execution seam.
+
+    Implementations own their transport (one lazily created long-lived client)
+    and are used as an async context manager or explicitly closed with
+    :meth:`aclose`. No method retries: a place is attempted exactly once.
+    """
+
+    async def place_order(self, order: StandardOrder) -> OrderResult:
+        """Validate, sign and submit one limit order.
+
+        Args:
+            order: The standardized order to place.
+
+        Returns:
+            The per-order result: resting, filled or rejected.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response or a
+                top-level ``{"status": "err"}`` payload.
+        """
+        ...
+
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int) -> CancelResult:
+        """Cancel one resting order by its venue order id.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on.
+            oid: Venue order id returned when the order was placed.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response or a
+                top-level ``{"status": "err"}`` payload.
+        """
+        ...
+
+    async def cancel_by_cloid(
+        self, venue: ExecutionVenue, asset_id: str, cloid: str
+    ) -> CancelResult:
+        """Cancel one order by its client order id.
+
+        This is the safe recovery path for an ambiguous timed-out place: it
+        proves whether the order exists without resubmitting it.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on.
+            cloid: Client order id (``0x`` + 32 hex) assigned at placement.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response or a
+                top-level ``{"status": "err"}`` payload.
+        """
+        ...
+
+    async def aclose(self) -> None:
+        """Close the underlying transport, releasing its connections."""
+        ...
