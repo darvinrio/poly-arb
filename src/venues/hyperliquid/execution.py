@@ -13,7 +13,7 @@ and transport live in the client added alongside :func:`convert_order`.
 
 import secrets
 from decimal import Decimal, InvalidOperation
-from typing import Final, Literal
+from typing import Any, Final, Literal
 
 from msgspec import Struct
 
@@ -218,3 +218,34 @@ def convert_order(order: StandardOrder) -> HlOrder:
         t=HlOrderType(limit=HlLimitType(tif=TIF_WIRE[order.tif])),
         c=cloid,
     )
+
+
+def order_action(order: HlOrder) -> dict[str, Any]:
+    """Wrap one wire order in the exchange's ``order`` action.
+
+    Keys are inserted in the exchange's order — ``type``, ``orders``,
+    ``grouping`` and within each order ``a,b,p,s,r,t,c`` — because the action is
+    msgpack-hashed in insertion order before signing (``SigningIssues.md``). The
+    returned dict is used both as the signed action and the POST payload.
+
+    Args:
+        order: A converted Hyperliquid wire order.
+
+    Returns:
+        The single-order action with ``grouping`` set to ``"na"``.
+    """
+    return {
+        "type": "order",
+        "orders": [
+            {
+                "a": order.a,
+                "b": order.b,
+                "p": order.p,
+                "s": order.s,
+                "r": order.r,
+                "t": {"limit": {"tif": order.t.limit.tif}},
+                "c": order.c,
+            }
+        ],
+        "grouping": "na",
+    }

@@ -3,20 +3,37 @@
 The CLI is the human-verifiable surface for the execution SDK. Task 1 ships the
 offline ``place --dry-run`` path: the standardized order is validated against
 the HIP-4 grid and the converted ``a/b/p/s/r/t/c`` wire fields are logged, with
-no network access. Live placement and cancels are wired in later steps of
+no network access. Task 2 adds ``--selfcheck``, which signs a fixed action with
+the configured key and proves the recovered signer matches that key offline.
+Live placement and cancels are wired in later steps of
 ``spec/010-hyperliquid-order-execution.md``.
 """
 
 import argparse
 import sys
 from decimal import Decimal, InvalidOperation
+from typing import Final
 
 from loguru import logger
 
+from script.exec.config import load_account
 from src.common.logs import setup_logging
 from src.execution.client import ExecutionError
 from src.execution.models import Direction, StandardOrder, TimeInForce
-from src.venues.hyperliquid.execution import convert_order
+from src.venues.hyperliquid.execution import convert_order, order_action
+from src.venues.hyperliquid.signing import recover_l1_signer, sign_l1_action
+
+SELFCHECK_NONCE: Final = 0
+"""Fixed nonce for the offline selfcheck so the signed action is deterministic."""
+
+SELFCHECK_ORDER: Final = StandardOrder(
+    venue="hyperliquid",
+    asset_id="#12090",
+    direction="buy",
+    size=Decimal("20"),
+    price=Decimal("0.5"),
+)
+"""Fixed grid-valid order signed by ``--selfcheck``."""
 
 USAGE = (
     "usage: uv run python -m script.exec place --asset #<encoding> --direction buy|sell"
@@ -84,6 +101,28 @@ def _place(args: argparse.Namespace) -> None:
     )
 
 
+def _selfcheck() -> None:
+    """Sign a fixed action and assert the recovered signer is the configured key.
+
+    This exercises the ported signing path end to end without touching the
+    exchange: if the recovered address does not match the key's address, the
+    exchange would reject signatures for the same reason
+    (``docs/hyperliquid/orders/SigningIssues.md``).
+
+    Raises:
+        SystemExit: If the recovered address differs from the configured address.
+    """
+    account = load_account()
+    expected = account.address.lower()
+    action = order_action(convert_order(SELFCHECK_ORDER))
+    signature = sign_l1_action(account, action, None, SELFCHECK_NONCE, None, True)
+    recovered = recover_l1_signer(action, signature, None, SELFCHECK_NONCE, None, True)
+    if recovered != expected:
+        logger.error("selfcheck FAILED: recovered {} != configured {}", recovered, expected)
+        raise SystemExit(1)
+    logger.info("selfcheck OK: recovered {} == configured {}", recovered, expected)
+
+
 def main(argv: list[str]) -> None:
     """Parse the command line and run one execution command.
 
@@ -94,7 +133,19 @@ def main(argv: list[str]) -> None:
         SystemExit: On a malformed command or failed validation.
     """
     setup_logging("exec")
+    if "--selfcheck" in argv:
+        try:
+            _selfcheck()
+        except RuntimeError as exc:
+            logger.error("{}", exc)
+            raise SystemExit(1) from None
+        return
     parser = argparse.ArgumentParser(prog="script.exec", usage=USAGE)
+    parser.add_argument(
+        "--selfcheck",
+        action="store_true",
+        help="Sign a fixed action and verify the recovered signer matches DOSAI_PK",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument(

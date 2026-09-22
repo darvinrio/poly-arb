@@ -5,8 +5,11 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "eth-account>=0.14.0",
+    "eth-utils>=6.0.0",
     "httpx>=0.28.1",
     "loguru>=0.7.3",
+    "msgpack>=1.2.2",
     "msgspec>=0.21.1",
     "polars>=1.44.1",
     "python-dotenv>=1.2.3",
