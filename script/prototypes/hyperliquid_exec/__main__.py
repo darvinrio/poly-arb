@@ -22,7 +22,7 @@ from typing import Final
 
 from loguru import logger
 
-from script.exec.config import load_account, load_client
+from script.prototypes.hyperliquid_exec.config import load_account, load_client
 from src.common.logs import setup_logging
 from src.execution.client import ExecutionError
 from src.execution.models import (
@@ -54,12 +54,15 @@ SELFCHECK_ORDER: Final = StandardOrder(
 """Fixed grid-valid order signed by ``--selfcheck``."""
 
 USAGE = (
-    "usage: uv run python -m script.exec place --asset #<encoding> --direction buy|sell"
+    "usage: uv run python -m script.prototypes.hyperliquid_exec place"
+    " --asset #<encoding> --direction buy|sell"
     " --size <n> --price <px> [--tif gtc|ioc|alo] [--reduce-only] [--cloid 0x...]"
     " [--timeout <s>] [--dry-run]\n"
-    "       uv run python -m script.exec cancel --asset #<encoding> --oid <oid>"
+    "       uv run python -m script.prototypes.hyperliquid_exec cancel"
+    " --asset #<encoding> --oid <oid>"
     " [--timeout <s>] [--dry-run]\n"
-    "       uv run python -m script.exec cancel-by-cloid --asset #<encoding> --cloid 0x..."
+    "       uv run python -m script.prototypes.hyperliquid_exec cancel-by-cloid"
+    " --asset #<encoding> --cloid 0x..."
     " [--timeout <s>] [--dry-run]"
 )
 
@@ -303,7 +306,7 @@ def main(argv: list[str]) -> None:
             logger.error("{}", exc)
             raise SystemExit(1) from None
         return
-    parser = argparse.ArgumentParser(prog="script.exec", usage=USAGE)
+    parser = argparse.ArgumentParser(prog="script.prototypes.hyperliquid_exec", usage=USAGE)
     parser.add_argument(
         "--selfcheck",
         action="store_true",
