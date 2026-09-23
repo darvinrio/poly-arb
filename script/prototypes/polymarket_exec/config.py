@@ -13,11 +13,22 @@ from eth_account import Account
 from eth_account.signers.local import LocalAccount
 from eth_utils.address import to_checksum_address
 
+from src.venues.polymarket.auth import ApiKeyCreds
+
 PRIVATE_KEY_ENV: str = "POLYMARKET_PK"
 """Env var holding the Deposit Wallet owner EOA private key."""
 
 WALLET_ENV: str = "POLYMARKET_WALLET"
 """Env var holding the Deposit Wallet address (maker and signer)."""
+
+API_KEY_ENV: str = "POLYMARKET_API_KEY"
+"""Env var holding a pre-derived L2 API key, to skip L1 derivation."""
+
+API_SECRET_ENV: str = "POLYMARKET_API_SECRET"
+"""Env var holding the L2 API secret paired with ``POLYMARKET_API_KEY``."""
+
+API_PASSPHRASE_ENV: str = "POLYMARKET_API_PASSPHRASE"
+"""Env var holding the L2 API passphrase paired with ``POLYMARKET_API_KEY``."""
 
 
 def load_account() -> LocalAccount:
@@ -58,3 +69,31 @@ def load_wallet() -> str:
         return to_checksum_address(wallet)
     except ValueError as exc:
         raise RuntimeError(f"{WALLET_ENV} is not an EVM address: {wallet!r}") from exc
+
+
+def load_credentials() -> ApiKeyCreds | None:
+    """Load ``.env`` and return pre-derived L2 credentials when fully configured.
+
+    All three of ``POLYMARKET_API_KEY``/``POLYMARKET_API_SECRET``/
+    ``POLYMARKET_API_PASSPHRASE`` must be set together; when none are set the
+    caller derives credentials from L1 instead. A partially configured triple is
+    an error rather than a silent fallback.
+
+    Returns:
+        The configured credentials, or ``None`` to derive them.
+
+    Raises:
+        RuntimeError: If only some of the three env vars are set.
+    """
+    load_dotenv()
+    key = os.environ.get(API_KEY_ENV, "")
+    secret = os.environ.get(API_SECRET_ENV, "")
+    passphrase = os.environ.get(API_PASSPHRASE_ENV, "")
+    if not (key or secret or passphrase):
+        return None
+    if not (key and secret and passphrase):
+        raise RuntimeError(
+            f"partial L2 credentials: set all of {API_KEY_ENV}, {API_SECRET_ENV}, "
+            f"{API_PASSPHRASE_ENV} or none"
+        )
+    return ApiKeyCreds(key=key, secret=secret, passphrase=passphrase)
