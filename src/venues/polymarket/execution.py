@@ -16,6 +16,7 @@ an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
 limit-only (GTC, or ALO as GTC + post-only), mainnet only.
 """
 
+import re
 from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Final, Literal, cast
@@ -27,7 +28,13 @@ from loguru import logger
 from msgspec import Struct
 
 from src.execution.client import ExecutionError
-from src.execution.models import OrderResult, StandardOrder, TimeInForce
+from src.execution.models import (
+    CancelResult,
+    ExecutionVenue,
+    OrderResult,
+    StandardOrder,
+    TimeInForce,
+)
 from src.venues.polymarket.auth import (
     CLOB_BASE_URL,
     DEFAULT_TIMEOUT_S,
@@ -58,7 +65,7 @@ from src.venues.polymarket.signing import (
 )
 
 ORDER_PATH: Final = "/order"
-"""Authenticated endpoint that creates a new order."""
+"""Authenticated endpoint that creates (POST) or cancels (DELETE) an order."""
 
 BOOK_PATH: Final = "/book"
 """Public endpoint returning an asset's tick size, neg-risk flag and book."""
@@ -71,6 +78,9 @@ PmOrderType = Literal["GTC"]
 
 _ACCEPTED_STATUSES: Final = frozenset({"live", "matched", "delayed"})
 """CLOB per-order success statuses; anything else is a rejection."""
+
+_ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
+"""A CLOB order id: the deterministic ``0x`` + 64-hex order hash."""
 
 
 class MarketMetadata(Struct):
@@ -122,6 +132,30 @@ def validate_asset_id(asset_id: str) -> str:
     if not asset_id.isascii() or not asset_id.isdigit():
         raise ExecutionError(f"asset id must be a decimal uint256 string: {asset_id!r}")
     return str(parse_position_id(asset_id))
+
+
+def validate_oid(oid: int | str) -> str:
+    """Validate a CLOB order id and normalize it to lowercase.
+
+    Polymarket order ids are deterministic ``0x`` + 64-hex order hashes, not
+    integers, so an ``int`` (a Hyperliquid order id) is rejected rather than
+    coerced. This is the venue's own guard against being handed another venue's
+    order id.
+
+    Args:
+        oid: Candidate order id, from an ``OrderResult`` or an operator.
+
+    Returns:
+        The order id as a lowercase ``0x`` + 64-hex string.
+
+    Raises:
+        ExecutionError: If the id is not a ``0x`` + 64-hex string.
+    """
+    if not isinstance(oid, str):
+        raise ExecutionError(f"expected a 0x order hash: {oid!r}")
+    if _ORDER_HASH_PATTERN.fullmatch(oid) is None:
+        raise ExecutionError(f"malformed Polymarket order id (expected 0x + 64 hex): {oid!r}")
+    return oid.lower()
 
 
 def _validate_size(size: Decimal) -> None:
@@ -371,6 +405,50 @@ def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
     return OrderResult(status="filled", oid=order_id, filled_size=_filled_size(data, side))
 
 
+def build_cancel_payload(oid: str) -> dict[str, str]:
+    """Build the authenticated ``DELETE /order`` body for one order id.
+
+    Args:
+        oid: Validated ``0x`` + 64-hex order hash.
+
+    Returns:
+        The JSON-serializable cancel payload.
+    """
+    return {"orderID": oid}
+
+
+def parse_cancel_response(body: object, *, oid: str) -> CancelResult:
+    """Map a ``DELETE /order`` body onto a single-cancel result.
+
+    The CLOB reports a cancel as a list of ``canceled`` ids plus a
+    ``not_canceled`` map of id to message; a single-id cancel succeeds when the
+    id is in the first. A missing order becomes an ``error`` result, not a
+    failure: cancels are idempotent, so a duplicate cancel reports it.
+
+    Args:
+        body: Decoded ``DELETE /order`` response body.
+        oid: The normalized order id that was cancelled.
+
+    Returns:
+        ``success``, or ``error`` with the CLOB's message.
+
+    Raises:
+        ExecutionError: If the body is malformed or does not mention the id.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected cancel response shape: {body!r}")
+    canceled = body.get("canceled")
+    not_canceled = body.get("not_canceled")
+    if not isinstance(canceled, list) or not isinstance(not_canceled, dict):
+        raise ExecutionError(f"unexpected cancel response shape: {body!r}")
+    if any(isinstance(item, str) and item.lower() == oid for item in canceled):
+        return CancelResult(status="success")
+    for raw_oid, message in not_canceled.items():
+        if isinstance(raw_oid, str) and raw_oid.lower() == oid:
+            return CancelResult(status="error", error=str(message))
+    raise ExecutionError(f"cancel response did not mention order id {oid}")
+
+
 def _parse_tick_size(raw: object) -> Decimal:
     if isinstance(raw, bool):
         raise ExecutionError(f"book tick_size must be numeric: {raw!r}")
@@ -556,6 +634,43 @@ class PolymarketExecutionClient:
             timeout_s=self._config.timeout_s,
         )
         return parse_order_response(body, side=signed.order.side)
+
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
+        """Cancel one resting order by its CLOB order hash, exactly once.
+
+        The order hash alone identifies the order, so ``asset_id`` is not sent;
+        it is accepted only to satisfy the venue-agnostic seam.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on;
+                unused by the CLOB cancel.
+            oid: CLOB order id returned when the order was placed, as a ``0x`` +
+                64-hex hash; an ``int`` is rejected.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or an auth failure.
+        """
+        if venue != "polymarket":
+            raise ExecutionError(f"unsupported venue: {venue!r}")
+        normalized = validate_oid(oid)
+        credentials = await self._ensure_credentials()
+        auth = PolymarketAuth(self._account, credentials)
+        body = await authenticated_request(
+            self._transport(),
+            auth,
+            "DELETE",
+            ORDER_PATH,
+            json_body=build_cancel_payload(normalized),
+            base_url=self._config.base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return parse_cancel_response(body, oid=normalized)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

@@ -10,8 +10,9 @@ reads a conditional-token (ERC-1155) asset instead of collateral, which is the
 allowance the SELL side of an order depends on. ``place --dry-run`` reads the
 market metadata, converts and signs the order and logs the wire fields without
 submitting; a live ``place`` derives L2 credentials and POSTs the signed order
-exactly once, logging the resulting ``OrderResult``. ``cancel`` is added in a
-later spec task.
+exactly once, logging the resulting ``OrderResult``. ``cancel --oid <0x...>``
+cancels a resting order by its CLOB order hash and logs the ``CancelResult``; a
+duplicate cancel reports the missing order rather than failing.
 """
 
 import argparse
@@ -33,6 +34,7 @@ from script.prototypes.polymarket_exec.config import (
 from src.common.logs import setup_logging
 from src.execution.client import ExecutionError
 from src.execution.models import (
+    CancelResult,
     Direction,
     OrderResult,
     StandardOrder,
@@ -49,6 +51,8 @@ from src.venues.polymarket.auth import (
 from src.venues.polymarket.execution import (
     PolymarketExecutionClient,
     SignedOrder,
+    build_cancel_payload,
+    validate_oid,
 )
 from src.venues.polymarket.signing import (
     BYTES32_ZERO,
@@ -88,6 +92,8 @@ USAGE = (
     "       uv run python -m script.prototypes.polymarket_exec place"
     " --asset <token> --direction buy|sell --size <n> --price <px>"
     " [--tif gtc|alo] [--timeout <s>] [--dry-run]\n"
+    "       uv run python -m script.prototypes.polymarket_exec cancel"
+    " --oid 0x... [--timeout <s>] [--dry-run]\n"
     "       uv run python -m script.prototypes.polymarket_exec --selfcheck"
 )
 
@@ -327,6 +333,50 @@ def _place(args: argparse.Namespace) -> None:
     )
 
 
+async def _submit_cancel(client: PolymarketExecutionClient, oid: int | str) -> CancelResult:
+    """Cancel one order by hash through the client and close its transport.
+
+    Args:
+        client: The configured execution client.
+        oid: CLOB order id to cancel, as a ``0x`` + 64-hex hash.
+
+    Returns:
+        The cancel result.
+    """
+    async with client:
+        return await client.cancel("polymarket", "", oid)
+
+
+def _cancel(args: argparse.Namespace) -> None:
+    """Validate and cancel (or dry-run) a cancel command.
+
+    Args:
+        args: Parsed ``cancel`` arguments.
+
+    Raises:
+        SystemExit: If validation, configuration or the live cancel fails.
+    """
+    if args.dry_run:
+        try:
+            payload = build_cancel_payload(validate_oid(args.oid))
+        except ExecutionError as exc:
+            logger.error("{}", exc)
+            raise SystemExit(1) from None
+        logger.info("dry-run cancel: {}", payload)
+        return
+    try:
+        client = load_client(args.timeout)
+    except RuntimeError as exc:
+        logger.error("{}", exc)
+        raise SystemExit(1) from None
+    try:
+        result = asyncio.run(_submit_cancel(client, args.oid))
+    except ExecutionError as exc:
+        logger.error("cancel failed: {}", exc)
+        raise SystemExit(1) from None
+    logger.info("cancel result: status={} error={}", result.status, result.error)
+
+
 def _balance(args: argparse.Namespace) -> None:
     """Run one authenticated balance/allowance read and log the result.
 
@@ -426,11 +476,26 @@ def main(argv: list[str]) -> None:
         action="store_true",
         help="Read market metadata, sign and log the wire fields without submitting",
     )
+    cancel = subparsers.add_parser("cancel", help="Cancel a resting order by CLOB order hash")
+    cancel.add_argument("--oid", required=True, help="CLOB order id, 0x + 64 hex")
+    cancel.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-call HTTP timeout in seconds (default 10s)",
+    )
+    cancel.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate and log the cancel payload without submitting",
+    )
     args = parser.parse_args(argv)
     if args.command == "balance":
         _balance(args)
     elif args.command == "place":
         _place(args)
+    elif args.command == "cancel":
+        _cancel(args)
 
 
 if __name__ == "__main__":
