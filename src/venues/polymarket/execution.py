@@ -47,6 +47,7 @@ from src.venues.polymarket.signing import (
     UnsignedOrder,
     compute_limit_order_amounts,
     current_timestamp_ms,
+    decimal_places,
     generate_salt,
     is_v2_position_id,
     parse_position_id,
@@ -102,17 +103,24 @@ class PmExecutionConfig(Struct):
 def validate_asset_id(asset_id: str) -> str:
     """Validate a venue-native asset id and normalize it to decimal.
 
+    The CLOB identifies an ERC-1155 position by its uint256 id written as a
+    plain decimal digit string. Anything else — empty, hex/binary/octal,
+    signed, whitespace-padded or non-ASCII — is rejected.
+
     Args:
-        asset_id: ERC-1155 position id, decimal or ``0x``-prefixed.
+        asset_id: ERC-1155 position id as a decimal digit string.
 
     Returns:
         The position id as a plain decimal string, as the CLOB expects.
 
     Raises:
-        ExecutionError: If the id is empty, malformed or outside uint256 range.
+        ExecutionError: If the id is empty, not a decimal digit string or
+            outside uint256 range.
     """
     if not asset_id:
         raise ExecutionError(f"asset id must not be empty: {asset_id!r}")
+    if not asset_id.isascii() or not asset_id.isdigit():
+        raise ExecutionError(f"asset id must be a decimal uint256 string: {asset_id!r}")
     return str(parse_position_id(asset_id))
 
 
@@ -132,18 +140,21 @@ def _validate_size(size: Decimal) -> None:
 
 
 def _validate_price(price: Decimal) -> None:
-    """Check an order price is finite and positive before grid validation.
+    """Check an order price is finite, within ``[0, 1]`` and ≤ 3 decimals.
 
     Args:
         price: Candidate limit price.
 
     Raises:
-        ExecutionError: If the price is not finite or not > 0.
+        ExecutionError: If the price is not finite, outside ``[0, 1]`` or has
+            more than 3 decimal places.
     """
     if not price.is_finite():
         raise ExecutionError(f"price must be finite: {price}")
-    if price <= 0:
-        raise ExecutionError(f"price must be > 0: {price}")
+    if price < 0 or price > 1:
+        raise ExecutionError(f"price must be between 0 and 1: {price}")
+    if decimal_places(price) > 3:
+        raise ExecutionError(f"price must have at most 3 decimal places: {price}")
 
 
 def resolve_tif(tif: TimeInForce) -> tuple[PmOrderType, bool]:
@@ -198,9 +209,10 @@ def build_signed_order(
 ) -> SignedOrder:
     """Validate and convert a standardized order into a signed CLOB order.
 
-    Validation fails closed: an off-grid price, a non-positive size/price, a
-    reduce-only request (the CLOB has no such field) or an unsupported
-    time-in-force is rejected rather than silently adjusted.
+    Validation fails closed: an off-grid price, a size ≤ 0, a price outside
+    ``[0, 1]`` or with more than 3 decimals, a reduce-only request (the CLOB
+    has no such field) or an unsupported time-in-force is rejected rather than
+    silently adjusted.
 
     Args:
         order: The standardized limit order.
