@@ -38,6 +38,7 @@ from src.venues.hyperliquid.execution import (
     cancel_by_cloid_action,
     convert_order,
     order_action,
+    validate_oid,
 )
 from src.venues.hyperliquid.signing import recover_l1_signer, sign_l1_action
 
@@ -127,14 +128,14 @@ async def _submit(client: HyperliquidExecutionClient, order: StandardOrder) -> O
 
 
 async def _submit_cancel(
-    client: HyperliquidExecutionClient, asset_id: str, oid: int
+    client: HyperliquidExecutionClient, asset_id: str, oid: int | str
 ) -> CancelResult:
     """Cancel one order by oid through the client and close its transport.
 
     Args:
         client: The configured execution client.
         asset_id: Venue-native outcome coin the order lives on.
-        oid: Exchange order id to cancel.
+        oid: Exchange order id to cancel, as an int or base-10 string.
 
     Returns:
         The cancel result.
@@ -217,7 +218,7 @@ def _cancel(args: argparse.Namespace) -> None:
     """
     if args.dry_run:
         try:
-            action = cancel_action(args.asset, args.oid)
+            action = cancel_action(args.asset, validate_oid(args.oid))
         except ExecutionError as exc:
             logger.error("{}", exc)
             raise SystemExit(1) from None
@@ -342,7 +343,7 @@ def main(argv: list[str]) -> None:
         "cancel", parents=[common], help="Cancel a limit order by exchange order id"
     )
     cancel.add_argument("--asset", required=True, help="Outcome coin, e.g. '#12090'")
-    cancel.add_argument("--oid", required=True, type=int, help="Exchange order id")
+    cancel.add_argument("--oid", required=True, help="Exchange order id (integer)")
     cancel_cloid = subparsers.add_parser(
         "cancel-by-cloid", parents=[common], help="Cancel a limit order by client order id"
     )
