@@ -14,6 +14,7 @@ from eth_account.signers.local import LocalAccount
 from eth_utils.address import to_checksum_address
 
 from src.venues.polymarket.auth import ApiKeyCreds
+from src.venues.polymarket.execution import PmExecutionConfig, PolymarketExecutionClient
 
 PRIVATE_KEY_ENV: str = "POLYMARKET_PK"
 """Env var holding the Deposit Wallet owner EOA private key."""
@@ -97,3 +98,30 @@ def load_credentials() -> ApiKeyCreds | None:
             f"{API_PASSPHRASE_ENV} or none"
         )
     return ApiKeyCreds(key=key, secret=secret, passphrase=passphrase)
+
+
+def load_client(timeout_s: float | None = None) -> PolymarketExecutionClient:
+    """Build a mainnet Polymarket execution client from the environment.
+
+    Args:
+        timeout_s: Optional per-call HTTP timeout override in seconds; ``None``
+            uses the client's default.
+
+    Returns:
+        A client configured for the fixed mainnet CLOB endpoint, with L2
+        credentials from env when fully configured (else derived on first use).
+
+    Raises:
+        RuntimeError: If the private key or Deposit Wallet is unconfigured, the
+            credentials are partially configured, or ``timeout_s`` is not positive.
+    """
+    if timeout_s is not None and timeout_s <= 0:
+        raise RuntimeError(f"timeout must be > 0 seconds: {timeout_s}")
+    account = load_account()
+    wallet = load_wallet()
+    credentials = load_credentials()
+    if timeout_s is None:
+        return PolymarketExecutionClient(account, wallet, credentials)
+    return PolymarketExecutionClient(
+        account, wallet, credentials, PmExecutionConfig(timeout_s=timeout_s)
+    )

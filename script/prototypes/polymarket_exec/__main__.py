@@ -7,14 +7,17 @@ and recovers the EOA offline — proving the hardest signing path without touchi
 the network. ``balance`` derives (or loads) L2 credentials and issues one
 authenticated read so the auth layers can be verified live; ``--conditional``
 reads a conditional-token (ERC-1155) asset instead of collateral, which is the
-allowance the SELL side of an order depends on. ``place`` and ``cancel`` are
-added in later spec tasks.
+allowance the SELL side of an order depends on. ``place --dry-run`` reads the
+market metadata, converts and signs the order and logs the wire fields without
+submitting; a live ``place`` derives L2 credentials and POSTs the signed order
+exactly once, logging the resulting ``OrderResult``. ``cancel`` is added in a
+later spec task.
 """
 
 import argparse
 import asyncio
 import sys
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Final
 
 import httpx
@@ -23,11 +26,18 @@ from loguru import logger
 
 from script.prototypes.polymarket_exec.config import (
     load_account,
+    load_client,
     load_credentials,
     load_wallet,
 )
 from src.common.logs import setup_logging
 from src.execution.client import ExecutionError
+from src.execution.models import (
+    Direction,
+    OrderResult,
+    StandardOrder,
+    TimeInForce,
+)
 from src.venues.polymarket.auth import (
     DEFAULT_TIMEOUT_S,
     ApiKeyCreds,
@@ -35,6 +45,10 @@ from src.venues.polymarket.auth import (
     PolymarketAuth,
     create_or_derive_api_key,
     fetch_balance_allowance,
+)
+from src.venues.polymarket.execution import (
+    PolymarketExecutionClient,
+    SignedOrder,
 )
 from src.venues.polymarket.signing import (
     BYTES32_ZERO,
@@ -71,8 +85,29 @@ SELFCHECK_ASSET_ID: Final = "12090"
 USAGE = (
     "usage: uv run python -m script.prototypes.polymarket_exec balance"
     " [--token <id>] [--conditional] [--timeout <s>]\n"
+    "       uv run python -m script.prototypes.polymarket_exec place"
+    " --asset <token> --direction buy|sell --size <n> --price <px>"
+    " [--tif gtc|alo] [--timeout <s>] [--dry-run]\n"
     "       uv run python -m script.prototypes.polymarket_exec --selfcheck"
 )
+
+
+def _decimal_arg(raw: str) -> Decimal:
+    """Parse an argparse value as an exact Decimal.
+
+    Args:
+        raw: Raw command-line string.
+
+    Returns:
+        The parsed Decimal.
+
+    Raises:
+        argparse.ArgumentTypeError: If the value is not a decimal number.
+    """
+    try:
+        return Decimal(raw)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError(f"not a decimal number: {raw!r}") from None
 
 
 def _selfcheck() -> None:
@@ -191,6 +226,107 @@ async def _fetch_balance(
         )
 
 
+async def _place_order(client: PolymarketExecutionClient, order: StandardOrder) -> OrderResult:
+    """Place one order through the client and close its transport.
+
+    Args:
+        client: The configured execution client.
+        order: The standardized order to place.
+
+    Returns:
+        The per-order result.
+    """
+    async with client:
+        return await client.place_order(order)
+
+
+async def _build_order(client: PolymarketExecutionClient, order: StandardOrder) -> SignedOrder:
+    """Build and sign one order without submitting it, then close the transport.
+
+    Args:
+        client: The configured execution client.
+        order: The standardized order to build.
+
+    Returns:
+        The signed order with its wire order type and post-only flag.
+    """
+    async with client:
+        return await client.build_order(order)
+
+
+def _log_dry_run(signed: SignedOrder) -> None:
+    """Log the signed order's wire fields without any authenticated POST.
+
+    Args:
+        signed: The signed order returned by the client's offline build path.
+    """
+    order = signed.order
+    logger.info(
+        "dry-run place: maker={} signer={} tokenId={} makerAmount={} takerAmount={} side={} "
+        "signatureType={} expiration={} timestamp={} salt={} orderType={} postOnly={} signature={}",
+        order.maker,
+        order.signer,
+        order.token_id,
+        order.maker_amount,
+        order.taker_amount,
+        order.side,
+        order.signature_type,
+        order.expiration,
+        order.timestamp,
+        order.salt,
+        signed.order_type,
+        signed.post_only,
+        signed.signature,
+    )
+
+
+def _place(args: argparse.Namespace) -> None:
+    """Build, validate and place (or dry-run) a place command.
+
+    Args:
+        args: Parsed ``place`` arguments.
+
+    Raises:
+        SystemExit: If validation, configuration or live placement fails.
+    """
+    direction: Direction = args.direction
+    tif: TimeInForce = args.tif
+    order = StandardOrder(
+        venue="polymarket",
+        asset_id=args.asset,
+        direction=direction,
+        size=args.size,
+        price=args.price,
+        tif=tif,
+    )
+    try:
+        client = load_client(args.timeout)
+    except RuntimeError as exc:
+        logger.error("{}", exc)
+        raise SystemExit(1) from None
+    if args.dry_run:
+        try:
+            signed = asyncio.run(_build_order(client, order))
+        except ExecutionError as exc:
+            logger.error("{}", exc)
+            raise SystemExit(1) from None
+        _log_dry_run(signed)
+        return
+    try:
+        result = asyncio.run(_place_order(client, order))
+    except ExecutionError as exc:
+        logger.error("place failed: {}", exc)
+        raise SystemExit(1) from None
+    logger.info(
+        "place result: status={} oid={} filled_size={} avg_price={} error={}",
+        result.status,
+        result.oid,
+        result.filled_size,
+        result.avg_price,
+        result.error,
+    )
+
+
 def _balance(args: argparse.Namespace) -> None:
     """Run one authenticated balance/allowance read and log the result.
 
@@ -268,9 +404,33 @@ def main(argv: list[str]) -> None:
         default=None,
         help="Per-call HTTP timeout in seconds (default 10s)",
     )
+    place = subparsers.add_parser("place", help="Place a limit order")
+    place.add_argument("--asset", required=True, help="ERC-1155 position id")
+    place.add_argument("--direction", required=True, choices=["buy", "sell"], help="Order side")
+    place.add_argument("--size", required=True, type=_decimal_arg, help="Order size")
+    place.add_argument("--price", required=True, type=_decimal_arg, help="Limit price")
+    place.add_argument(
+        "--tif",
+        choices=["gtc", "ioc", "alo"],
+        default="gtc",
+        help="Time-in-force: gtc, or alo for post-only GTC (ioc is rejected; no PM mapping)",
+    )
+    place.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="Per-call HTTP timeout in seconds (default 10s)",
+    )
+    place.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Read market metadata, sign and log the wire fields without submitting",
+    )
     args = parser.parse_args(argv)
     if args.command == "balance":
         _balance(args)
+    elif args.command == "place":
+        _place(args)
 
 
 if __name__ == "__main__":

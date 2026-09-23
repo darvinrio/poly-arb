@@ -212,7 +212,7 @@ def is_v2_position_id(asset_id: str) -> bool:
         False for malformed ids (mirrors upstream ``is_v2_position_id``).
     """
     try:
-        value = _parse_position_id(asset_id)
+        value = parse_position_id(asset_id)
     except ExecutionError:
         return False
     return (value & _V2_RESERVED_BITS_MASK) == 0
@@ -747,7 +747,18 @@ def _inner_signature(signature: str) -> str:
     return "0x" + raw[:130]
 
 
-def _parse_position_id(position_id: str) -> int:
+def parse_position_id(position_id: str) -> int:
+    """Parse a venue-native ERC-1155 position id as a uint256.
+
+    Args:
+        position_id: Decimal or ``0x``/``0b``/``0o``-prefixed position id.
+
+    Returns:
+        The position id as a non-negative Python int.
+
+    Raises:
+        ExecutionError: If the id is empty, malformed or outside uint256 range.
+    """
     raw = position_id.strip()
     if _POSITION_ID_PATTERN.fullmatch(raw) is None:
         raise ExecutionError(f"position id must be a uint256 value: {position_id!r}")
