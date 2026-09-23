@@ -5,8 +5,10 @@ The CLI is the human-verifiable surface for the Polymarket execution SDK.
 and Deposit Wallet, signs it, appends the ERC-7739 trailer, strips the trailer
 and recovers the EOA offline — proving the hardest signing path without touching
 the network. ``balance`` derives (or loads) L2 credentials and issues one
-authenticated read so the auth layers can be verified live. ``place`` and
-``cancel`` are added in later spec tasks.
+authenticated read so the auth layers can be verified live; ``--conditional``
+reads a conditional-token (ERC-1155) asset instead of collateral, which is the
+allowance the SELL side of an order depends on. ``place`` and ``cancel`` are
+added in later spec tasks.
 """
 
 import argparse
@@ -68,7 +70,7 @@ SELFCHECK_ASSET_ID: Final = "12090"
 
 USAGE = (
     "usage: uv run python -m script.prototypes.polymarket_exec balance"
-    " [--token <id>] [--timeout <s>]\n"
+    " [--token <id>] [--conditional] [--timeout <s>]\n"
     "       uv run python -m script.prototypes.polymarket_exec --selfcheck"
 )
 
@@ -155,14 +157,16 @@ def _selfcheck() -> None:
 async def _fetch_balance(
     account: LocalAccount,
     credentials: ApiKeyCreds | None,
+    asset_type: str,
     token_id: str | None,
     timeout_s: float,
 ) -> BalanceAllowance:
-    """Derive credentials if needed and read the account's collateral balance.
+    """Derive credentials if needed and read the account's balance/allowances.
 
     Args:
         account: Owner EOA that signs the L1 auth message.
         credentials: Pre-derived L2 credentials, or ``None`` to derive them.
+        asset_type: CLOB asset type, ``COLLATERAL`` or ``CONDITIONAL``.
         token_id: Optional position id for a conditional-token asset.
         timeout_s: Per-call HTTP timeout in seconds.
 
@@ -181,7 +185,7 @@ async def _fetch_balance(
         return await fetch_balance_allowance(
             http,
             auth,
-            asset_type="COLLATERAL",
+            asset_type=asset_type,
             token_id=token_id,
             timeout_s=timeout_s,
         )
@@ -202,15 +206,22 @@ def _balance(args: argparse.Namespace) -> None:
     except RuntimeError as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
+    asset_type = "CONDITIONAL" if args.conditional else "COLLATERAL"
+    if args.conditional and args.token is None:
+        logger.error("balance --conditional requires --token <position id>")
+        raise SystemExit(1)
     timeout_s = args.timeout if args.timeout is not None else DEFAULT_TIMEOUT_S
     try:
-        result = asyncio.run(_fetch_balance(account, credentials, args.token, timeout_s))
+        result = asyncio.run(
+            _fetch_balance(account, credentials, asset_type, args.token, timeout_s)
+        )
     except ExecutionError as exc:
         logger.error("balance failed: {}", exc)
         raise SystemExit(1) from None
     logger.info(
-        "balance: owner={} asset_type=COLLATERAL token={} balance={}",
+        "balance: owner={} asset_type={} token={} balance={}",
         account.address,
+        asset_type,
         args.token,
         result.balance,
     )
@@ -243,9 +254,14 @@ def main(argv: list[str]) -> None:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     balance = subparsers.add_parser(
-        "balance", help="Derive L2 credentials and read collateral balance/allowances"
+        "balance", help="Derive L2 credentials and read balance/allowances"
     )
     balance.add_argument("--token", default=None, help="Optional conditional-token position id")
+    balance.add_argument(
+        "--conditional",
+        action="store_true",
+        help="Read a conditional-token (ERC-1155) asset instead of collateral; needs --token",
+    )
     balance.add_argument(
         "--timeout",
         type=float,

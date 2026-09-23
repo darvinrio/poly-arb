@@ -64,7 +64,7 @@ Add a second venue to the standalone, bus-free execution SDK: a `PolymarketExecu
 | Default timeout | 10s (`--timeout <s>` overrides per command) |
 | Env vars | `POLYMARKET_PK`, `POLYMARKET_WALLET`, optional `POLYMARKET_API_KEY`, `POLYMARKET_API_SECRET`, `POLYMARKET_API_PASSPHRASE` |
 | Deps added | `eth-abi` (explicit; already transitive) |
-| CLI | `uv run python -m script.prototypes.polymarket_exec` with `place [--tif gtc|alo] [--cloid]`, `cancel --oid <0x...>`; global `[--dry-run] [--selfcheck]`, per-command `[--timeout <s>]` |
+| CLI | `uv run python -m script.prototypes.polymarket_exec` with `balance [--token <id>] [--conditional]`, `place [--tif gtc|alo] [--cloid]`, `cancel --oid <0x...>`; global `[--dry-run] [--selfcheck]`, per-command `[--timeout <s>]` |
 
 ## Standard models (fields, zero code)
 - `StandardOrder` (unchanged): `venue`, `asset_id`, `direction`, `size`, `price`, `order_type` = "limit", `tif` (`gtc`/`ioc`/`alo` = "gtc"), `reduce_only` = False, `client_order_id` = None.
@@ -90,10 +90,10 @@ No bus service is added or changed. Both clients are plain objects; a future str
 | `src/venues/hyperliquid/execution.py` | validate int oid in `cancel`; implement `CloidCancellable` |
 | `src/venues/polymarket/signing.py` | new — ported EIP-712 order typed data, ERC-7739 trailer, HMAC, ClobAuth, amount math, tick config, recover check |
 | `src/venues/polymarket/auth.py` | new — L1 headers, create/derive L2 credentials, L2 header resolver |
-| `src/venues/polymarket/approvals.py` | new — read allowances, grant pUSD/CTF to the exact spender, 400-spender self-heal |
+| `src/venues/polymarket/approvals.py` | deferred to task 6 — read allowances, grant pUSD/CTF to the exact spender, 400-spender self-heal (no code in task 5: this wallet is already fully approved) |
 | `src/venues/polymarket/execution.py` | new — `PolymarketExecutionClient`: validation, conversion, async POST, cancel-by-oid |
 | `script/prototypes/hyperliquid_exec/__main__.py` + `config.py` | moved from `script/exec/` |
-| `script/prototypes/polymarket_exec/__main__.py` + `config.py` | new — place/cancel, `--dry-run`, `--selfcheck`, `--timeout` |
+| `script/prototypes/polymarket_exec/__main__.py` + `config.py` | new — `balance` (incl. `--conditional`), `place`/`cancel`, `--dry-run`, `--selfcheck`, `--timeout` |
 | `script/exec/` | removed (moved) |
 | `pyproject.toml` | add `eth-abi` |
 | everything else | unchanged |
@@ -104,7 +104,7 @@ No bus service is added or changed. Both clients are plain objects; a future str
 | 1 | Move `script/exec` → `script/prototypes/hyperliquid_exec` (pure move + package `__init__`s) | `uv run python -m script.prototypes.hyperliquid_exec --selfcheck` logs `recovered == configured`; `... place --asset #12090 --direction buy --size 20 --price 0.5 --dry-run` logs the same wire fields as before; `uv run python -m script.exec` no longer resolves | c99cbb8 |
 | 2 | Seam widening: `oid: int \| str \| None`, `pending`, `CloidCancellable`; HL validates int oid | `uv run ty check` clean; HL `cancel --oid 123` still works and `--oid 0xabc` exits 1 with a clear "expected integer" error; `apply` compiles against the widened `OrderResult` | 7eda168 |
 | 3 | `src/venues/polymarket/signing.py` (ported) + `polymarket_exec --selfcheck` | `uv run python -m script.prototypes.polymarket_exec --selfcheck` builds a fixed nested `TypedDataSign`, signs, appends the ERC-7739 trailer, recovers the EOA, and logs `recovered == configured`; a deliberately wrong key reports mismatch; a unit assertion confirms the trailer length/shape | 0a07bba |
-| 4 | L1 `ClobAuth` → L2 credential derive + HMAC (`auth.py`) — no orders | `uv run python -m script.prototypes.polymarket_exec` authenticated read (e.g. `GET /balance-allowance`) returns the wallet's allowances; a wrong secret yields a clear auth error, not a crash | |
-| 5 | Approvals + **#305 probe** (`approvals.py`) — live neg-risk | The CLI reads current allowances, and on a neg-risk market names/grants the exact `spender` the CLOB demands (including `0xd91E...` if required); re-reading shows the spender funded; a BUY allowance rejection is reproduced and then cleared, or the exact blocker is reported with the spender | |
-| 6 | `PolymarketExecutionClient.place_order` — dry-run then one small live neg-risk order | `... place --asset <token> --direction buy --size <n> --price <px> --dry-run` logs the signed-order wire fields; the live run returns an `OrderResult` (`resting`/`filled`/`pending`) with the `0x` order id logged and the order visible in the Polymarket UI | |
+| 4 | L1 `ClobAuth` → L2 credential derive + HMAC (`auth.py`) — no orders | `uv run python -m script.prototypes.polymarket_exec` authenticated read (e.g. `GET /balance-allowance`) returns the wallet's allowances; a wrong secret yields a clear auth error, not a crash | 370c520 |
+| 5 | Approvals check — **no code** (already funded) | `uv run python -m script.prototypes.polymarket_exec balance` shows the wallet's collateral allowance to every CLOB-tracked spender (including the retired `0xd91E...`) at MAX, so no grant is needed on this wallet; the grant path and the `400 → spender` probe move to task 6 | |
+| 6 | `PolymarketExecutionClient.place_order` — dry-run then one small live neg-risk order; also `balance --conditional` for the ERC-1155 side | `... balance --conditional --token <id>` reads the conditional-token (CTF) allowance the SELL side depends on; `... place --asset <token> --direction buy --size <n> --price <px> --dry-run` logs the signed-order wire fields; the live run returns an `OrderResult` (`resting`/`filled`/`pending`) with the `0x` order id logged and the order visible in the Polymarket UI; an allowance `400` names/self-heals the exact `spender` | |
 | 7 | Cancel by oid + finalize prototype | `... cancel --oid <0x...>` logs an `CancelResult`; cancelling the task-6 order succeeds and the UI order disappears; `--tif alo` places a post-only GTC and `--tif ioc` is rejected | |
