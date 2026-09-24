@@ -2,10 +2,11 @@
 
 This module turns a venue-agnostic :class:`StandardOrder` into the CLOB's signed
 order wire and POSTs it exactly once. The market's ``tick_size`` and ``neg_risk``
-flag are read from the public ``GET /book`` endpoint — the same metadata the
-exchange itself validates against — because the tick grid cannot be inferred
-from the asset id alone and the EIP-712 ``verifyingContract`` (standard vs
-neg-risk exchange, or the v3 exchange for v2 position ids) depends on the flag.
+flag may be supplied by the caller, are cached per asset without expiry, and
+fall back to the public ``GET /book`` endpoint only when either value has not
+been supplied or cached. The tick grid cannot be inferred from the asset id
+alone and the EIP-712 ``verifyingContract`` (standard vs neg-risk exchange, or
+the v3 exchange for v2 position ids) depends on the neg-risk flag.
 
 The signing primitives live in :mod:`src.venues.polymarket.signing` and the L2
 auth in :mod:`src.venues.polymarket.auth`. :class:`PolymarketExecutionClient`
@@ -16,6 +17,7 @@ an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
 limit-only (GTC, or ALO as GTC + post-only), mainnet only.
 """
 
+import asyncio
 import re
 from collections.abc import Mapping
 from decimal import Decimal
@@ -254,8 +256,8 @@ def build_signed_order(
             Deposit Wallet, the plain ``Order`` for an EOA wallet).
         wallet: Wallet address used as maker and signer; equal to the EOA for a
             plain EOA order, otherwise the Deposit Wallet.
-        tick_size: Market minimum tick size from ``GET /book``.
-        neg_risk: Whether the market is neg-risk, from ``GET /book``.
+        tick_size: Resolved market minimum tick size.
+        neg_risk: Resolved market neg-risk flag.
 
     Returns:
         The signed order with its wire order type and post-only flag.
@@ -481,8 +483,9 @@ class PolymarketExecutionClient:
     The client owns one lazily created long-lived ``httpx.AsyncClient`` and is
     used as an async context manager or closed explicitly with :meth:`aclose`.
     L2 credentials are derived once on first authenticated use (or supplied at
-    construction) and reused. It performs exactly one POST per call and never
-    retries.
+    construction) and reused. Market metadata is cached per asset without
+    expiry; caller-supplied values update that cache and ``GET /book`` is only a
+    cold-start fallback. It performs exactly one POST per call and never retries.
     """
 
     def __init__(
@@ -506,6 +509,8 @@ class PolymarketExecutionClient:
         self._credentials = credentials
         self._config = config if config is not None else PmExecutionConfig()
         self._http: httpx.AsyncClient | None = None
+        self._metadata_cache: dict[str, MarketMetadata] = {}
+        self._metadata_locks: dict[str, asyncio.Lock] = {}
 
     async def __aenter__(self) -> "PolymarketExecutionClient":
         """Enter the async context, creating the transport on first use.
@@ -579,14 +584,85 @@ class PolymarketExecutionClient:
             raise ExecutionError(f"CLOB returned a non-JSON response for {BOOK_PATH}") from exc
         return parse_market_metadata(body)
 
-    async def build_order(self, order: StandardOrder) -> SignedOrder:
+    async def _resolve_market_metadata(
+        self,
+        asset_id: str,
+        *,
+        tick_size: Decimal | None,
+        neg_risk: bool | None,
+    ) -> MarketMetadata:
+        """Resolve and cache an asset's tick size and neg-risk flag.
+
+        Caller-supplied values are validated and take precedence over cached
+        values. The public ``GET /book`` endpoint is queried only when the cache
+        does not yet provide every missing value. Cached ticks do not expire, so
+        an external market-data owner should pass every observed tick update.
+
+        Args:
+            asset_id: Venue-native ERC-1155 position id.
+            tick_size: Optional authoritative market tick supplied by the caller.
+            neg_risk: Optional authoritative neg-risk flag supplied by the caller.
+
+        Returns:
+            The effective market metadata, now cached for the normalized asset id.
+
+        Raises:
+            ExecutionError: If supplied metadata is invalid or a missing value
+                cannot be read from ``GET /book``.
+        """
+        token_id = validate_asset_id(asset_id)
+        if tick_size is not None:
+            resolve_rounding_config(tick_size)
+        if neg_risk is not None and not isinstance(neg_risk, bool):
+            raise ExecutionError(f"neg_risk must be a bool: {neg_risk!r}")
+
+        lock = self._metadata_locks.get(token_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._metadata_locks[token_id] = lock
+        async with lock:
+            cached = self._metadata_cache.get(token_id)
+            resolved_tick = tick_size
+            resolved_neg_risk = neg_risk
+            if cached is not None:
+                if resolved_tick is None:
+                    resolved_tick = cached.tick_size
+                if resolved_neg_risk is None:
+                    resolved_neg_risk = cached.neg_risk
+
+            if resolved_tick is None or resolved_neg_risk is None:
+                fetched = await self._fetch_market_metadata(token_id)
+                if resolved_tick is None:
+                    resolved_tick = fetched.tick_size
+                if resolved_neg_risk is None:
+                    resolved_neg_risk = fetched.neg_risk
+
+            if resolved_tick is None or resolved_neg_risk is None:
+                raise ExecutionError(f"market metadata is incomplete for {token_id}")
+
+            metadata = MarketMetadata(tick_size=resolved_tick, neg_risk=resolved_neg_risk)
+            self._metadata_cache[token_id] = metadata
+            return metadata
+
+    async def build_order(
+        self,
+        order: StandardOrder,
+        *,
+        tick_size: Decimal | None = None,
+        neg_risk: bool | None = None,
+    ) -> SignedOrder:
         """Validate, price against the market grid and sign one order.
 
-        Reads the market's tick size and neg-risk flag from ``GET /book``, then
-        converts and signs the order without submitting it.
+        Resolves market metadata from caller-supplied values, the per-asset cache
+        or a cold-start ``GET /book`` fallback, then converts and signs the order
+        without submitting it.
 
         Args:
             order: The standardized order to build.
+            tick_size: Optional current market tick; supplied values update the
+                asset's cache.
+            neg_risk: Optional market neg-risk flag; supplied values update the
+                asset's cache.
 
         Returns:
             The signed order with its wire order type and post-only flag.
@@ -597,7 +673,9 @@ class PolymarketExecutionClient:
         """
         if order.venue != "polymarket":
             raise ExecutionError(f"unsupported venue: {order.venue!r}")
-        metadata = await self._fetch_market_metadata(order.asset_id)
+        metadata = await self._resolve_market_metadata(
+            order.asset_id, tick_size=tick_size, neg_risk=neg_risk
+        )
         return build_signed_order(
             order,
             account=self._account,
@@ -606,11 +684,21 @@ class PolymarketExecutionClient:
             neg_risk=metadata.neg_risk,
         )
 
-    async def place_order(self, order: StandardOrder) -> OrderResult:
+    async def place_order(
+        self,
+        order: StandardOrder,
+        *,
+        tick_size: Decimal | None = None,
+        neg_risk: bool | None = None,
+    ) -> OrderResult:
         """Validate, sign and submit one limit order exactly once.
 
         Args:
             order: The standardized order to place.
+            tick_size: Optional current market tick; supplied values update the
+                asset's cache.
+            neg_risk: Optional market neg-risk flag; supplied values update the
+                asset's cache.
 
         Returns:
             The per-order result: resting, filled, pending or rejected.
@@ -620,7 +708,7 @@ class PolymarketExecutionClient:
                 response or an auth failure. An allowance rejection carries the
                 CLOB's message, which names the offending spender.
         """
-        signed = await self.build_order(order)
+        signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
         credentials = await self._ensure_credentials()
         auth = PolymarketAuth(self._account, credentials)
         payload = build_order_payload(signed, owner_api_key=credentials.key)

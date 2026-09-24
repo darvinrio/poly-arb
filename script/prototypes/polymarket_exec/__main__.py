@@ -7,10 +7,13 @@ and recovers the EOA offline — proving the hardest signing path without touchi
 the network. ``balance`` derives (or loads) L2 credentials and issues one
 authenticated read so the auth layers can be verified live; ``--conditional``
 reads a conditional-token (ERC-1155) asset instead of collateral, which is the
-allowance the SELL side of an order depends on. ``place --dry-run`` reads the
-market metadata, converts and signs the order and logs the wire fields without
-submitting; a live ``place`` derives L2 credentials and POSTs the signed order
-exactly once, logging the resulting ``OrderResult``. ``cancel --oid <0x...>``
+allowance the SELL side of an order depends on. ``place`` accepts the current
+market tick and neg-risk flag from an external market-data owner, falls back to
+the client's per-asset cache, and queries ``GET /book`` only on a cold start.
+``place --dry-run`` converts and signs the order and logs the wire fields
+without submitting; supplying both metadata values makes it fully offline. A
+live ``place`` derives L2 credentials and POSTs the signed order exactly once,
+logging the resulting ``OrderResult``. ``cancel --oid <0x...>``
 cancels a resting order by its CLOB order hash and logs the ``CancelResult``; a
 duplicate cancel reports the missing order rather than failing.
 """
@@ -91,7 +94,8 @@ USAGE = (
     " [--token <id>] [--conditional] [--timeout <s>]\n"
     "       uv run python -m script.prototypes.polymarket_exec place"
     " --asset <token> --direction buy|sell --size <n> --price <px>"
-    " [--tif gtc|alo] [--timeout <s>] [--dry-run]\n"
+    " [--tick <tick>] [--neg-risk|--no-neg-risk] [--tif gtc|alo]"
+    " [--timeout <s>] [--dry-run]\n"
     "       uv run python -m script.prototypes.polymarket_exec cancel"
     " --oid 0x... [--timeout <s>] [--dry-run]\n"
     "       uv run python -m script.prototypes.polymarket_exec --selfcheck"
@@ -232,32 +236,48 @@ async def _fetch_balance(
         )
 
 
-async def _place_order(client: PolymarketExecutionClient, order: StandardOrder) -> OrderResult:
+async def _place_order(
+    client: PolymarketExecutionClient,
+    order: StandardOrder,
+    *,
+    tick_size: Decimal | None,
+    neg_risk: bool | None,
+) -> OrderResult:
     """Place one order through the client and close its transport.
 
     Args:
         client: The configured execution client.
         order: The standardized order to place.
+        tick_size: Optional current market tick supplied by the operator.
+        neg_risk: Optional market neg-risk flag supplied by the operator.
 
     Returns:
         The per-order result.
     """
     async with client:
-        return await client.place_order(order)
+        return await client.place_order(order, tick_size=tick_size, neg_risk=neg_risk)
 
 
-async def _build_order(client: PolymarketExecutionClient, order: StandardOrder) -> SignedOrder:
+async def _build_order(
+    client: PolymarketExecutionClient,
+    order: StandardOrder,
+    *,
+    tick_size: Decimal | None,
+    neg_risk: bool | None,
+) -> SignedOrder:
     """Build and sign one order without submitting it, then close the transport.
 
     Args:
         client: The configured execution client.
         order: The standardized order to build.
+        tick_size: Optional current market tick supplied by the operator.
+        neg_risk: Optional market neg-risk flag supplied by the operator.
 
     Returns:
         The signed order with its wire order type and post-only flag.
     """
     async with client:
-        return await client.build_order(order)
+        return await client.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
 
 
 def _log_dry_run(signed: SignedOrder) -> None:
@@ -312,14 +332,28 @@ def _place(args: argparse.Namespace) -> None:
         raise SystemExit(1) from None
     if args.dry_run:
         try:
-            signed = asyncio.run(_build_order(client, order))
+            signed = asyncio.run(
+                _build_order(
+                    client,
+                    order,
+                    tick_size=args.tick,
+                    neg_risk=args.neg_risk,
+                )
+            )
         except ExecutionError as exc:
             logger.error("{}", exc)
             raise SystemExit(1) from None
         _log_dry_run(signed)
         return
     try:
-        result = asyncio.run(_place_order(client, order))
+        result = asyncio.run(
+            _place_order(
+                client,
+                order,
+                tick_size=args.tick,
+                neg_risk=args.neg_risk,
+            )
+        )
     except ExecutionError as exc:
         logger.error("place failed: {}", exc)
         raise SystemExit(1) from None
@@ -460,6 +494,18 @@ def main(argv: list[str]) -> None:
     place.add_argument("--size", required=True, type=_decimal_arg, help="Order size")
     place.add_argument("--price", required=True, type=_decimal_arg, help="Limit price")
     place.add_argument(
+        "--tick",
+        type=_decimal_arg,
+        default=None,
+        help="Current market tick; overrides and updates the per-asset cache",
+    )
+    place.add_argument(
+        "--neg-risk",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Market neg-risk flag; use --no-neg-risk for false, or omit for cache/API fallback",
+    )
+    place.add_argument(
         "--tif",
         choices=["gtc", "ioc", "alo"],
         default="gtc",
@@ -474,7 +520,7 @@ def main(argv: list[str]) -> None:
     place.add_argument(
         "--dry-run",
         action="store_true",
-        help="Read market metadata, sign and log the wire fields without submitting",
+        help="Resolve market metadata, sign and log the wire fields without submitting",
     )
     cancel = subparsers.add_parser("cancel", help="Cancel a resting order by CLOB order hash")
     cancel.add_argument("--oid", required=True, help="CLOB order id, 0x + 64 hex")
