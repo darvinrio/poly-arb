@@ -631,6 +631,7 @@ name = "polyarb"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "eth-abi" },
     { name = "eth-account" },
     { name = "eth-utils" },
     { name = "httpx" },
@@ -651,6 +652,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "eth-abi", specifier = ">=6.0.0" },
     { name = "eth-account", specifier = ">=0.14.0" },
     { name = "eth-utils", specifier = ">=6.0.0" },
     { name = "httpx", specifier = ">=0.28.1" },

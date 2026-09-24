@@ -153,6 +153,38 @@ def generate_cloid() -> str:
     return f"0x{secrets.token_hex(16)}"
 
 
+def validate_oid(oid: int | str) -> int:
+    """Validate a venue order id and normalize it to a positive int.
+
+    Hyperliquid order ids are positive integers; Polymarket's are ``0x`` hashes,
+    so a ``str`` form is accepted only if it parses as a base-10 integer. This
+    is the venue's own guard against being handed another venue's order id.
+
+    Args:
+        oid: Candidate order id, from an ``OrderResult`` or an operator.
+
+    Returns:
+        The order id as a positive int.
+
+    Raises:
+        ExecutionError: If the id is not a base-10 integer or is not > 0.
+    """
+    if isinstance(oid, bool):
+        raise ExecutionError(f"expected integer order id: {oid!r}")
+    if isinstance(oid, int):
+        value = oid
+    elif isinstance(oid, str):
+        try:
+            value = int(oid, 10)
+        except ValueError as exc:
+            raise ExecutionError(f"expected integer order id: {oid!r}") from exc
+    else:
+        raise ExecutionError(f"expected integer order id: {oid!r}")
+    if value <= 0:
+        raise ExecutionError(f"order id must be > 0: {value}")
+    return value
+
+
 def _validate_size(size: Decimal) -> None:
     """Check a size against the HIP-4 grid.
 
@@ -545,13 +577,14 @@ class HyperliquidExecutionClient:
         body = await self._sign_and_post(action, wire.c)
         return _parse_order_response(body, wire.c)
 
-    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int) -> CancelResult:
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
         """Cancel one resting order by its exchange order id, exactly once.
 
         Args:
             venue: Venue the order lives on.
             asset_id: Venue-native instrument string the order was placed on.
-            oid: Exchange order id returned when the order was placed.
+            oid: Exchange order id returned when the order was placed; a
+                ``str`` is accepted only if it parses as a base-10 integer.
 
         Returns:
             The cancel result; a missing order is an ``error`` result, not a
@@ -563,9 +596,7 @@ class HyperliquidExecutionClient:
         """
         if venue != "hyperliquid":
             raise ExecutionError(f"unsupported venue: {venue!r}")
-        if oid <= 0:
-            raise ExecutionError(f"order id must be > 0: {oid}")
-        body = await self._sign_and_post(cancel_action(asset_id, oid), None)
+        body = await self._sign_and_post(cancel_action(asset_id, validate_oid(oid)), None)
         return _parse_cancel_response(body, None)
 
     async def cancel_by_cloid(

@@ -10,8 +10,8 @@ from typing import Literal
 
 from msgspec import Struct
 
-ExecutionVenue = Literal["hyperliquid"]
-"""Venues the execution SDK can trade on; only Hyperliquid HIP-4 outcomes in v1."""
+ExecutionVenue = Literal["hyperliquid", "polymarket"]
+"""Venues the execution SDK can trade on: Hyperliquid HIP-4 and Polymarket CLOB."""
 
 Direction = Literal["buy", "sell"]
 """Order side, venue-agnostic."""
@@ -22,8 +22,12 @@ TimeInForce = Literal["gtc", "ioc", "alo"]
 OrderKind = Literal["limit"]
 """Supported order types; v1 is limit-only."""
 
-OrderStatus = Literal["resting", "filled", "error"]
-"""Outcome of a single placed order."""
+OrderStatus = Literal["resting", "filled", "pending", "error"]
+"""Outcome of a single placed order.
+
+``pending`` is venue-accepted-but-not-yet-resting (Polymarket's
+``status="delayed"``); Hyperliquid has no such state.
+"""
 
 CancelStatus = Literal["success", "error"]
 """Outcome of a single cancel request."""
@@ -53,13 +57,15 @@ class StandardOrder(Struct):
 class OrderResult(Struct):
     """Outcome of a single placed order, mirrored from the venue's per-order status.
 
-    ``resting`` and ``filled`` carry the exchange order id; ``error`` carries the
-    venue's rejection string. ``client_order_id`` echoes the cloid sent (or
-    generated), tying the result back to the submission.
+    ``resting``, ``filled`` and ``pending`` carry the exchange order id;
+    ``error`` carries the venue's rejection string. ``oid`` is an ``int`` on
+    Hyperliquid and a ``0x``-prefixed 64-hex hash ``str`` on Polymarket; each
+    client rejects the other's form. ``client_order_id`` echoes the cloid sent
+    (or generated), tying the result back to the submission.
     """
 
     status: OrderStatus
-    oid: int | None = None
+    oid: int | str | None = None
     filled_size: Decimal | None = None
     avg_price: Decimal | None = None
     error: str | None = None

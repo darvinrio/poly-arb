@@ -1,0 +1,767 @@
+"""Polymarket CLOB execution: validation, conversion, signing and transport.
+
+This module turns a venue-agnostic :class:`StandardOrder` into the CLOB's signed
+order wire and POSTs it exactly once. The market's ``tick_size`` and ``neg_risk``
+flag may be supplied by the caller, are cached per asset without expiry, and
+fall back to the public ``GET /book`` endpoint only when either value has not
+been supplied or cached. The tick grid cannot be inferred from the asset id
+alone and the EIP-712 ``verifyingContract`` (standard vs neg-risk exchange, or
+the v3 exchange for v2 position ids) depends on the neg-risk flag.
+
+The signing primitives live in :mod:`src.venues.polymarket.signing` and the L2
+auth in :mod:`src.venues.polymarket.auth`. :class:`PolymarketExecutionClient`
+owns one lazily created long-lived ``httpx.AsyncClient`` and derives its L2
+credentials once, on first authenticated use. Exactly one POST is issued per
+call and nothing is ever retried: an allowance or transport failure surfaces as
+an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
+limit-only (GTC, or ALO as GTC + post-only), mainnet only.
+"""
+
+import asyncio
+import re
+from collections.abc import Mapping
+from decimal import Decimal
+from typing import Any, Final, Literal, cast
+
+import httpx
+from eth_account.signers.local import LocalAccount
+from eth_utils.address import to_checksum_address
+from loguru import logger
+from msgspec import Struct
+
+from src.execution.client import ExecutionError
+from src.execution.models import (
+    CancelResult,
+    ExecutionVenue,
+    OrderResult,
+    StandardOrder,
+    TimeInForce,
+)
+from src.venues.polymarket.auth import (
+    CLOB_BASE_URL,
+    DEFAULT_TIMEOUT_S,
+    ApiKeyCreds,
+    PolymarketAuth,
+    authenticated_request,
+    create_or_derive_api_key,
+)
+from src.venues.polymarket.signing import (
+    BYTES32_ZERO,
+    CHAIN_ID,
+    COLLATERAL_DECIMALS,
+    EOA_SIGNATURE_TYPE,
+    POLY_1271_SIGNATURE_TYPE,
+    OrderSide,
+    ProtocolVersion,
+    UnsignedOrder,
+    compute_limit_order_amounts,
+    current_timestamp_ms,
+    decimal_places,
+    generate_salt,
+    is_v2_position_id,
+    parse_position_id,
+    resolve_order_exchange_address,
+    resolve_rounding_config,
+    sign_order,
+    validate_price_on_tick_grid,
+)
+
+ORDER_PATH: Final = "/order"
+"""Authenticated endpoint that creates (POST) or cancels (DELETE) an order."""
+
+BOOK_PATH: Final = "/book"
+"""Public endpoint returning an asset's tick size, neg-risk flag and book."""
+
+GTC_EXPIRATION: Final = 0
+"""Expiration sent for GTC orders; the exchange treats ``0`` as no expiry."""
+
+PmOrderType = Literal["GTC"]
+"""Polymarket order types v1 can emit; ALO is GTC plus ``postOnly``."""
+
+_ACCEPTED_STATUSES: Final = frozenset({"live", "matched", "delayed"})
+"""CLOB per-order success statuses; anything else is a rejection."""
+
+_ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
+"""A CLOB order id: the deterministic ``0x`` + 64-hex order hash."""
+
+
+class MarketMetadata(Struct):
+    """The market fields an order must be validated and signed against."""
+
+    tick_size: Decimal
+    neg_risk: bool
+
+
+class SignedOrder(Struct):
+    """A signed EIP-712 order plus its wire time-in-force controls."""
+
+    order: UnsignedOrder
+    signature: str
+    order_type: PmOrderType
+    post_only: bool
+
+
+class PmExecutionConfig(Struct):
+    """Transport configuration for :class:`PolymarketExecutionClient`.
+
+    Mainnet is the only environment in v1; the defaults are the fixed CLOB base
+    URL and the 10 second per-call timeout.
+    """
+
+    base_url: str = CLOB_BASE_URL
+    timeout_s: float = DEFAULT_TIMEOUT_S
+
+
+def validate_asset_id(asset_id: str) -> str:
+    """Validate a venue-native asset id and normalize it to decimal.
+
+    The CLOB identifies an ERC-1155 position by its uint256 id written as a
+    plain decimal digit string. Anything else — empty, hex/binary/octal,
+    signed, whitespace-padded or non-ASCII — is rejected.
+
+    Args:
+        asset_id: ERC-1155 position id as a decimal digit string.
+
+    Returns:
+        The position id as a plain decimal string, as the CLOB expects.
+
+    Raises:
+        ExecutionError: If the id is empty, not a decimal digit string or
+            outside uint256 range.
+    """
+    if not asset_id:
+        raise ExecutionError(f"asset id must not be empty: {asset_id!r}")
+    if not asset_id.isascii() or not asset_id.isdigit():
+        raise ExecutionError(f"asset id must be a decimal uint256 string: {asset_id!r}")
+    return str(parse_position_id(asset_id))
+
+
+def validate_oid(oid: int | str) -> str:
+    """Validate a CLOB order id and normalize it to lowercase.
+
+    Polymarket order ids are deterministic ``0x`` + 64-hex order hashes, not
+    integers, so an ``int`` (a Hyperliquid order id) is rejected rather than
+    coerced. This is the venue's own guard against being handed another venue's
+    order id.
+
+    Args:
+        oid: Candidate order id, from an ``OrderResult`` or an operator.
+
+    Returns:
+        The order id as a lowercase ``0x`` + 64-hex string.
+
+    Raises:
+        ExecutionError: If the id is not a ``0x`` + 64-hex string.
+    """
+    if not isinstance(oid, str):
+        raise ExecutionError(f"expected a 0x order hash: {oid!r}")
+    if _ORDER_HASH_PATTERN.fullmatch(oid) is None:
+        raise ExecutionError(f"malformed Polymarket order id (expected 0x + 64 hex): {oid!r}")
+    return oid.lower()
+
+
+def _validate_size(size: Decimal) -> None:
+    """Check an order size is finite and positive.
+
+    Args:
+        size: Candidate order size.
+
+    Raises:
+        ExecutionError: If the size is not finite or not > 0.
+    """
+    if not size.is_finite():
+        raise ExecutionError(f"size must be finite: {size}")
+    if size <= 0:
+        raise ExecutionError(f"size must be > 0: {size}")
+
+
+def _validate_price(price: Decimal) -> None:
+    """Check an order price is finite, within ``[0, 1]`` and ≤ 3 decimals.
+
+    Args:
+        price: Candidate limit price.
+
+    Raises:
+        ExecutionError: If the price is not finite, outside ``[0, 1]`` or has
+            more than 3 decimal places.
+    """
+    if not price.is_finite():
+        raise ExecutionError(f"price must be finite: {price}")
+    if price < 0 or price > 1:
+        raise ExecutionError(f"price must be between 0 and 1: {price}")
+    if decimal_places(price) > 3:
+        raise ExecutionError(f"price must have at most 3 decimal places: {price}")
+
+
+def resolve_tif(tif: TimeInForce) -> tuple[PmOrderType, bool]:
+    """Map a standard time-in-force onto the CLOB's order type controls.
+
+    ``gtc`` maps to GTC; ``alo`` maps to GTC plus ``postOnly``. ``ioc`` has no
+    limit-order equivalent on the CLOB and is rejected rather than approximated.
+
+    Args:
+        tif: Standard time-in-force.
+
+    Returns:
+        The wire ``orderType`` and whether the order is post-only.
+
+    Raises:
+        ExecutionError: If the time-in-force has no Polymarket mapping.
+    """
+    if tif == "gtc":
+        return "GTC", False
+    if tif == "alo":
+        return "GTC", True
+    raise ExecutionError(f"unsupported time-in-force for Polymarket: {tif!r}")
+
+
+def resolve_signature_type(account: LocalAccount, wallet: str) -> int:
+    """Classify a wallet address as a plain EOA or a Deposit Wallet.
+
+    A wallet equal to the signing EOA is a plain EOA order (``signatureType``
+    ``0``); any other wallet is treated as a Deposit Wallet (``signatureType``
+    ``3``) whose owner EOA signs the nested ``TypedDataSign``. This mirrors the
+    upstream ``classify_account`` for the two wallet types v1 supports.
+
+    Args:
+        account: Owner EOA that signs the order.
+        wallet: Wallet address used as maker and signer.
+
+    Returns:
+        ``0`` for an EOA wallet, otherwise ``3``.
+    """
+    if wallet.lower() == account.address.lower():
+        return EOA_SIGNATURE_TYPE
+    return POLY_1271_SIGNATURE_TYPE
+
+
+def build_signed_order(
+    order: StandardOrder,
+    *,
+    account: LocalAccount,
+    wallet: str,
+    tick_size: Decimal,
+    neg_risk: bool,
+) -> SignedOrder:
+    """Validate and convert a standardized order into a signed CLOB order.
+
+    Validation fails closed: an off-grid price, a size ≤ 0, a price outside
+    ``[0, 1]`` or with more than 3 decimals, a reduce-only request (the CLOB
+    has no such field) or an unsupported time-in-force is rejected rather than
+    silently adjusted.
+
+    Args:
+        order: The standardized limit order.
+        account: Owner EOA that signs the order (nested ``TypedDataSign`` for a
+            Deposit Wallet, the plain ``Order`` for an EOA wallet).
+        wallet: Wallet address used as maker and signer; equal to the EOA for a
+            plain EOA order, otherwise the Deposit Wallet.
+        tick_size: Resolved market minimum tick size.
+        neg_risk: Resolved market neg-risk flag.
+
+    Returns:
+        The signed order with its wire order type and post-only flag.
+
+    Raises:
+        ExecutionError: If the venue is unsupported or any constraint is broken.
+    """
+    if order.venue != "polymarket":
+        raise ExecutionError(f"unsupported venue: {order.venue!r}")
+    asset_id = validate_asset_id(order.asset_id)
+    _validate_size(order.size)
+    _validate_price(order.price)
+    if order.reduce_only:
+        raise ExecutionError("reduce_only is not supported for Polymarket")
+    validate_price_on_tick_grid(order.price, tick_size, "price")
+    order_type, post_only = resolve_tif(order.tif)
+    side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
+    maker_amount, taker_amount = compute_limit_order_amounts(
+        price=order.price, size=order.size, side=side, tick_size=tick_size
+    )
+    protocol_version: ProtocolVersion = "3" if is_v2_position_id(asset_id) else "2"
+    signature_type = resolve_signature_type(account, wallet)
+    unsigned = UnsignedOrder(
+        chain_id=CHAIN_ID,
+        exchange_address=resolve_order_exchange_address(asset_id, neg_risk=neg_risk),
+        expiration=GTC_EXPIRATION,
+        maker=wallet,
+        maker_amount=maker_amount,
+        metadata=BYTES32_ZERO,
+        salt=generate_salt(),
+        side=side,
+        signature_type=signature_type,
+        signer=wallet,
+        taker_amount=taker_amount,
+        timestamp=current_timestamp_ms(),
+        token_id=asset_id,
+        protocol_version=protocol_version,
+    )
+    return SignedOrder(
+        order=unsigned,
+        signature=sign_order(account, unsigned),
+        order_type=order_type,
+        post_only=post_only,
+    )
+
+
+def build_order_payload(signed: SignedOrder, *, owner_api_key: str) -> dict[str, Any]:
+    """Build the authenticated ``POST /order`` body for one signed order.
+
+    Keys mirror the exchange's ``SendOrder`` shape; ``postOnly`` is only present
+    when the order is post-only. ``owner`` is the L2 API key that owns the order.
+
+    Args:
+        signed: The signed order to submit.
+        owner_api_key: L2 API key sent as ``owner``.
+
+    Returns:
+        The JSON-serializable request payload.
+    """
+    order = signed.order
+    payload: dict[str, Any] = {
+        "deferExec": False,
+        "order": {
+            "builder": BYTES32_ZERO,
+            "expiration": str(order.expiration),
+            "maker": order.maker,
+            "makerAmount": str(order.maker_amount),
+            "metadata": order.metadata,
+            "salt": order.salt,
+            "side": order.side,
+            "signature": signed.signature,
+            "signatureType": order.signature_type,
+            "signer": order.signer,
+            "takerAmount": str(order.taker_amount),
+            "timestamp": str(order.timestamp),
+            "tokenId": order.token_id,
+        },
+        "orderType": signed.order_type,
+        "owner": owner_api_key,
+    }
+    if signed.post_only:
+        payload["postOnly"] = True
+    return payload
+
+
+def parse_market_metadata(body: object) -> MarketMetadata:
+    """Parse a ``GET /book`` body into its tick size and neg-risk flag.
+
+    Args:
+        body: Decoded ``/book`` response body.
+
+    Returns:
+        The market's tick size and neg-risk flag.
+
+    Raises:
+        ExecutionError: If the body is malformed or the tick is unsupported.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected book response shape: {body!r}")
+    tick_size = _parse_tick_size(body.get("tick_size"))
+    neg_risk = body.get("neg_risk")
+    if not isinstance(neg_risk, bool):
+        raise ExecutionError(f"book neg_risk must be a bool: {neg_risk!r}")
+    return MarketMetadata(tick_size=tick_size, neg_risk=neg_risk)
+
+
+def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
+    """Map a ``POST /order`` body onto a single-order result.
+
+    ``live`` maps to ``resting``, ``matched`` to ``filled`` and ``delayed`` to
+    ``pending``. A body the exchange did not accept (``success`` false or a
+    non-empty ``errorMsg``) becomes an ``error`` result carrying its message.
+
+    Args:
+        body: Decoded ``POST /order`` response body.
+        side: Side of the submitted order, used to size a fill.
+
+    Returns:
+        The per-order result.
+
+    Raises:
+        ExecutionError: If an accepted body is missing its order id or status.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected order response shape: {body!r}")
+    data = cast(dict[str, object], body)
+    success = data.get("success")
+    order_id = data.get("orderID")
+    status = data.get("status")
+    error_msg = data.get("errorMsg")
+    accepted = (
+        success is True
+        and error_msg == ""
+        and isinstance(order_id, str)
+        and order_id != ""
+        and status in _ACCEPTED_STATUSES
+    )
+    if not accepted:
+        message = error_msg if isinstance(error_msg, str) and error_msg else "order rejected"
+        return OrderResult(status="error", error=message)
+    if not isinstance(order_id, str) or not isinstance(status, str):
+        raise ExecutionError(f"unexpected order response shape: {body!r}")
+    if status == "live":
+        return OrderResult(status="resting", oid=order_id)
+    if status == "delayed":
+        return OrderResult(status="pending", oid=order_id)
+    return OrderResult(status="filled", oid=order_id, filled_size=_filled_size(data, side))
+
+
+def build_cancel_payload(oid: str) -> dict[str, str]:
+    """Build the authenticated ``DELETE /order`` body for one order id.
+
+    Args:
+        oid: Validated ``0x`` + 64-hex order hash.
+
+    Returns:
+        The JSON-serializable cancel payload.
+    """
+    return {"orderID": oid}
+
+
+def parse_cancel_response(body: object, *, oid: str) -> CancelResult:
+    """Map a ``DELETE /order`` body onto a single-cancel result.
+
+    The CLOB reports a cancel as a list of ``canceled`` ids plus a
+    ``not_canceled`` map of id to message; a single-id cancel succeeds when the
+    id is in the first. A missing order becomes an ``error`` result, not a
+    failure: cancels are idempotent, so a duplicate cancel reports it.
+
+    Args:
+        body: Decoded ``DELETE /order`` response body.
+        oid: The normalized order id that was cancelled.
+
+    Returns:
+        ``success``, or ``error`` with the CLOB's message.
+
+    Raises:
+        ExecutionError: If the body is malformed or does not mention the id.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected cancel response shape: {body!r}")
+    canceled = body.get("canceled")
+    not_canceled = body.get("not_canceled")
+    if not isinstance(canceled, list) or not isinstance(not_canceled, dict):
+        raise ExecutionError(f"unexpected cancel response shape: {body!r}")
+    if any(isinstance(item, str) and item.lower() == oid for item in canceled):
+        return CancelResult(status="success")
+    for raw_oid, message in not_canceled.items():
+        if isinstance(raw_oid, str) and raw_oid.lower() == oid:
+            return CancelResult(status="error", error=str(message))
+    raise ExecutionError(f"cancel response did not mention order id {oid}")
+
+
+def _parse_tick_size(raw: object) -> Decimal:
+    if isinstance(raw, bool):
+        raise ExecutionError(f"book tick_size must be numeric: {raw!r}")
+    if isinstance(raw, str):
+        try:
+            tick_size = Decimal(raw)
+        except (ValueError, ArithmeticError) as exc:
+            raise ExecutionError(f"book tick_size is not a number: {raw!r}") from exc
+    elif isinstance(raw, int | float):
+        tick_size = Decimal(str(raw))
+    else:
+        raise ExecutionError(f"book tick_size must be numeric: {raw!r}")
+    resolve_rounding_config(tick_size)
+    return tick_size
+
+
+def _filled_size(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
+    raw = body.get("takingAmount") if side == "BUY" else body.get("makingAmount")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        return Decimal(raw) / (Decimal(10) ** COLLATERAL_DECIMALS)
+    except (ValueError, ArithmeticError):
+        return None
+
+
+class PolymarketExecutionClient:
+    """Signs and submits CLOB limit orders against a Deposit Wallet.
+
+    The client owns one lazily created long-lived ``httpx.AsyncClient`` and is
+    used as an async context manager or closed explicitly with :meth:`aclose`.
+    L2 credentials are derived once on first authenticated use (or supplied at
+    construction) and reused. Market metadata is cached per asset without
+    expiry; caller-supplied values update that cache and ``GET /book`` is only a
+    cold-start fallback. It performs exactly one POST per call and never retries.
+    """
+
+    def __init__(
+        self,
+        account: LocalAccount,
+        wallet: str,
+        credentials: ApiKeyCreds | None = None,
+        config: PmExecutionConfig | None = None,
+    ) -> None:
+        """Store the signing account, Deposit Wallet and transport config.
+
+        Args:
+            account: Owner EOA that signs L1 auth and order typed data.
+            wallet: Deposit Wallet address used as maker and signer.
+            credentials: Pre-derived L2 credentials; ``None`` to derive them on
+                first authenticated use.
+            config: Transport config; defaults to mainnet with a 10s timeout.
+        """
+        self._account = account
+        self._wallet = to_checksum_address(wallet)
+        self._credentials = credentials
+        self._config = config if config is not None else PmExecutionConfig()
+        self._http: httpx.AsyncClient | None = None
+        self._metadata_cache: dict[str, MarketMetadata] = {}
+        self._metadata_locks: dict[str, asyncio.Lock] = {}
+
+    async def __aenter__(self) -> "PolymarketExecutionClient":
+        """Enter the async context, creating the transport on first use.
+
+        Returns:
+            This client.
+        """
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        """Close the transport on context exit.
+
+        Args:
+            exc_info: Unused exception triple from the context manager protocol.
+        """
+        await self.aclose()
+
+    def _transport(self) -> httpx.AsyncClient:
+        """Return the long-lived HTTP client, creating it on first use.
+
+        Returns:
+            The shared ``httpx.AsyncClient``.
+        """
+        if self._http is None:
+            self._http = httpx.AsyncClient(timeout=self._config.timeout_s)
+        return self._http
+
+    async def _ensure_credentials(self) -> ApiKeyCreds:
+        """Return the L2 credentials, deriving them once on first use.
+
+        Returns:
+            The derived or supplied key/secret/passphrase triple.
+
+        Raises:
+            ExecutionError: On transport failure or a rejected L1 derivation.
+        """
+        if self._credentials is None:
+            self._credentials = await create_or_derive_api_key(
+                self._transport(), self._account, base_url=self._config.base_url
+            )
+        return self._credentials
+
+    async def _fetch_market_metadata(self, asset_id: str) -> MarketMetadata:
+        """Read an asset's tick size and neg-risk flag from ``GET /book``.
+
+        Args:
+            asset_id: Venue-native ERC-1155 position id.
+
+        Returns:
+            The market's tick size and neg-risk flag.
+
+        Raises:
+            ExecutionError: If the asset id is malformed, the transport fails,
+                the response is not 200 or the body is malformed.
+        """
+        token_id = validate_asset_id(asset_id)
+        try:
+            response = await self._transport().get(
+                self._config.base_url + BOOK_PATH,
+                params={"token_id": token_id},
+                timeout=self._config.timeout_s,
+            )
+        except httpx.HTTPError as exc:
+            logger.warning("CLOB book request failed for {}: {}", token_id, exc)
+            raise ExecutionError(f"CLOB transport failure: {exc}") from exc
+        if response.status_code != 200:
+            raise ExecutionError(f"CLOB returned HTTP {response.status_code} for {BOOK_PATH}")
+        try:
+            body: object = response.json()
+        except ValueError as exc:
+            raise ExecutionError(f"CLOB returned a non-JSON response for {BOOK_PATH}") from exc
+        return parse_market_metadata(body)
+
+    async def _resolve_market_metadata(
+        self,
+        asset_id: str,
+        *,
+        tick_size: Decimal | None,
+        neg_risk: bool | None,
+    ) -> MarketMetadata:
+        """Resolve and cache an asset's tick size and neg-risk flag.
+
+        Caller-supplied values are validated and take precedence over cached
+        values. The public ``GET /book`` endpoint is queried only when the cache
+        does not yet provide every missing value. Cached ticks do not expire, so
+        an external market-data owner should pass every observed tick update.
+
+        Args:
+            asset_id: Venue-native ERC-1155 position id.
+            tick_size: Optional authoritative market tick supplied by the caller.
+            neg_risk: Optional authoritative neg-risk flag supplied by the caller.
+
+        Returns:
+            The effective market metadata, now cached for the normalized asset id.
+
+        Raises:
+            ExecutionError: If supplied metadata is invalid or a missing value
+                cannot be read from ``GET /book``.
+        """
+        token_id = validate_asset_id(asset_id)
+        if tick_size is not None:
+            resolve_rounding_config(tick_size)
+        if neg_risk is not None and not isinstance(neg_risk, bool):
+            raise ExecutionError(f"neg_risk must be a bool: {neg_risk!r}")
+
+        lock = self._metadata_locks.get(token_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._metadata_locks[token_id] = lock
+        async with lock:
+            cached = self._metadata_cache.get(token_id)
+            resolved_tick = tick_size
+            resolved_neg_risk = neg_risk
+            if cached is not None:
+                if resolved_tick is None:
+                    resolved_tick = cached.tick_size
+                if resolved_neg_risk is None:
+                    resolved_neg_risk = cached.neg_risk
+
+            if resolved_tick is None or resolved_neg_risk is None:
+                fetched = await self._fetch_market_metadata(token_id)
+                if resolved_tick is None:
+                    resolved_tick = fetched.tick_size
+                if resolved_neg_risk is None:
+                    resolved_neg_risk = fetched.neg_risk
+
+            if resolved_tick is None or resolved_neg_risk is None:
+                raise ExecutionError(f"market metadata is incomplete for {token_id}")
+
+            metadata = MarketMetadata(tick_size=resolved_tick, neg_risk=resolved_neg_risk)
+            self._metadata_cache[token_id] = metadata
+            return metadata
+
+    async def build_order(
+        self,
+        order: StandardOrder,
+        *,
+        tick_size: Decimal | None = None,
+        neg_risk: bool | None = None,
+    ) -> SignedOrder:
+        """Validate, price against the market grid and sign one order.
+
+        Resolves market metadata from caller-supplied values, the per-asset cache
+        or a cold-start ``GET /book`` fallback, then converts and signs the order
+        without submitting it.
+
+        Args:
+            order: The standardized order to build.
+            tick_size: Optional current market tick; supplied values update the
+                asset's cache.
+            neg_risk: Optional market neg-risk flag; supplied values update the
+                asset's cache.
+
+        Returns:
+            The signed order with its wire order type and post-only flag.
+
+        Raises:
+            ExecutionError: If the venue or order is invalid, or metadata or
+                signing fails.
+        """
+        if order.venue != "polymarket":
+            raise ExecutionError(f"unsupported venue: {order.venue!r}")
+        metadata = await self._resolve_market_metadata(
+            order.asset_id, tick_size=tick_size, neg_risk=neg_risk
+        )
+        return build_signed_order(
+            order,
+            account=self._account,
+            wallet=self._wallet,
+            tick_size=metadata.tick_size,
+            neg_risk=metadata.neg_risk,
+        )
+
+    async def place_order(
+        self,
+        order: StandardOrder,
+        *,
+        tick_size: Decimal | None = None,
+        neg_risk: bool | None = None,
+    ) -> OrderResult:
+        """Validate, sign and submit one limit order exactly once.
+
+        Args:
+            order: The standardized order to place.
+            tick_size: Optional current market tick; supplied values update the
+                asset's cache.
+            neg_risk: Optional market neg-risk flag; supplied values update the
+                asset's cache.
+
+        Returns:
+            The per-order result: resting, filled, pending or rejected.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or an auth failure. An allowance rejection carries the
+                CLOB's message, which names the offending spender.
+        """
+        signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
+        credentials = await self._ensure_credentials()
+        auth = PolymarketAuth(self._account, credentials)
+        payload = build_order_payload(signed, owner_api_key=credentials.key)
+        body = await authenticated_request(
+            self._transport(),
+            auth,
+            "POST",
+            ORDER_PATH,
+            json_body=payload,
+            base_url=self._config.base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return parse_order_response(body, side=signed.order.side)
+
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
+        """Cancel one resting order by its CLOB order hash, exactly once.
+
+        The order hash alone identifies the order, so ``asset_id`` is not sent;
+        it is accepted only to satisfy the venue-agnostic seam.
+
+        Args:
+            venue: Venue the order lives on.
+            asset_id: Venue-native instrument string the order was placed on;
+                unused by the CLOB cancel.
+            oid: CLOB order id returned when the order was placed, as a ``0x`` +
+                64-hex hash; an ``int`` is rejected.
+
+        Returns:
+            The cancel result; a missing order is an ``error`` result, not a
+            failure, since cancels are idempotent.
+
+        Raises:
+            ExecutionError: On validation failure, transport failure, a non-200
+                response or an auth failure.
+        """
+        if venue != "polymarket":
+            raise ExecutionError(f"unsupported venue: {venue!r}")
+        normalized = validate_oid(oid)
+        credentials = await self._ensure_credentials()
+        auth = PolymarketAuth(self._account, credentials)
+        body = await authenticated_request(
+            self._transport(),
+            auth,
+            "DELETE",
+            ORDER_PATH,
+            json_body=build_cancel_payload(normalized),
+            base_url=self._config.base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return parse_cancel_response(body, oid=normalized)
+
+    async def aclose(self) -> None:
+        """Close the underlying transport, releasing its connections."""
+        if self._http is not None:
+            await self._http.aclose()
+            self._http = None

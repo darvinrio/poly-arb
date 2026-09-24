@@ -4,7 +4,9 @@
 per-order result — transport failures, non-200 responses and top-level
 ``{"status": "err"}`` payloads. It carries the offending order's client order id
 when one exists, because an ambiguous timed-out place is only recoverable via
-``cancel_by_cloid``; the protocol itself never retries.
+``cancel_by_cloid``; the protocol itself never retries. Client-order-id cancels
+are an optional capability, declared separately by :class:`CloidCancellable`,
+since only venues that let the caller choose a cloid can support them.
 """
 
 from typing import Protocol
@@ -55,13 +57,14 @@ class ExecutionClient(Protocol):
         """
         ...
 
-    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int) -> CancelResult:
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
         """Cancel one resting order by its venue order id.
 
         Args:
             venue: Venue the order lives on.
             asset_id: Venue-native instrument string the order was placed on.
-            oid: Venue order id returned when the order was placed.
+            oid: Venue order id returned when the order was placed — an ``int``
+                on Hyperliquid, a ``0x`` + 64-hex hash on Polymarket.
 
         Returns:
             The cancel result; a missing order is an ``error`` result, not a
@@ -69,9 +72,24 @@ class ExecutionClient(Protocol):
 
         Raises:
             ExecutionError: On transport failure, a non-200 response or a
-                top-level ``{"status": "err"}`` payload.
+                top-level ``{"status": "err"}`` payload, or if the oid form does
+                not match the venue's.
         """
         ...
+
+    async def aclose(self) -> None:
+        """Close the underlying transport, releasing its connections."""
+        ...
+
+
+class CloidCancellable(Protocol):
+    """Optional seam for venues whose clients let the caller choose a cloid.
+
+    Declared separately from :class:`ExecutionClient` because only venues with a
+    caller-supplied cloid can support cancel-by-cloid, the safe recovery path
+    for an ambiguous timed-out place. Polymarket assigns a deterministic order
+    hash instead, so it does not implement this.
+    """
 
     async def cancel_by_cloid(
         self, venue: ExecutionVenue, asset_id: str, cloid: str
@@ -94,8 +112,4 @@ class ExecutionClient(Protocol):
             ExecutionError: On transport failure, a non-200 response or a
                 top-level ``{"status": "err"}`` payload.
         """
-        ...
-
-    async def aclose(self) -> None:
-        """Close the underlying transport, releasing its connections."""
         ...

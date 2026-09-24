@@ -5,6 +5,7 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "eth-abi>=6.0.0",
     "eth-account>=0.14.0",
     "eth-utils>=6.0.0",
     "httpx>=0.28.1",
