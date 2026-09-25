@@ -2,7 +2,7 @@
 
 ## Overall task
 
-Build a standalone `script/arb_exec` entry point for the first mainnet production-demo run. It reuses the existing dual-venue feeds, standardized book services, `ArbDetectService`, parquet sink, Telegram sink, and venue execution clients, while leaving `script.arb` detector-only. The new command pulls and persists every decoded stamped venue book event plus every standardized `Book`, `ArbSignal`, and execution report; detects every pair in the supplied configuration; and, only when explicitly armed, submits buy-only IOC/FAK orders for all configured pair legs. Orders use the same contract quantity on every leg, with the cheapest leg sized to a configurable notional target (default `2` USDC, hard minimum `1` USDC), require the full quantity at the detected top ask, and never silently retry, sell, or compensate a partial arb. Polymarket execution uses a fixed per-asset `tick_size`/`neg_risk` map preloaded before live trading. The default run is observation-only; `--arm` is the explicit mainnet gate.
+Build a standalone `script/arb_exec` entry point for the first mainnet production-demo run. It reuses the existing dual-venue feeds, standardized book services, `ArbDetectService`, parquet sink, Telegram sink, and venue execution clients, while leaving `script.arb` detector-only. The new command pulls and persists every decoded stamped venue book event plus every standardized `Book`, `ArbSignal`, and execution report; detects every pair in the supplied configuration; and, only when explicitly armed, submits buy-only IOC/FAK orders for all configured pair legs. Orders use the same contract quantity on every leg, with the cheapest leg sized to a configurable notional target (default `2` USDC, hard minimum `1` USDC), require the full quantity at the detected top ask, and never silently retry, sell, or compensate a partial arb. Polymarket execution uses a fixed per-asset `tick_size`/`neg_risk` map preloaded before live trading. The default run is observation-only; `--arm` is the explicit mainnet gate, and `--test-alert` is a no-connection self-test for Telegram.
 
 The two operator inputs supplied for this work are subscription seeds, not yet executable configs: `script/arb/arm_v_lat.toml` contains six Polymarket assets for the Armenia/draw/Latvia markets, and `script/arb/swe_v_rom.toml` contains six Polymarket assets plus six Hyperliquid outcome coins for the Sweden/draw/Romania markets. They remain operator-owned files; execution pairs, sizing settings, and Polymarket metadata will be added or supplied before an armed run.
 
@@ -15,11 +15,11 @@ The two operator inputs supplied for this work are subscription seeds, not yet e
 - Dynamic Polymarket `tick_size_change` handling, REST metadata discovery, metadata refresh, or neg-risk inference. The configured per-asset values are authoritative for this demo.
 - Weighted execution sizing. The detector may retain its existing weight model, but `arb_exec` rejects non-unit leg weights rather than silently treating weighted orders as equal quantities.
 - Testnet, multi-process coordination, durable Telegram outbox, user order streams, balance/allowance auto-repair, and a continuous unattended trading loop.
-- Explicit total pair-notional caps, fee modelling, multi-leg non-unit weights, and automatic depth walking beyond the detected top ask.
+- Explicit total pair-notional caps, fee modelling, multi-leg non-unit weights, and orderbook traversal/depth-walk execution beyond the detected top ask. Orderbook traversal is a future task, not part of this demo.
 
-## Known upstream risk
+## Known execution risks
 
-- The repository's Hyperliquid documentation/spec describes a `$10` minimum order value, while the current adapter uses a `$1` local minimum and the operator's intended sizing floor is `$1`. The first live probe must confirm the exchange's actual minimum. A venue rejection is reported and never hidden by resizing or retrying.
+- The operator has confirmed the `$1` minimum for this demo; v1 does not include a live minimum-probe task. The planner still reports a venue rejection rather than silently resizing or retrying.
 - IOC/FAK is not atomic across venues or legs. A first leg can fill while a second leg rejects or has an ambiguous transport outcome. The report records the exposure; v1 does not sell or hedge it.
 - Polymarket `FAK` and Hyperliquid `IOC` are separate venue wire controls. The common order remains a buy with `tif="ioc"`; the Polymarket adapter must emit `orderType="FAK"`.
 
@@ -33,8 +33,9 @@ The two operator inputs supplied for this work are subscription seeds, not yet e
 - **Signal freshness**: `execution.max_signal_age_ms` defaults to `1000`; a signal older than this is reported as skipped before any order is built. This is a stale-signal gate, not an order TTL.
 - **Report-only failures**: each leg's result is captured independently. No automatic retry, cancel, sell, or compensating order is issued. An order transport error is treated as ambiguous and carries the client order id when the venue provides one; the report preserves the error and identity.
 - **Polymarket metadata**: each configured Polymarket asset must have one fixed `tick_size` and `neg_risk` value. Missing, duplicate, malformed, or conflicting metadata is a config error. The client cache is preloaded before the execution service can arm; live execution does not depend on a cold-start `GET /book` fallback.
-- **Default observation mode**: `--validate` checks config only. The normal command and `--dry-run` run feeds, books, detection, parquet, and Telegram, but construct no authenticated execution clients and emit planned reports. `--arm` is required for any mainnet order and may be restricted to one pair with `--pair ID` for the first live proof.
-- **Secrets**: `DOSAI_PK`, `POLYMARKET_PK`, `POLYMARKET_WALLET`, and optional Polymarket L2 credentials come from the existing environment-variable pattern. Private keys, credentials, and signed payloads are never logged. Telegram credentials are required for an armed run and remain an optional warning in observation mode.
+- **Default observation mode**: `--validate` checks config only. The normal command and `--dry-run` run feeds, books, detection, parquet, and Telegram, but construct no authenticated execution clients and emit planned reports. `--arm` is required for any mainnet order and may be restricted to one pair with `--pair ID` for the first live demo. `--test-alert` is a dry-run-only self-test: after config validation, it publishes one synthetic `ArbSignal` and one synthetic `ExecutionReport`, sends both through the real Telegram sink, flushes the sinks, and exits without opening venue or execution connections.
+- **Telegram self-test**: the synthetic messages must identify themselves as test messages and include one pair summary plus one planned-execution report. A successful test requires both messages to be confirmed before shutdown; missing Telegram credentials produce a clear warning and a non-zero self-test result, while ordinary observation remains best-effort.
+- **Secrets**: `DOSAI_PK`, `POLYMARKET_PK`, `POLYMARKET_WALLET`, and optional Polymarket L2 credentials come from the existing environment-variable pattern. Private keys, credentials, and signed payloads are never logged. Telegram credentials are required for an armed run and for `--test-alert`, but remain an optional warning in ordinary observation mode.
 - **No exits**: the script buys the detected arb only. Profit realization and position exit remain a later strategy.
 
 ## Key constants / config
@@ -44,10 +45,12 @@ The two operator inputs supplied for this work are subscription seeds, not yet e
 | New entry point | `uv run python -m script.arb_exec <config.toml>` |
 | Config-only mode | `--validate`; no WebSocket, HTTP, Telegram, or order connection |
 | Observation mode | default or `--dry-run`; feeds/detection/sinks run, execution clients do not |
-| Live mode | `--arm`; mainnet only, requires credentials and explicit operator action |
+| Telegram self-test | `--test-alert`; validates config, publishes synthetic signal/report, sends both Telegram messages, flushes, and exits without venue/execution connections |
+| Live mode | `--arm`; mainnet only, requires credentials and explicit operator action; no minimum-probe task |
 | First-live filter | optional `--pair ID`; no flag means all configured pairs are eligible |
 | Buy quantity | same quantity on every unit-weight leg, rounded up to the smallest venue-valid size |
 | Cheapest-leg target | `[execution].leg_notional_target`, default `"2"`, finite and `>= "1"` |
+| Confirmed minimum | `$1` USDC per venue; operator-confirmed, with no live probe in this spec |
 | Stale-signal gate | `[execution].max_signal_age_ms`, default `"1000"` |
 | Detector cap | existing `pairs[].max_size`; target-derived quantity above it is an error, not silently capped |
 | Top liquidity | full derived quantity must fit the signal's top ask size on every leg |
@@ -132,13 +135,13 @@ The execution service owns the long-lived Polymarket and Hyperliquid clients. It
 | `spec/012-arb-execution-demo.md` | new — this design and staged TODO |
 | `script/arb_exec/__init__.py` | new — standalone command package |
 | `script/arb_exec/config.py` | new — strict execution superset config, metadata map, pair/sizing validation |
-| `script/arb_exec/__main__.py` | new — validate/dry-run/arm CLI, service composition, Telegram formatters |
+| `script/arb_exec/__main__.py` | new — validate/dry-run/test-alert/arm CLI, service composition, Telegram formatters |
 | `src/strategies/arb_exec/__init__.py` | new — execution strategy package |
 | `src/strategies/arb_exec/models.py` | new — execution leg/report models and status literals |
 | `src/strategies/arb_exec/service.py` | new — signal consumer, sizing planner, per-pair execution state, report publisher |
 | `src/venues/polymarket/execution.py` | change — map common IOC to Polymarket FAK and expose fixed metadata preload |
 | `src/venues/polymarket/signing.py` | verify unchanged FAK-compatible signed order; update only if wire typing requires it |
-| `src/venues/hyperliquid/execution.py` | verify existing IOC path and minimum-notional behavior against the live probe |
+| `src/venues/hyperliquid/execution.py` | verify existing IOC path and local `$1` minimum validation offline; no live minimum probe |
 | `src/sinks/parquet/service.py` | verify generic registry handles the report schema; no new storage subsystem |
 | `src/sinks/telegram/service.py` | unchanged — reuse handler registry and best-effort delivery |
 | `tests/test_arb_exec.py` | new — config, sizing, freshness, top-size, report, and dry-run tests |
@@ -155,15 +158,16 @@ This task writes only the design spec. It does not modify the two operator TOMLs
 
 | # | Task | Verifiable end state (human criterion) | Commit |
 |---|---|---|---|
-| 0 | Review and approve this spec, including IOC/FAK replacing the original one-second TTL and the `$2` cheapest-leg target | Human confirms the topology, config shape, report-only failure policy, and that the current asset-only TOMLs will not be armed | — |
+| 0 | Review and approve this spec, including IOC/FAK replacing the original one-second TTL, the operator-confirmed `$1` minimum, and the `$2` cheapest-leg target | Human confirms the topology, config shape, report-only failure policy, no minimum-probe task, and that the current asset-only TOMLs will not be armed | — |
 | 1 | Add strict `arb_exec` config/validation without network access; support the two asset lists, execution target, per-asset PM metadata, and all pair shapes | `uv run python -m script.arb_exec script/arb/arm_v_lat.toml --validate` reports a clear asset-only/incomplete-config error; after the operator adds pairs and metadata, the same command logs every resolved pair and metadata entry with no connections | — |
 | 2 | Add standalone observation composition: all stamped event models, standardized `Book`, `ArbSignal`, and planned reports in Parquet; wire Telegram to signals/reports | `uv run python -m script.arb_exec <complete-config> --dry-run` starts both configured venues without creating execution clients, and the run log plus `data/` show the expected datasets and a Telegram signal when a pair fires | — |
-| 3 | Extend Polymarket execution with `ioc -> FAK` and a public fixed metadata preload; prove the existing Hyperliquid `ioc -> Ioc` path offline | Unit tests prove FAK wire typing, signed payload compatibility, metadata cache population, and rejection of missing/duplicate metadata; no authenticated request is made | — |
-| 4 | Implement the equal-quantity planner and preflight gates: target notional, venue size grid, `max_size`, signal age, and full top size | A dry-run synthetic signal with prices `0.10` and `0.80` and target `2` logs/plans quantity `20` per leg and total notional `18`; a top size below `20`, a stale signal, a non-unit weight, or a target below `1` produces a clear skipped/error report and no order | — |
-| 5 | Add execution reports to the bus, Parquet, and Telegram; publish a report for planned, filled, partial, resting/pending, error, skipped, and ambiguous outcomes | Synthetic dry-run produces one `execution_report` row and one Telegram message with pair id, quantity, per-leg status, and normalized oid text; a rejected or partial fake result is visible without a compensating order | — |
-| 6 | Add live client wiring behind `--arm`, with optional `--pair ID`; validate secrets, fixed PM metadata, account/wallet types, and Telegram before starting the armed loop | With no `--arm`, a complete config never constructs authenticated clients; with a deliberately invalid secret/config, `--arm` fails before any order; the reviewer approves one pair and its expected quantity before proceeding | — |
-| 7 | Run one explicitly selected live pair, then inspect the exchange and all local reports | The operator runs the copied `--arm --pair ID` command, confirms the actual venue minimum and IOC/FAK behavior, and verifies the order ids/fills in the venue UI plus `execution_report` and Telegram output | — |
-| 8 | Run the full configured production-demo set only after task 7 review | The operator runs the complete `--arm` command, confirms every selected pair produced an observable report, and explicitly accepts any partial/ambiguous exposure; no automatic sell or retry occurs | — |
-| 9 | Final verification and retrospective | `uv run python -m unittest discover -s tests -t .`, `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, and `uv run ty check` all pass; the human reviews the retrospective and any papercuts | — |
+| 3 | Add the no-connection `--test-alert` self-test to the dry-run path; publish one synthetic `ArbSignal` and one synthetic `ExecutionReport` through Parquet and the real Telegram sink | `uv run python -m script.arb_exec <complete-config> --dry-run --test-alert` validates first, confirms two distinct test messages in the Telegram sink log, writes one signal/report row, flushes, and exits without WebSocket, execution HTTP, or private-key loading | — |
+| 4 | Extend Polymarket execution with `ioc -> FAK` and a public fixed metadata preload; prove the existing Hyperliquid `ioc -> Ioc` path offline | Unit tests prove FAK wire typing, signed payload compatibility, metadata cache population, and rejection of missing/duplicate metadata; no authenticated request is made | — |
+| 5 | Implement the equal-quantity planner and preflight gates: target notional, venue size grid, `max_size`, signal age, and full top size | A dry-run synthetic signal with prices `0.10` and `0.80` and target `2` logs/plans quantity `20` per leg and total notional `18`; a top size below `20`, a stale signal, a non-unit weight, or a target below `1` produces a clear skipped/error report and no order | — |
+| 6 | Add execution reports to the bus, Parquet, and Telegram; publish a report for planned, filled, partial, resting/pending, error, skipped, and ambiguous outcomes | Synthetic dry-run produces one `execution_report` row and one Telegram message with pair id, quantity, per-leg status, and normalized oid text; a rejected or partial fake result is visible without a compensating order | — |
+| 7 | Add live client wiring behind `--arm`, with optional `--pair ID`; validate secrets, fixed PM metadata, account/wallet types, and Telegram before starting the armed loop | With no `--arm`, a complete config never constructs authenticated clients; with a deliberately invalid secret/config, `--arm` fails before any order; the reviewer approves one pair and its expected quantity before proceeding | — |
+| 8 | Run one explicitly selected live production-demo pair, then inspect the exchange and all local reports; this is not a minimum-discovery probe | The operator runs the copied `--arm --pair ID` command, confirms the IOC/FAK order ids/fills in the venue UI plus `execution_report` and Telegram output, and records any partial or ambiguous exposure; no minimum discovery or test-probe order is added | — |
+| 9 | Run the full configured production-demo set only after task 8 review | The operator runs the complete `--arm` command, confirms every selected pair produced an observable report, and explicitly accepts any partial/ambiguous exposure; no automatic sell or retry occurs | — |
+| 10 | Final verification and retrospective | `uv run python -m unittest discover -s tests`, `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, and `uv run ty check` all pass; the human reviews the retrospective and any papercuts | — |
 
 Each row is a separate permission gate. The human reviews and commits each completed task before the next row begins; commit hashes are back-filled only after the human commits.
