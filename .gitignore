@@ -9,9 +9,6 @@ wheels/
 # Virtual environments
 .venv
 
-# OpenCode
-.opencode
-
 # Dotenv
 .env
 .env.*
@@ -31,3 +28,4 @@ wheels/
 
 # JSON
 *.json
+!opencode.json
