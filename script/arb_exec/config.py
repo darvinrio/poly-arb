@@ -10,6 +10,11 @@ operator-provided subscription seeds are therefore readable by the validator,
 which then reports one actionable incomplete-config error instead of exposing a
 low-level TOML missing-field error.  All cross-field checks happen in
 :func:`resolve`, before any service or venue connection is constructed.
+
+Resolved pairs are the detector's own ``ResolvedLeg``/``ResolvedPair`` structs:
+the execution config is a strict superset of the detector config, so both the
+shared ``ArbDetectService`` and the execution service consume one pair type
+instead of a converted copy.
 """
 
 from decimal import Decimal, InvalidOperation
@@ -19,6 +24,7 @@ from typing import Final, Literal
 import msgspec
 from loguru import logger
 
+from script.arb.config import ResolvedLeg, ResolvedPair
 from script.ingest.config import HYPERLIQUID_WARN_SUBSCRIPTIONS, POLYMARKET_WARN_ASSETS
 from src.common.models import Venue
 from src.venues.hyperliquid.feed import normalize_coin
@@ -126,27 +132,6 @@ class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
     asset_id: str
     tick_size: Decimal
     neg_risk: bool
-
-
-class ResolvedLeg(msgspec.Struct, frozen=True):
-    """A validated pair leg with a normalized venue instrument id."""
-
-    venue: Venue
-    asset_id: str
-    weight: Decimal
-
-
-class ResolvedPair(msgspec.Struct, frozen=True):
-    """A pair with detector defaults and all numeric values resolved."""
-
-    id: int
-    condition: Literal["long"]
-    target: Decimal
-    min_size: Decimal
-    max_size: Decimal
-    edge: Decimal
-    cooldown_ms: int
-    legs: tuple[ResolvedLeg, ...]
 
 
 class ResolvedArbExec(msgspec.Struct, frozen=True):
