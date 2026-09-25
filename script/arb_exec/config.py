@@ -1,0 +1,659 @@
+"""Strict configuration for the production arbitrage execution demo.
+
+The execution command consumes a superset of the detector TOML.  Subscription
+sections, detector defaults and pair declarations use the same shape as
+``script.arb``; execution adds a finite notional target, a signal-age limit and
+one authoritative Polymarket metadata entry per configured asset.
+
+Decoding intentionally permits an empty pair list and empty metadata list.  The
+operator-provided subscription seeds are therefore readable by the validator,
+which then reports one actionable incomplete-config error instead of exposing a
+low-level TOML missing-field error.  All cross-field checks happen in
+:func:`resolve`, before any service or venue connection is constructed.
+"""
+
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Final, Literal
+
+import msgspec
+from loguru import logger
+
+from script.ingest.config import HYPERLIQUID_WARN_SUBSCRIPTIONS, POLYMARKET_WARN_ASSETS
+from src.common.models import Venue
+from src.venues.hyperliquid.feed import normalize_coin
+from src.venues.polymarket.signing import ROUNDING_BY_TICK
+
+DEFAULT_EDGE: Final[str] = "0.01"
+"""Default detector edge used when a pair omits ``edge``."""
+
+DEFAULT_COOLDOWN_MS: Final[str] = "2000"
+"""Default detector cooldown used when a pair omits ``cooldown_ms``."""
+
+DEFAULT_LEG_NOTIONAL_TARGET: Final[str] = "2"
+"""Default cheapest-leg notional target in USDC."""
+
+DEFAULT_MAX_SIGNAL_AGE_MS: Final[str] = "1000"
+"""Default maximum accepted signal age in milliseconds."""
+
+MIN_LEG_NOTIONAL_TARGET: Final[Decimal] = Decimal("1")
+"""Operator-confirmed minimum cheapest-leg notional in USDC."""
+
+_UINT256_MAX: Final[int] = (1 << 256) - 1
+"""Largest valid decimal ERC-1155 position id."""
+
+
+class ConfigError(Exception):
+    """Raised when the arb execution config cannot be loaded or is invalid."""
+
+
+class ExecutionConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Strict fields from the optional ``[execution]`` section."""
+
+    leg_notional_target: str = DEFAULT_LEG_NOTIONAL_TARGET
+    max_signal_age_ms: str = DEFAULT_MAX_SIGNAL_AGE_MS
+
+
+class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Detector defaults from the optional ``[arb]`` section."""
+
+    edge: str = DEFAULT_EDGE
+    cooldown_ms: str = DEFAULT_COOLDOWN_MS
+
+
+class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One fixed Polymarket tick-size and neg-risk metadata entry."""
+
+    asset: str
+    tick_size: str
+    neg_risk: bool
+
+
+class PolymarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Polymarket subscriptions and authoritative per-asset execution metadata."""
+
+    assets: list[str]
+    markets: list[PolymarketMarketConfig] = msgspec.field(default_factory=list)
+
+
+class HyperliquidConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Hyperliquid outcome coins used by the execution demo."""
+
+    coins: list[str]
+
+
+class LegConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One configured pair leg and its detector weight."""
+
+    venue: Venue
+    asset: str
+    weight: str
+
+
+class PairConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One ``[[pairs]]`` declaration before cross-field resolution."""
+
+    id: int
+    condition: Literal["long"]
+    target: str
+    min_size: str
+    max_size: str
+    legs: list[LegConfig]
+    edge: str | None = None
+    cooldown_ms: str | None = None
+
+
+class ArbExecConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Decoded arb-execution TOML before cross-field validation."""
+
+    pairs: list[PairConfig] = msgspec.field(default_factory=list)
+    execution: ExecutionConfig = msgspec.field(default_factory=ExecutionConfig)
+    arb: ArbDefaults = msgspec.field(default_factory=ArbDefaults)
+    polymarket: PolymarketConfig | None = None
+    hyperliquid: HyperliquidConfig | None = None
+
+
+class ResolvedExecution(msgspec.Struct, frozen=True):
+    """Validated execution limits and sizing target."""
+
+    leg_notional_target: Decimal
+    max_signal_age_ms: int
+
+
+class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
+    """Validated authoritative metadata for one normalized PM asset id."""
+
+    asset_id: str
+    tick_size: Decimal
+    neg_risk: bool
+
+
+class ResolvedLeg(msgspec.Struct, frozen=True):
+    """A validated pair leg with a normalized venue instrument id."""
+
+    venue: Venue
+    asset_id: str
+    weight: Decimal
+
+
+class ResolvedPair(msgspec.Struct, frozen=True):
+    """A pair with detector defaults and all numeric values resolved."""
+
+    id: int
+    condition: Literal["long"]
+    target: Decimal
+    min_size: Decimal
+    max_size: Decimal
+    edge: Decimal
+    cooldown_ms: int
+    legs: tuple[ResolvedLeg, ...]
+
+
+class ResolvedArbExec(msgspec.Struct, frozen=True):
+    """Complete, validated inputs for the execution command."""
+
+    execution: ResolvedExecution
+    polymarket_assets: tuple[str, ...]
+    polymarket_metadata: dict[str, ResolvedPolymarketMarket]
+    hyperliquid_coins: tuple[str, ...]
+    pairs: tuple[ResolvedPair, ...]
+
+    @property
+    def polymarket_markets(self) -> tuple[ResolvedPolymarketMarket, ...]:
+        """Return metadata values in configured asset order."""
+        return tuple(self.polymarket_metadata.values())
+
+
+def load_config(path: Path) -> ArbExecConfig:
+    """Read and strictly decode an arb-execution TOML file.
+
+    Args:
+        path: Path to the TOML file.
+
+    Returns:
+        The decoded configuration, before cross-field validation.
+
+    Raises:
+        ConfigError: If the file cannot be read, contains invalid TOML, has an
+            unknown key, or contains a value of the wrong type.
+    """
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeError) as exc:
+        raise ConfigError(f"cannot read config file {path}: {exc}") from None
+    try:
+        return msgspec.toml.decode(text, type=ArbExecConfig)
+    except (msgspec.DecodeError, msgspec.ValidationError) as exc:
+        raise ConfigError(f"invalid config {path}: {exc}") from None
+
+
+def _parse_decimal(raw: str, what: str) -> Decimal:
+    """Parse a finite decimal from a TOML string.
+
+    Args:
+        raw: Raw TOML string.
+        what: Field description used in the error message.
+
+    Returns:
+        The parsed finite Decimal.
+
+    Raises:
+        ConfigError: If the value is not a finite decimal.
+    """
+    try:
+        value = Decimal(raw)
+    except (InvalidOperation, ValueError):
+        raise ConfigError(f"{what} must be a decimal number: {raw!r}") from None
+    if not value.is_finite():
+        raise ConfigError(f"{what} must be finite: {raw!r}")
+    return value
+
+
+def _parse_positive(raw: str, what: str) -> Decimal:
+    """Parse a finite, strictly positive decimal.
+
+    Args:
+        raw: Raw TOML string.
+        what: Field description used in the error message.
+
+    Returns:
+        The parsed positive Decimal.
+
+    Raises:
+        ConfigError: If the value is malformed or not greater than zero.
+    """
+    value = _parse_decimal(raw, what)
+    if value <= 0:
+        raise ConfigError(f"{what} must be > 0: {raw!r}")
+    return value
+
+
+def _parse_non_negative(raw: str, what: str) -> Decimal:
+    """Parse a finite decimal that may be zero.
+
+    Args:
+        raw: Raw TOML string.
+        what: Field description used in the error message.
+
+    Returns:
+        The parsed non-negative Decimal.
+
+    Raises:
+        ConfigError: If the value is malformed or negative.
+    """
+    value = _parse_decimal(raw, what)
+    if value < 0:
+        raise ConfigError(f"{what} must be >= 0: {raw!r}")
+    return value
+
+
+def _parse_integer(raw: str, what: str) -> int:
+    """Parse a non-negative integer from a TOML string.
+
+    Args:
+        raw: Raw TOML string.
+        what: Field description used in the error message.
+
+    Returns:
+        The parsed non-negative integer.
+
+    Raises:
+        ConfigError: If the value is not an integer or is negative.
+    """
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ConfigError(f"{what} must be a non-negative integer: {raw!r}") from None
+    if value < 0:
+        raise ConfigError(f"{what} must be >= 0: {raw!r}")
+    return value
+
+
+def _normalize_asset_id(raw: str) -> str:
+    """Validate and canonicalize a decimal Polymarket asset id.
+
+    Args:
+        raw: Candidate asset id.
+
+    Returns:
+        The canonical decimal id without leading zeroes.
+
+    Raises:
+        ConfigError: If the id is not an unsigned decimal uint256 string.
+    """
+    if not raw.isascii() or not raw.isdigit():
+        raise ConfigError(f"polymarket asset id must be a non-empty digit string: {raw!r}")
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ConfigError(f"polymarket asset id is not a valid uint256: {raw!r}") from None
+    if value > _UINT256_MAX:
+        raise ConfigError(f"polymarket asset id exceeds uint256: {raw!r}")
+    return str(value)
+
+
+def _validate_assets(assets: list[str]) -> tuple[str, ...]:
+    """Validate, canonicalize and deduplicate the PM subscription list.
+
+    Args:
+        assets: Raw PM asset ids.
+
+    Returns:
+        Canonical asset ids in first-occurrence order.
+
+    Raises:
+        ConfigError: If the list is empty or an id is malformed.
+    """
+    if not assets:
+        raise ConfigError(
+            "polymarket.assets must not be empty;"
+            " omit the [polymarket] section for a Hyperliquid-only game"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in assets:
+        asset = _normalize_asset_id(raw)
+        if asset in seen:
+            logger.warning("duplicate polymarket asset ignored (keeping first): {}", asset)
+            continue
+        seen.add(asset)
+        out.append(asset)
+    return tuple(out)
+
+
+def _validate_coins(coins: list[str]) -> tuple[str, ...]:
+    """Validate, normalize and deduplicate the HL subscription list.
+
+    Args:
+        coins: Raw outcome encodings, with or without a leading ``#``.
+
+    Returns:
+        Normalized ``#<encoding>`` coins in first-occurrence order.
+
+    Raises:
+        ConfigError: If the list is empty or an encoding is malformed.
+    """
+    if not coins:
+        raise ConfigError(
+            "hyperliquid.coins must not be empty;"
+            " omit the [hyperliquid] section for a Polymarket-only game"
+        )
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in coins:
+        try:
+            coin = normalize_coin(raw)
+        except ValueError as exc:
+            raise ConfigError(f"hyperliquid coin: {exc}") from None
+        if coin in seen:
+            logger.warning("duplicate hyperliquid coin ignored (keeping first): {}", coin)
+            continue
+        seen.add(coin)
+        out.append(coin)
+    return tuple(out)
+
+
+def _parse_tick_size(raw: str, asset_id: str) -> Decimal:
+    """Parse and validate one supported Polymarket tick size.
+
+    Args:
+        raw: Raw tick-size string.
+        asset_id: Owning asset id for the error message.
+
+    Returns:
+        The parsed tick size.
+
+    Raises:
+        ConfigError: If the value is not a positive supported tick.
+    """
+    tick_size = _parse_positive(raw, f"polymarket market {asset_id} tick_size")
+    if tick_size not in ROUNDING_BY_TICK:
+        supported = ", ".join(str(value) for value in ROUNDING_BY_TICK)
+        raise ConfigError(
+            f"polymarket market {asset_id} tick_size is unsupported: {tick_size};"
+            f" supported values are {supported}"
+        )
+    return tick_size
+
+
+def _validate_markets(
+    markets: list[PolymarketMarketConfig], assets: tuple[str, ...]
+) -> dict[str, ResolvedPolymarketMarket]:
+    """Validate the complete PM metadata map and return it in asset order.
+
+    Args:
+        markets: Raw metadata entries.
+        assets: Canonical configured PM asset ids.
+
+    Returns:
+        A one-entry-per-asset metadata map.
+
+    Raises:
+        ConfigError: If an entry is malformed, duplicated, unconfigured, or an
+            asset has no metadata entry.
+    """
+    if not assets:
+        if markets:
+            raise ConfigError("polymarket.markets is present without polymarket.assets")
+        return {}
+
+    metadata: dict[str, ResolvedPolymarketMarket] = {}
+    for market in markets:
+        asset_id = _normalize_asset_id(market.asset)
+        if asset_id not in assets:
+            raise ConfigError(f"polymarket market asset is not in polymarket.assets: {asset_id}")
+        if asset_id in metadata:
+            raise ConfigError(f"duplicate or conflicting polymarket metadata for asset: {asset_id}")
+        if not isinstance(market.neg_risk, bool):
+            raise ConfigError(
+                f"polymarket market {asset_id} neg_risk must be a bool: {market.neg_risk!r}"
+            )
+        metadata[asset_id] = ResolvedPolymarketMarket(
+            asset_id=asset_id,
+            tick_size=_parse_tick_size(market.tick_size, asset_id),
+            neg_risk=market.neg_risk,
+        )
+
+    missing = tuple(asset for asset in assets if asset not in metadata)
+    if missing:
+        missing_text = ", ".join(missing)
+        raise ConfigError(
+            "incomplete arb_exec config: missing [[polymarket.markets]] metadata for "
+            f"{len(missing)} asset(s): {missing_text}"
+        )
+    return {asset: metadata[asset] for asset in assets}
+
+
+def _validate_leg(
+    leg: LegConfig, pair_id: int, assets: frozenset[str], coins: frozenset[str]
+) -> ResolvedLeg:
+    """Validate one pair leg and resolve its venue-native id.
+
+    Args:
+        leg: Raw leg configuration.
+        pair_id: Owning pair id used in errors.
+        assets: Subscribed canonical PM assets.
+        coins: Subscribed normalized HL coins.
+
+    Returns:
+        The resolved leg.
+
+    Raises:
+        ConfigError: If the leg id is malformed, unsubscribed or weighted invalidly.
+    """
+    if leg.venue == "polymarket":
+        asset_id = _normalize_asset_id(leg.asset)
+        if asset_id not in assets:
+            raise ConfigError(f"pair {pair_id} leg asset not in polymarket.assets: {asset_id}")
+    else:
+        try:
+            asset_id = normalize_coin(leg.asset)
+        except ValueError as exc:
+            raise ConfigError(f"pair {pair_id} hyperliquid leg: {exc}") from None
+        if asset_id not in coins:
+            raise ConfigError(f"pair {pair_id} leg coin not in hyperliquid.coins: {leg.asset!r}")
+    weight = _parse_positive(leg.weight, f"pair {pair_id} leg {asset_id} weight")
+    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight)
+
+
+def _validate_pair(
+    pair: PairConfig,
+    default_edge: Decimal,
+    default_cooldown_ms: int,
+    assets: frozenset[str],
+    coins: frozenset[str],
+) -> ResolvedPair:
+    """Validate one pair's numeric fields, legs and detector defaults.
+
+    Args:
+        pair: Raw pair configuration.
+        default_edge: Validated ``[arb]`` default edge.
+        default_cooldown_ms: Validated ``[arb]`` default cooldown.
+        assets: Subscribed canonical PM assets.
+        coins: Subscribed normalized HL coins.
+
+    Returns:
+        The resolved pair.
+
+    Raises:
+        ConfigError: If the pair shape or any value is invalid.
+    """
+    if len(pair.legs) < 2:
+        raise ConfigError(f"pair {pair.id} needs at least 2 legs, got {len(pair.legs)}")
+    target = _parse_positive(pair.target, f"pair {pair.id} target")
+    min_size = _parse_positive(pair.min_size, f"pair {pair.id} min_size")
+    max_size = _parse_positive(pair.max_size, f"pair {pair.id} max_size")
+    if min_size > max_size:
+        raise ConfigError(f"pair {pair.id} min_size must be <= max_size: {min_size} > {max_size}")
+    edge = (
+        _parse_non_negative(pair.edge, f"pair {pair.id} edge")
+        if pair.edge is not None
+        else default_edge
+    )
+    cooldown_ms = (
+        _parse_integer(pair.cooldown_ms, f"pair {pair.id} cooldown_ms")
+        if pair.cooldown_ms is not None
+        else default_cooldown_ms
+    )
+    legs: list[ResolvedLeg] = []
+    seen: set[tuple[Venue, str]] = set()
+    for leg in pair.legs:
+        resolved = _validate_leg(leg, pair.id, assets, coins)
+        key = (resolved.venue, resolved.asset_id)
+        if key in seen:
+            raise ConfigError(
+                f"pair {pair.id} has duplicate legs for {resolved.venue} {resolved.asset_id!r}"
+            )
+        seen.add(key)
+        legs.append(resolved)
+    return ResolvedPair(
+        id=pair.id,
+        condition=pair.condition,
+        target=target,
+        min_size=min_size,
+        max_size=max_size,
+        edge=edge,
+        cooldown_ms=cooldown_ms,
+        legs=tuple(legs),
+    )
+
+
+def _validate_pairs(
+    pairs: list[PairConfig],
+    default_edge: Decimal,
+    default_cooldown_ms: int,
+    assets: frozenset[str],
+    coins: frozenset[str],
+) -> tuple[ResolvedPair, ...]:
+    """Validate pair ids and every pair in config order.
+
+    Args:
+        pairs: Raw pair declarations.
+        default_edge: Validated ``[arb]`` default edge.
+        default_cooldown_ms: Validated ``[arb]`` default cooldown.
+        assets: Subscribed canonical PM assets.
+        coins: Subscribed normalized HL coins.
+
+    Returns:
+        Resolved pairs in config order.
+
+    Raises:
+        ConfigError: If a pair id repeats or a pair is invalid.
+    """
+    out: list[ResolvedPair] = []
+    seen_ids: set[int] = set()
+    for pair in pairs:
+        if pair.id in seen_ids:
+            raise ConfigError(f"duplicate pair id: {pair.id}")
+        seen_ids.add(pair.id)
+        out.append(_validate_pair(pair, default_edge, default_cooldown_ms, assets, coins))
+    return tuple(out)
+
+
+def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
+    """Validate the execution section and convert its strings.
+
+    Args:
+        config: Decoded execution section.
+
+    Returns:
+        Resolved target and age values.
+
+    Raises:
+        ConfigError: If either execution value is outside its contract.
+    """
+    target = _parse_decimal(config.leg_notional_target, "execution.leg_notional_target")
+    if target < MIN_LEG_NOTIONAL_TARGET:
+        raise ConfigError(
+            "execution.leg_notional_target must be finite and >= 1 USDC: "
+            f"{config.leg_notional_target!r}"
+        )
+    age = _parse_integer(config.max_signal_age_ms, "execution.max_signal_age_ms")
+    return ResolvedExecution(leg_notional_target=target, max_signal_age_ms=age)
+
+
+def _warn_limits(asset_count: int, coin_count: int) -> None:
+    """Log non-fatal subscription sanity warnings.
+
+    Args:
+        asset_count: Deduplicated PM asset count.
+        coin_count: Deduplicated HL coin count.
+    """
+    if asset_count > POLYMARKET_WARN_ASSETS:
+        logger.warning(
+            "polymarket: {} assets > {} — single-subscription sanity cap; heads-up only",
+            asset_count,
+            POLYMARKET_WARN_ASSETS,
+        )
+    subscriptions = 2 * coin_count
+    if subscriptions > HYPERLIQUID_WARN_SUBSCRIPTIONS:
+        logger.warning(
+            "hyperliquid: {} coins x 2 subs = {} ws subscriptions > {} per IP",
+            coin_count,
+            subscriptions,
+            HYPERLIQUID_WARN_SUBSCRIPTIONS,
+        )
+
+
+def _incomplete_message(config: ArbExecConfig) -> str:
+    """Build an actionable error for a readable but non-executable seed.
+
+    Args:
+        config: Decoded configuration.
+
+    Returns:
+        A concise message listing missing pair and metadata sections.
+    """
+    details = ["declare at least one [[pairs]] entry"]
+    if config.polymarket is not None and len(config.polymarket.markets) < len(
+        config.polymarket.assets
+    ):
+        details.append(
+            f"add [[polymarket.markets]] metadata for all {len(config.polymarket.assets)} "
+            "configured Polymarket asset(s)"
+        )
+    return "incomplete arb_exec config: " + "; ".join(details)
+
+
+def resolve(config: ArbExecConfig) -> ResolvedArbExec:
+    """Validate decoded inputs and produce normalized execution configuration.
+
+    Args:
+        config: Decoded TOML configuration.
+
+    Returns:
+        Validated execution settings, subscriptions, metadata and pairs.
+
+    Raises:
+        ConfigError: If the config is incomplete or any value fails validation.
+    """
+    if config.polymarket is None and config.hyperliquid is None:
+        raise ConfigError("at least one venue section is required: [polymarket] or [hyperliquid]")
+
+    assets = _validate_assets(config.polymarket.assets) if config.polymarket is not None else ()
+    coins = _validate_coins(config.hyperliquid.coins) if config.hyperliquid is not None else ()
+    _warn_limits(len(assets), len(coins))
+    execution = _resolve_execution(config.execution)
+
+    if not config.pairs:
+        raise ConfigError(_incomplete_message(config))
+
+    default_edge = _parse_non_negative(config.arb.edge, "arb.edge")
+    default_cooldown_ms = _parse_integer(config.arb.cooldown_ms, "arb.cooldown_ms")
+    metadata = _validate_markets(
+        config.polymarket.markets if config.polymarket is not None else [], assets
+    )
+    pairs = _validate_pairs(
+        config.pairs,
+        default_edge,
+        default_cooldown_ms,
+        frozenset(assets),
+        frozenset(coins),
+    )
+    return ResolvedArbExec(
+        execution=execution,
+        polymarket_assets=assets,
+        polymarket_metadata=metadata,
+        hyperliquid_coins=coins,
+        pairs=pairs,
+    )
