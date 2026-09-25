@@ -171,3 +171,7 @@ This task writes only the design spec. It does not modify the two operator TOMLs
 | 10 | Final verification and retrospective | `uv run python -m unittest discover -s tests`, `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, and `uv run ty check` all pass; the human reviews the retrospective and any papercuts | — |
 
 Each row is a separate permission gate. The human reviews and commits each completed task before the next row begins; commit hashes are back-filled only after the human commits.
+
+## Deferred follow-up
+
+Orderbook traversal/depth-walk execution is a future task after this demo. It should walk ask levels, calculate jointly available quantity at the configured prices, apply venue size grids across the traversed depth, and report or skip when the requested pair cannot be filled within the observed book. It is not part of the current top-of-book-only execution contract.
