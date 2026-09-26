@@ -14,12 +14,21 @@ owns one lazily created long-lived ``httpx.AsyncClient`` and derives its L2
 credentials once, on first authenticated use. Exactly one POST is issued per
 call and nothing is ever retried: an allowance or transport failure surfaces as
 an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
-limit-only (GTC, or ALO as GTC + post-only), mainnet only.
+limit-only and mainnet only: ``gtc`` is GTC, ``alo`` is GTC plus post-only, and
+the common ``ioc`` maps to the CLOB's fill-or-kill ``FAK``, whose unfilled
+quantity the exchange cancels itself. FAK is a POST-body control only — the
+signed EIP-712 order carries no time-in-force — and the wire ``expiration``
+stays ``0``, so no deadline is added to an immediate-or-cancel order.
+
+Live runs do not discover metadata. :meth:`PolymarketExecutionClient.preload_metadata`
+seeds the per-asset cache from the operator's one fixed ``tick_size``/``neg_risk``
+per configured asset, so an order is never signed against a cold-start
+``GET /book`` read.
 """
 
 import asyncio
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Any, Final, Literal, cast
 
@@ -72,10 +81,15 @@ ORDER_PATH: Final = "/order"
 BOOK_PATH: Final = "/book"
 """Public endpoint returning an asset's tick size, neg-risk flag and book."""
 
-GTC_EXPIRATION: Final = 0
-"""Expiration sent for GTC orders; the exchange treats ``0`` as no expiry."""
+NO_EXPIRATION: Final = 0
+"""Expiration sent for every v1 order; the exchange treats ``0`` as no expiry.
 
-PmOrderType = Literal["GTC"]
+A FAK order has no deadline either: it fills what it can immediately and the
+exchange cancels the rest, so an expiration of ``0`` keeps ``gtc``/``ioc``
+alike on the wire.
+"""
+
+PmOrderType = Literal["GTC", "FAK"]
 """Polymarket order types v1 can emit; ALO is GTC plus ``postOnly``."""
 
 _ACCEPTED_STATUSES: Final = frozenset({"live", "matched", "delayed"})
@@ -88,6 +102,21 @@ _ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 class MarketMetadata(Struct):
     """The market fields an order must be validated and signed against."""
 
+    tick_size: Decimal
+    neg_risk: bool
+
+
+class FixedMetadata(Struct):
+    """One configured asset's authoritative tick size and neg-risk flag.
+
+    v1 has no metadata discovery or refresh: the operator declares exactly one
+    ``tick_size``/``neg_risk`` pair per configured asset and that declaration is
+    authoritative for both price-grid validation and the EIP-712 verifying
+    contract. :func:`_normalize_fixed_metadata` turns these into a complete,
+    canonical cache before the client is armed.
+    """
+
+    asset_id: str
     tick_size: Decimal
     neg_risk: bool
 
@@ -196,8 +225,11 @@ def _validate_price(price: Decimal) -> None:
 def resolve_tif(tif: TimeInForce) -> tuple[PmOrderType, bool]:
     """Map a standard time-in-force onto the CLOB's order type controls.
 
-    ``gtc`` maps to GTC; ``alo`` maps to GTC plus ``postOnly``. ``ioc`` has no
-    limit-order equivalent on the CLOB and is rejected rather than approximated.
+    ``gtc`` maps to GTC; ``alo`` maps to GTC plus ``postOnly``; ``ioc`` maps to
+    FAK, the CLOB's fill-or-kill order, which the exchange matches
+    immediately and cancels the unfilled quantity of. ``postOnly`` is supported
+    for GTC and GTD only, so a FAK order never carries it. Anything else is
+    rejected rather than approximated.
 
     Args:
         tif: Standard time-in-force.
@@ -212,6 +244,8 @@ def resolve_tif(tif: TimeInForce) -> tuple[PmOrderType, bool]:
         return "GTC", False
     if tif == "alo":
         return "GTC", True
+    if tif == "ioc":
+        return "FAK", False
     raise ExecutionError(f"unsupported time-in-force for Polymarket: {tif!r}")
 
 
@@ -283,7 +317,7 @@ def build_signed_order(
     unsigned = UnsignedOrder(
         chain_id=CHAIN_ID,
         exchange_address=resolve_order_exchange_address(asset_id, neg_risk=neg_risk),
-        expiration=GTC_EXPIRATION,
+        expiration=NO_EXPIRATION,
         maker=wallet,
         maker_amount=maker_amount,
         metadata=BYTES32_ZERO,
@@ -362,6 +396,57 @@ def parse_market_metadata(body: object) -> MarketMetadata:
     if not isinstance(neg_risk, bool):
         raise ExecutionError(f"book neg_risk must be a bool: {neg_risk!r}")
     return MarketMetadata(tick_size=tick_size, neg_risk=neg_risk)
+
+
+def _normalize_fixed_metadata(
+    assets: Sequence[str], entries: Sequence[FixedMetadata]
+) -> dict[str, MarketMetadata]:
+    """Validate a configured fixed-metadata map and canonicalize its keys.
+
+    Fails closed and all-or-nothing: the returned cache covers every configured
+    asset exactly once, or the whole map is rejected. A malformed id, an
+    unsupported tick size, a non-bool neg-risk flag, an entry for an asset the
+    run is not configured to trade, a duplicated (or conflicting) entry and a
+    configured asset with no entry are all errors, so an armed run can never
+    fall back to a cold-start ``GET /book`` read for one of its assets.
+
+    Args:
+        assets: Every Polymarket asset id the run is configured to trade.
+        entries: One metadata entry per configured asset, in any order.
+
+    Returns:
+        The complete metadata cache, keyed by canonical asset id in configured
+        order.
+
+    Raises:
+        ExecutionError: If an id is malformed, a tick is unsupported, a neg-risk
+            flag is not a bool, an entry is unconfigured or duplicated, or a
+            configured asset has no entry.
+    """
+    configured: list[str] = []
+    for raw in assets:
+        asset_id = validate_asset_id(raw)
+        if asset_id not in configured:
+            configured.append(asset_id)
+    metadata: dict[str, MarketMetadata] = {}
+    for entry in entries:
+        asset_id = validate_asset_id(entry.asset_id)
+        if asset_id not in configured:
+            raise ExecutionError(f"fixed polymarket metadata is not a configured asset: {asset_id}")
+        if asset_id in metadata:
+            raise ExecutionError(
+                f"duplicate or conflicting fixed polymarket metadata for asset: {asset_id}"
+            )
+        if not isinstance(entry.neg_risk, bool):
+            raise ExecutionError(f"neg_risk must be a bool: {entry.neg_risk!r}")
+        resolve_rounding_config(entry.tick_size)
+        metadata[asset_id] = MarketMetadata(tick_size=entry.tick_size, neg_risk=entry.neg_risk)
+    missing = tuple(asset for asset in configured if asset not in metadata)
+    if missing:
+        raise ExecutionError(
+            f"missing fixed polymarket metadata for {len(missing)} asset(s): {', '.join(missing)}"
+        )
+    return {asset: metadata[asset] for asset in configured}
 
 
 def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
@@ -484,8 +569,10 @@ class PolymarketExecutionClient:
     used as an async context manager or closed explicitly with :meth:`aclose`.
     L2 credentials are derived once on first authenticated use (or supplied at
     construction) and reused. Market metadata is cached per asset without
-    expiry; caller-supplied values update that cache and ``GET /book`` is only a
-    cold-start fallback. It performs exactly one POST per call and never retries.
+    expiry; :meth:`preload_metadata` seeds the whole configured asset set before
+    a run is armed, caller-supplied values update the cache, and ``GET /book``
+    is only a cold-start fallback. It performs exactly one POST per call and
+    never retries.
     """
 
     def __init__(
@@ -527,6 +614,32 @@ class PolymarketExecutionClient:
             exc_info: Unused exception triple from the context manager protocol.
         """
         await self.aclose()
+
+    def preload_metadata(
+        self, assets: Sequence[str], entries: Sequence[FixedMetadata]
+    ) -> dict[str, MarketMetadata]:
+        """Seed the per-asset metadata cache with the configured fixed values.
+
+        An armed run preloads its complete configured asset set before it accepts
+        a signal, so every order is validated and signed against the operator's
+        declared tick and neg-risk flag and no asset depends on a cold-start
+        ``GET /book`` read. The whole map is validated before anything is cached,
+        so a rejected declaration leaves the cache exactly as it was.
+
+        Args:
+            assets: Every Polymarket asset id the run is configured to trade.
+            entries: One metadata entry per configured asset, in any order.
+
+        Returns:
+            The seeded cache, keyed by canonical asset id in configured order.
+
+        Raises:
+            ExecutionError: If the declared metadata is incomplete, duplicated,
+                unconfigured, malformed or on an unsupported tick.
+        """
+        cache = _normalize_fixed_metadata(assets, entries)
+        self._metadata_cache.update(cache)
+        return dict(self._metadata_cache)
 
     def _transport(self) -> httpx.AsyncClient:
         """Return the long-lived HTTP client, creating it on first use.

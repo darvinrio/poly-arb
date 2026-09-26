@@ -8,9 +8,10 @@ is recorded independently, so a partial or ambiguous multi-venue attempt stays
 visible as reported exposure instead of a rolled-back whole.
 
 Identity and money fields are Parquet-friendly on purpose: venue order ids are
-normalized to ``oid_text`` (never an ``int | str`` union) and every quantity is
-an optional ``Decimal`` in the standardized 0..1 USDC scale, so the generic
-parquet sink can round-trip a report without a new storage subsystem.
+normalized to ``oid_text`` (never an ``int | str`` union) and every numeric field
+is an optional ``Decimal`` at its natural scale — probability prices, contract
+sizes and USDC notionals — so the generic parquet sink can round-trip a report
+without a new storage subsystem.
 """
 
 from decimal import Decimal
@@ -43,11 +44,12 @@ class ExecutionLegReport(Struct, frozen=True):
 
     ``requested_size``/``price``/``requested_notional`` are the leg's planned
     request (``price`` is the top ask the leg was quoted at, ``requested_notional``
-    is ``requested_size × price``); all three are null while the leg is only
-    costed, before the planner has derived a quantity. ``oid_text`` is the venue
-    order id normalized to a string, ``client_order_id`` the cloid the
-    submission carried, and ``filled_size``/``avg_price`` the venue's own fill
-    numbers. ``error`` keeps the venue rejection or transport failure text.
+    is ``requested_size × price``); ``requested_size`` and ``requested_notional``
+    are null while the leg is only costed, before the planner has derived a
+    quantity. ``oid_text`` is the venue order id normalized to a string and
+    ``client_order_id`` the cloid the submission carried, while
+    ``filled_size``/``avg_price`` are the venue's own fill numbers. ``error``
+    keeps the venue rejection or transport failure text.
     ``submitted_ts_ms``/``resolved_ts_ms`` bracket the leg's submission, and are
     both null for a leg that was never submitted.
     """
@@ -76,9 +78,10 @@ class ExecutionReport(Struct, frozen=True):
     equal in observation mode, where the attempt is a single publish.
     ``requested_size`` is the equal quantity used on every unit-weight leg,
     ``cheapest_leg_notional`` that quantity priced at the cheapest leg's top ask
-    and ``total_notional`` the sum over all legs. All three are null while the
-    attempt is only planned. ``error`` carries the attempt-level failure text;
-    ``legs`` keeps the per-leg detail, including for a skipped attempt.
+    and ``total_notional`` the sum over all legs. All three are null when no
+    quantity was derived, i.e. on a preflight skip, and are otherwise the same
+    numbers the planner produced. ``error`` carries the attempt-level failure
+    text; ``legs`` keeps the per-leg detail, including for a skipped attempt.
     """
 
     pair_id: int

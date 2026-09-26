@@ -138,14 +138,17 @@ The execution service owns the long-lived Polymarket and Hyperliquid clients. It
 | `script/arb_exec/__main__.py` | new — validate/dry-run/test-alert/arm CLI, service composition, Telegram formatters |
 | `src/strategies/arb_exec/__init__.py` | new — execution strategy package |
 | `src/strategies/arb_exec/models.py` | new — execution leg/report models and status literals |
+| `src/strategies/arb_exec/plan.py` | new — equal-quantity planner, venue size grid and the preflight gates |
 | `src/strategies/arb_exec/service.py` | new — signal consumer, sizing planner, per-pair execution state, report publisher |
 | `src/venues/polymarket/execution.py` | change — map common IOC to Polymarket FAK and expose fixed metadata preload |
-| `src/venues/polymarket/signing.py` | verify unchanged FAK-compatible signed order; update only if wire typing requires it |
-| `src/venues/hyperliquid/execution.py` | verify existing IOC path and local `$1` minimum validation offline; no live minimum probe |
+| `src/venues/polymarket/signing.py` | verified unchanged — the signed EIP-712 order carries no time-in-force, so FAK is a POST-body control only |
+| `src/venues/hyperliquid/execution.py` | verified — existing `ioc -> Ioc` path and local `$1` minimum validation, docstrings corrected offline |
 | `src/sinks/parquet/service.py` | verify generic registry handles the report schema; no new storage subsystem |
 | `src/sinks/telegram/service.py` | unchanged — reuse handler registry and best-effort delivery |
+| `script/prototypes/polymarket_exec/__main__.py` | change — `--tif ioc` help text now names the FAK mapping it actually produces |
 | `tests/test_arb_exec.py` | new — config, sizing, freshness, top-size, report, and dry-run tests |
 | `tests/test_polymarket_execution.py` | extend — FAK mapping and metadata preload tests |
+| `tests/test_hyperliquid_execution.py` | new — offline `ioc -> Ioc` wire, signing and `$1` minimum tests |
 | `script/arb/arm_v_lat.toml` | operator input; no edit in this spec task, later extended with pairs and metadata |
 | `script/arb/swe_v_rom.toml` | operator input; no edit in this spec task, later extended with pairs and metadata |
 | everything else | unchanged |
@@ -160,7 +163,7 @@ This task writes only the design spec. It does not modify the two operator TOMLs
 |---|---|---|---|
 | 0 | Review and approve this spec, including IOC/FAK replacing the original one-second TTL, the operator-confirmed `$1` minimum, and the `$2` cheapest-leg target | Human confirms the topology, config shape, report-only failure policy, no minimum-probe task, and that the current asset-only TOMLs will not be armed | — |
 | 1 | Add strict `arb_exec` config/validation without network access; support the two asset lists, execution target, per-asset PM metadata, and all pair shapes | `uv run python -m script.arb_exec script/arb/arm_v_lat.toml --validate` reports a clear asset-only/incomplete-config error; after the operator adds pairs and metadata, the same command logs every resolved pair and metadata entry with no connections | `5ca620a` |
-| 2 | Add standalone observation composition: all stamped event models, standardized `Book`, `ArbSignal`, and planned reports in Parquet; wire Telegram to signals/reports | `uv run python -m script.arb_exec <complete-config> --dry-run` starts both configured venues without creating execution clients, and the run log plus `data/` show the expected datasets and a Telegram signal when a pair fires | — |
+| 2 | Add standalone observation composition: all stamped event models, standardized `Book`, `ArbSignal`, and planned reports in Parquet; wire Telegram to signals/reports | `uv run python -m script.arb_exec <complete-config> --dry-run` starts both configured venues without creating execution clients, and the run log plus `data/` show the expected datasets and a Telegram signal when a pair fires | `3222305` |
 | 3 | Add the no-connection `--test-alert` self-test to the dry-run path; publish one synthetic `ArbSignal` and one synthetic `ExecutionReport` through Parquet and the real Telegram sink | `uv run python -m script.arb_exec <complete-config> --dry-run --test-alert` validates first, confirms two distinct test messages in the Telegram sink log, writes one signal/report row, flushes, and exits without WebSocket, execution HTTP, or private-key loading | — |
 | 4 | Extend Polymarket execution with `ioc -> FAK` and a public fixed metadata preload; prove the existing Hyperliquid `ioc -> Ioc` path offline | Unit tests prove FAK wire typing, signed payload compatibility, metadata cache population, and rejection of missing/duplicate metadata; no authenticated request is made | — |
 | 5 | Implement the equal-quantity planner and preflight gates: target notional, venue size grid, `max_size`, signal age, and full top size | A dry-run synthetic signal with prices `0.10` and `0.80` and target `2` logs/plans quantity `20` per leg and total notional `18`; a top size below `20`, a stale signal, a non-unit weight, or a target below `1` produces a clear skipped/error report and no order | — |

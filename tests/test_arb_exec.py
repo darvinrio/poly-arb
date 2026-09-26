@@ -1,29 +1,66 @@
-"""Tests for the arb-execution config validator and the observation composition."""
+"""Tests for the arb-execution config, the planner gates, the composition and the self-test."""
 
 import asyncio
+import importlib
+import io
+import time
 import unittest
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, redirect_stderr
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Final
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import polars as pl
+from eth_account import Account
+from loguru import logger
 
-from script.arb_exec.__main__ import PARQUET_MODELS, _wire, format_report, format_signal
-from script.arb_exec.config import ConfigError, ResolvedArbExec, load_config, resolve
-from src.common.models import Book
+from script.arb_exec import __main__ as entry
+from script.arb_exec.__main__ import (
+    _REPORT_FRAGMENT,
+    _SIGNAL_FRAGMENT,
+    _TEST_BANNER,
+    PARQUET_MODELS,
+    _self_test,
+    _wire,
+    format_report,
+    format_signal,
+    main,
+)
+from script.arb_exec.config import (
+    ConfigError,
+    ResolvedArbExec,
+    ResolvedExecution,
+    ResolvedPolymarketMarket,
+    load_config,
+    resolve,
+)
+from src.common.models import Book, BookLevel, Venue
 from src.core.bus import EventBus
 from src.core.service import Service
+from src.execution.client import ExecutionClient, ExecutionError
+from src.execution.models import (
+    CancelResult,
+    ExecutionVenue,
+    OrderResult,
+    OrderStatus,
+    StandardOrder,
+)
 from src.sinks.parquet.service import DEFAULT_FLUSH_ROWS, ParquetSink
 from src.strategies.arb.models import ArbSignal, SignalLeg
+from src.strategies.arb.service import ArbDetectService
 from src.strategies.arb_exec.models import ExecutionLegReport, ExecutionReport
+from src.strategies.arb_exec.plan import ExecutionPlan, PreflightError, plan_signal
 from src.strategies.arb_exec.service import ArbExecutionService
 from src.venues.hyperliquid.models import (
     StampedL2BookSnapshot,
     StampedL2Snapshot,
     StampedL2Update,
 )
+from src.venues.polymarket.execution import FixedMetadata
 from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
 
 _EVENT_DRAIN_S: Final = 1.0
@@ -31,6 +68,69 @@ _EVENT_DRAIN_S: Final = 1.0
 
 _SIGNAL_TS_MS: Final = 1_757_000_000_000
 """Fixed detection stamp shared by the signal and report fixtures."""
+
+_RAW_QUANTITY: Final[Decimal] = Decimal("33.33333333333333333333333333")
+"""``1 / 0.03`` before any size grid rounds it up."""
+
+_TARGET_PRICES: Final[tuple[Decimal, Decimal]] = (Decimal("0.10"), Decimal("0.80"))
+"""Signal asks whose cheapest leg at the $2 target plans exactly 20 per leg."""
+
+_DEEP_PRICES: Final[tuple[Decimal, Decimal]] = (Decimal("0.03"), Decimal("0.50"))
+"""Signal asks whose target-derived quantity needs rounding up onto a size grid."""
+
+_PAIR2_LEGS: Final[tuple[tuple[Venue, str], ...]] = (
+    ("polymarket", "1"),
+    ("hyperliquid", "#44650"),
+)
+"""The cross-venue legs of config fixture pair 2, which every synthetic signal mirrors."""
+
+_PM_PAIR_LEGS: Final[tuple[tuple[Venue, str], ...]] = (
+    ("polymarket", "1"),
+    ("polymarket", "2"),
+)
+"""The Polymarket-only legs of config fixture pair 1."""
+
+_HL_PAIR_LEGS: Final[tuple[tuple[Venue, str], ...]] = (
+    ("hyperliquid", "#44650"),
+    ("hyperliquid", "#44651"),
+)
+"""The Hyperliquid-only legs of the ``_HL_ONLY_CONFIG`` fixture pair."""
+
+
+_HL_ONLY_CONFIG: Final = """
+[execution]
+leg_notional_target = "2"
+
+[hyperliquid]
+coins = ["44650", "44651"]
+
+[[pairs]]
+id = 1
+condition = "long"
+target = "1.0"
+min_size = "1"
+max_size = "500"
+legs = [
+    { venue = "hyperliquid", asset = "44650", weight = "1" },
+    { venue = "hyperliquid", asset = "44651", weight = "1" },
+]
+"""
+"""A Hyperliquid-only config whose pair size grid is the integral one."""
+
+_TELEGRAM_ENV: Final[dict[str, str]] = {
+    "TELEGRAM_API_TOKEN": "self-test-token",
+    "TELEGRAM_CHAT_ID": "0",
+}
+"""Placeholder credentials: the telegram sink reads them once at import and never uses them here."""
+
+
+_VENUE_SERVICES: Final[tuple[str, ...]] = (
+    "ClobMarketFeed",
+    "ClobBookService",
+    "L2Feed",
+    "OutcomeBookService",
+)
+"""Venue feed and book services the self-test must never construct."""
 
 _EXPECTED_MODELS: Final = {
     StampedBookEvent,
@@ -48,6 +148,7 @@ _EXPECTED_MODELS: Final = {
 def _config_text(
     *,
     target: str = "2",
+    max_size: str = "500",
     markets: str = """
 [[polymarket.markets]]
 asset = "1"
@@ -65,6 +166,7 @@ neg_risk = false
 
     Args:
         target: Execution notional target.
+        max_size: Detector size cap every fixture pair declares.
         markets: PM metadata table text.
         extra: Additional TOML text appended to the fixture.
 
@@ -86,7 +188,7 @@ id = 1
 condition = "long"
 target = "1.0"
 min_size = "1"
-max_size = "500"
+max_size = "{max_size}"
 legs = [
     {{ venue = "polymarket", asset = "1", weight = "1" }},
     {{ venue = "polymarket", asset = "2", weight = "1" }},
@@ -97,7 +199,7 @@ id = 2
 condition = "long"
 target = "1.0"
 min_size = "1"
-max_size = "500"
+max_size = "{max_size}"
 legs = [
     {{ venue = "polymarket", asset = "1", weight = "1" }},
     {{ venue = "hyperliquid", asset = "44650", weight = "1" }},
@@ -108,7 +210,7 @@ id = 3
 condition = "long"
 target = "2.0"
 min_size = "1"
-max_size = "500"
+max_size = "{max_size}"
 legs = [
     {{ venue = "polymarket", asset = "1", weight = "1" }},
     {{ venue = "polymarket", asset = "2", weight = "1" }},
@@ -132,40 +234,78 @@ def _resolve_text(text: str) -> ResolvedArbExec:
         return resolve(load_config(path))
 
 
-def _signal() -> ArbSignal:
-    """Build one two-leg fired signal mirroring the first config fixture pair.
+def _execution(target: str = "2", max_signal_age_ms: str = "1000") -> ResolvedExecution:
+    """Build validated execution settings for a direct planner call.
+
+    Args:
+        target: Cheapest-leg notional target in USDC.
+        max_signal_age_ms: Signal and leg age limit in milliseconds.
 
     Returns:
-        A signal priced at 0.10 and 0.80 on a fixed detection stamp.
+        The execution settings the planner reads.
     """
+    return ResolvedExecution(
+        leg_notional_target=Decimal(target), max_signal_age_ms=int(max_signal_age_ms)
+    )
+
+
+def _now_ms() -> int:
+    """Return the current epoch milliseconds for a freshness-passing fixture.
+
+    Returns:
+        The current local epoch milliseconds.
+    """
+    return time.time_ns() // 1_000_000
+
+
+def _signal(
+    *,
+    ts_ms: int | None = None,
+    prices: tuple[Decimal, ...] = _TARGET_PRICES,
+    sizes: tuple[Decimal, ...] = (Decimal("100"), Decimal("100")),
+    weight: Decimal = Decimal("1"),
+    legs: tuple[tuple[Venue, str], ...] = _PAIR2_LEGS,
+    pair_id: int = 2,
+    leg_age_ms: int = 0,
+) -> ArbSignal:
+    """Build one fired signal for a config fixture pair.
+
+    Args:
+        ts_ms: Detection stamp the pair-level freshness gate reads; defaults to
+            now, and a stamp left in the past makes that gate fail.
+        prices: Per-leg top asks, cheapest leg first in the sizing examples.
+        sizes: Per-leg top-of-book sizes the top-size gate reads.
+        weight: Weight given to every leg; only a unit weight is executable.
+        legs: Venue and venue-native id of each priced leg, in signal order.
+        pair_id: Id of the config fixture pair the signal prices.
+        leg_age_ms: Extra age stamped onto every leg's book arrival, so the
+            per-leg freshness gate can be exercised on an otherwise fresh signal.
+
+    Returns:
+        A signal priced at the given asks with a per-leg top-of-book size.
+    """
+    stamp_ms = _now_ms() if ts_ms is None else ts_ms
+    signal_legs = [
+        SignalLeg(
+            venue=venue,
+            asset_id=asset_id,
+            weight=weight,
+            price=price,
+            size=size,
+            timestamp_ms=stamp_ms,
+            received_ts_ms=stamp_ms - leg_age_ms,
+        )
+        for (venue, asset_id), price, size in zip(legs, prices, sizes, strict=True)
+    ]
     return ArbSignal(
-        pair_id=1,
+        pair_id=pair_id,
         condition="long",
         target=Decimal("1.0"),
-        cost=Decimal("0.90"),
+        cost=sum((leg.weight * leg.price for leg in signal_legs), Decimal(0)),
         edge=Decimal("0.01"),
-        size=Decimal("100"),
-        legs=[
-            SignalLeg(
-                venue="polymarket",
-                asset_id="1",
-                weight=Decimal("1"),
-                price=Decimal("0.10"),
-                size=Decimal("100"),
-                timestamp_ms=_SIGNAL_TS_MS,
-                received_ts_ms=_SIGNAL_TS_MS,
-            ),
-            SignalLeg(
-                venue="hyperliquid",
-                asset_id="#44650",
-                weight=Decimal("1"),
-                price=Decimal("0.80"),
-                size=Decimal("100"),
-                timestamp_ms=_SIGNAL_TS_MS,
-                received_ts_ms=_SIGNAL_TS_MS,
-            ),
-        ],
-        detected_ts_ms=_SIGNAL_TS_MS,
+        size=min(sizes),
+        legs=signal_legs,
+        detected_ts_ms=stamp_ms,
     )
 
 
@@ -225,6 +365,219 @@ async def _drain(yields: int = 5) -> None:
     """
     for _ in range(yields):
         await asyncio.sleep(0)
+
+
+def _result(
+    status: OrderStatus,
+    *,
+    oid: int | str | None = None,
+    filled_size: Decimal | None = None,
+    avg_price: Decimal | None = None,
+    error: str | None = None,
+    client_order_id: str | None = None,
+) -> OrderResult:
+    """Build one venue order result for a fake client to answer a leg with.
+
+    Args:
+        status: The venue's own per-order status.
+        oid: The venue's order id, spelled the way that venue spells it.
+        filled_size: The venue's own filled quantity.
+        avg_price: The venue's own average fill price.
+        error: The venue's rejection text.
+        client_order_id: The cloid the submission carried.
+
+    Returns:
+        The result the fake client returns for that leg.
+    """
+    return OrderResult(
+        status=status,
+        oid=oid,
+        filled_size=filled_size,
+        avg_price=avg_price,
+        error=error,
+        client_order_id=client_order_id,
+    )
+
+
+class _FakeExecutionClient(ExecutionClient):
+    """Stand in for a venue execution client: scripted outcomes, no transport.
+
+    Every placed order is recorded, so a test can assert that an attempt placed
+    exactly one order per leg and issued no cancel, retry or compensating order.
+    A scripted outcome that is an exception is raised instead of returned, which
+    is how an ambiguous transport failure reaches the service, and an optional
+    gate holds the submission open so a test can keep an attempt in flight.
+    """
+
+    def __init__(
+        self,
+        venue: Venue,
+        outcomes: Mapping[str, OrderResult | Exception],
+        gate: asyncio.Event | None = None,
+    ) -> None:
+        """Record every order and answer each one from the scripted outcome map.
+
+        Args:
+            venue: The venue this fake trades; every order it receives must
+                belong to it.
+            outcomes: Per-asset scripted answer; an exception is raised instead
+                of returned, and an unscripted asset fails the test.
+            gate: When set, ``place_order`` waits for it, holding the attempt in
+                flight until the test releases it.
+        """
+        self._venue = venue
+        self._outcomes = dict(outcomes)
+        self._gate = gate
+        self.orders: list[StandardOrder] = []
+        self.closed = False
+
+    async def place_order(self, order: StandardOrder) -> OrderResult:
+        """Record one order and answer with the venue result scripted for it.
+
+        Args:
+            order: The standardized order the execution service placed.
+
+        Returns:
+            The scripted result for the order's asset.
+
+        Raises:
+            Exception: The scripted failure for the order's asset, when the
+                outcome was scripted as an exception.
+        """
+        if order.venue != self._venue:
+            raise AssertionError(f"order for {order.venue} placed on the {self._venue} client")
+        self.orders.append(order)
+        if self._gate is not None:
+            await self._gate.wait()
+        outcome = self._outcomes.get(order.asset_id)
+        if outcome is None:
+            raise AssertionError(f"no scripted outcome for {order.venue} {order.asset_id}")
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
+        """Fail the test: the strategy must never cancel an order itself.
+
+        Args:
+            venue: Venue the order would live on.
+            asset_id: Instrument the order would be placed on.
+            oid: Order id the service would cancel.
+
+        Raises:
+            AssertionError: Always; an application-side cancel is forbidden.
+        """
+        raise AssertionError(f"arb_exec must not cancel {venue} {asset_id} oid={oid}")
+
+    async def aclose(self) -> None:
+        """Mark the fake closed, so a test can prove the service owns its clients."""
+        self.closed = True
+
+
+def _filled(
+    oid: int | str, price: Decimal, *, size: Decimal = Decimal("20"), cloid: str | None = None
+) -> OrderResult:
+    """Build a whole filled result for one leg of the pair-2 fixture.
+
+    Args:
+        oid: The venue's order id, as that venue spells it.
+        price: The leg's top ask the order was placed at.
+        size: The venue's own filled quantity.
+        cloid: The cloid the submission carried, where the venue supports one.
+
+    Returns:
+        A ``filled`` result for that leg.
+    """
+    return _result("filled", oid=oid, filled_size=size, avg_price=price, client_order_id=cloid)
+
+
+async def _one_report(
+    signal: ArbSignal, clients: Mapping[Venue, ExecutionClient] | None = None
+) -> ExecutionReport:
+    """Publish one signal through a fresh execution service and return its report.
+
+    Args:
+        signal: The signal to publish; it must be freshly stamped to pass the
+            planner's own freshness gate.
+        clients: Armed venue clients, or None for observation mode.
+
+    Returns:
+        The single report the service published for the synthetic signal.
+    """
+    bus = EventBus()
+    resolved = _resolve_text(_config_text())
+    service = ArbExecutionService(
+        bus, resolved.pairs, resolved.execution, resolved.polymarket_metadata, clients
+    )
+    reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+    task = asyncio.create_task(service.run(), name="ArbExecutionService")
+    try:
+        bus.publish(signal)
+        return await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await service.shutdown()
+
+
+@contextmanager
+def _captured_logs() -> Iterator[list[str]]:
+    """Collect loguru output of a command run, with the command's log setup disabled.
+
+    ``main`` calls ``setup_logging``, which removes every installed handler and
+    writes a file under ``logs/``; the command's own setup is replaced so the
+    collecting sink survives and no test run leaves a log file behind.
+
+    Yields:
+        The list every emitted log line is appended to.
+    """
+    lines: list[str] = []
+    with patch("script.arb_exec.__main__.setup_logging"):
+        handler_id = logger.add(lines.append)
+        try:
+            yield lines
+        finally:
+            logger.remove(handler_id)
+
+
+class _FakeTelegramApi:
+    """Stand in for ``httpx.AsyncClient.post`` so no test message leaves the process."""
+
+    def __init__(self, status_code: int = 200) -> None:
+        """Record every attempted send and answer with a fixed status.
+
+        Args:
+            status_code: Status the fake Bot API answers with; non-2xx makes
+                the real telegram sink drop the message as it would on an error.
+        """
+        self.status_code = status_code
+        self.texts: list[str] = []
+
+    async def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
+        """Record the message text of one ``sendMessage`` call.
+
+        Args:
+            url: Bot API endpoint; unused, the fake serves every endpoint.
+            json: Request body carrying ``chat_id`` and ``text``.
+
+        Returns:
+            A response with the configured status code.
+        """
+        self.texts.append(str(json["text"]))
+        return httpx.Response(self.status_code, json={"ok": self.status_code < 300})
+
+
+def _telegram_sink() -> None:
+    """Import the real telegram sink once, with placeholder credentials.
+
+    The sink's credentials module raises at import without credentials and
+    ``load_dotenv`` never overrides the environment, so a patched environment is
+    enough to cache the production sink for a test that never reaches the
+    network. Importing it again with real credentials is a no-op, so this stays
+    honest in a configured environment too.
+    """
+    with patch.dict("os.environ", _TELEGRAM_ENV):
+        importlib.import_module("src.sinks.telegram.service")
 
 
 class ArbExecConfigTests(unittest.TestCase):
@@ -411,46 +764,57 @@ legs = [
             finally:
                 await self._shutdown(services)
 
-    async def _one_report(self) -> ExecutionReport:
-        """Publish one signal through a fresh service and return the report it emits.
+    async def test_fired_signal_plans_one_equal_quantity_report(self) -> None:
+        """Report every fired signal as a planned report carrying the derived size."""
+        signal = _signal()
+        report = await _one_report(signal)
 
-        Returns:
-            The report published for the synthetic signal.
-        """
-        bus = EventBus()
-        service = ArbExecutionService(bus)
-        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
-        task = asyncio.create_task(service.run(), name="ArbExecutionService")
-        try:
-            bus.publish(_signal())
-            return await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
-            await service.shutdown()
-
-    async def test_fired_signal_produces_one_planned_report(self) -> None:
-        """Report every fired signal as a planned report with no derived size."""
-        report = await self._one_report()
-
-        self.assertEqual(report.pair_id, 1)
+        self.assertEqual(report.pair_id, 2)
         self.assertEqual(report.status, "planned")
-        self.assertEqual(report.detected_ts_ms, _SIGNAL_TS_MS)
+        self.assertEqual(report.detected_ts_ms, signal.detected_ts_ms)
         self.assertEqual(report.completed_ts_ms, report.started_ts_ms)
-        self.assertIsNone(report.requested_size)
-        self.assertIsNone(report.cheapest_leg_notional)
-        self.assertIsNone(report.total_notional)
+        self.assertIsNone(report.error)
+        self.assertEqual(report.requested_size, Decimal("20.00"))
+        self.assertEqual(report.cheapest_leg_notional, Decimal("2.0000"))
+        self.assertEqual(report.total_notional, Decimal("18.0000"))
         self.assertEqual([leg.price for leg in report.legs], [Decimal("0.10"), Decimal("0.80")])
         self.assertEqual([leg.status for leg in report.legs], ["planned", "planned"])
         self.assertEqual([leg.venue for leg in report.legs], ["polymarket", "hyperliquid"])
+        self.assertEqual(
+            [leg.requested_size for leg in report.legs],
+            [Decimal("20.00"), Decimal("20.00")],
+        )
+        self.assertEqual(
+            [leg.requested_notional for leg in report.legs],
+            [Decimal("2.0000"), Decimal("16.0000")],
+        )
+
+    async def test_refused_signal_publishes_a_skipped_report_with_no_quantity(self) -> None:
+        """Turn a gate rejection into one skipped report instead of a plan."""
+        report = await _one_report(_signal(ts_ms=_SIGNAL_TS_MS))
+
+        self.assertEqual(report.status, "skipped")
+        self.assertIsNotNone(report.error)
+        assert report.error is not None
+        self.assertIn("pair 2 signal is", report.error)
+        self.assertIn("1000ms limit", report.error)
+        self.assertIsNone(report.requested_size)
+        self.assertIsNone(report.cheapest_leg_notional)
+        self.assertIsNone(report.total_notional)
+        self.assertEqual([leg.requested_size for leg in report.legs], [None, None])
+        self.assertIsNone(report.legs[0].requested_notional)
+        self.assertEqual([leg.status for leg in report.legs], ["planned", "planned"])
 
     async def test_planned_report_lands_in_the_execution_report_dataset(self) -> None:
         """Prove the generic sink writes the nested report schema to its own dataset."""
         with TemporaryDirectory() as directory:
             out_dir = Path(directory)
             bus = EventBus()
+            resolved = _resolve_text(_config_text())
             sink = ParquetSink(bus, PARQUET_MODELS, out_dir=out_dir)
-            service = ArbExecutionService(bus)
+            service = ArbExecutionService(
+                bus, resolved.pairs, resolved.execution, resolved.polymarket_metadata
+            )
             reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
             tasks = [
                 asyncio.create_task(sink.run(), name="ParquetSink"),
@@ -471,18 +835,20 @@ legs = [
             frame = pl.read_parquet(files[0])
             self.assertEqual(frame.height, 1)
             row = frame.row(0, named=True)
-            self.assertEqual(row["pair_id"], 1)
+            self.assertEqual(row["pair_id"], 2)
             self.assertEqual(row["status"], "planned")
-            self.assertIsNone(row["requested_size"])
+            self.assertEqual(row["requested_size"], Decimal("20.000000"))
+            self.assertEqual(row["total_notional"], Decimal("18.000000"))
             self.assertEqual(len(row["legs"]), 2)
             self.assertEqual(row["legs"][0]["asset_id"], "1")
+            self.assertEqual(row["legs"][1]["requested_notional"], Decimal("16.000000"))
 
     def test_formatters_render_signal_and_report_detail(self) -> None:
         """Render both Telegram messages, including leg status and normalized oid text."""
         signal_text = format_signal(_signal())
         report_text = format_report(_report())
 
-        self.assertIn("ARB long pair 1 fired", signal_text)
+        self.assertIn("ARB long pair 2 fired", signal_text)
         self.assertIn("hyperliquid #44650: ask=0.80", signal_text)
         self.assertIn("EXEC pair 1 partial: size=20", report_text)
         self.assertIn("cheapest=2.00", report_text)
@@ -491,14 +857,1030 @@ legs = [
         self.assertIn("oid=0xabab", report_text)
         self.assertIn("HTTP 429", report_text)
 
-    async def test_planned_report_formatter_marks_unknown_quantities(self) -> None:
-        """Keep an observation-mode report readable with no size and no order ids."""
-        text = format_report(await self._one_report())
+    async def test_planned_report_formatter_marks_unknown_fill_numbers(self) -> None:
+        """Keep a planned report readable with no order ids and no fill numbers yet."""
+        text = format_report(await _one_report(_signal()))
 
-        self.assertIn("EXEC pair 1 planned: size=-", text)
-        self.assertIn("planned price=0.10", text)
+        self.assertIn("EXEC pair 2 planned: size=20", text)
+        self.assertIn("planned price=0.10 size=20 notional=2.00", text)
+        self.assertIn("filled=-@-", text)
         self.assertIn("oid=-", text)
         self.assertNotIn("error=", text)
+
+    async def test_skipped_report_formatter_shows_the_gate_message(self) -> None:
+        """Keep a refused signal's reason on its own Telegram message."""
+        text = format_report(await _one_report(_signal(ts_ms=_SIGNAL_TS_MS)))
+
+        self.assertIn("EXEC pair 2 skipped: size=-", text)
+        self.assertIn("error=", text)
+        self.assertIn("1000ms limit", text)
+
+
+class ArbExecAttemptTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the attempted path: per-leg venue outcomes and report-only failures."""
+
+    def _clients(
+        self, polymarket: OrderResult | Exception, hyperliquid: OrderResult | Exception
+    ) -> tuple[dict[Venue, ExecutionClient], _FakeExecutionClient, _FakeExecutionClient]:
+        """Arm the pair-2 fixture with one scripted client per venue.
+
+        Args:
+            polymarket: Scripted outcome for the Polymarket leg ``1``.
+            hyperliquid: Scripted outcome for the Hyperliquid leg ``#44650``.
+
+        Returns:
+            The client mapping to arm the service with, plus both fakes so a test
+            can assert what each one was asked to do.
+        """
+        pm = _FakeExecutionClient("polymarket", {"1": polymarket})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": hyperliquid})
+        return {"polymarket": pm, "hyperliquid": hl}, pm, hl
+
+    async def test_filled_attempt_reports_oid_fill_numbers_and_the_buy_ioc_order(self) -> None:
+        """Report a clean fill with each venue's own oid form, fills and cloid."""
+        clients, pm, hl = self._clients(
+            _filled("0xabc123", Decimal("0.10")), _filled(44651, Decimal("0.80"), cloid="0xcloid")
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "filled")
+        self.assertIsNone(report.error)
+        self.assertEqual(report.requested_size, Decimal("20"))
+        self.assertEqual(report.cheapest_leg_notional, Decimal("2.0000"))
+        self.assertEqual(report.total_notional, Decimal("18.0000"))
+        self.assertEqual([leg.status for leg in report.legs], ["filled", "filled"])
+        self.assertEqual([leg.oid_text for leg in report.legs], ["0xabc123", "44651"])
+        self.assertEqual([leg.filled_size for leg in report.legs], [Decimal("20"), Decimal("20")])
+        self.assertEqual([leg.avg_price for leg in report.legs], [Decimal("0.10"), Decimal("0.80")])
+        self.assertEqual([leg.client_order_id for leg in report.legs], [None, "0xcloid"])
+        self.assertEqual(
+            [leg.requested_notional for leg in report.legs],
+            [Decimal("2.0000"), Decimal("16.0000")],
+        )
+        self.assertLessEqual(report.started_ts_ms, report.completed_ts_ms)
+        for leg in report.legs:
+            assert leg.submitted_ts_ms is not None
+            assert leg.resolved_ts_ms is not None
+            self.assertLessEqual(leg.submitted_ts_ms, leg.resolved_ts_ms)
+            self.assertLessEqual(leg.submitted_ts_ms, report.completed_ts_ms)
+
+        self.assertEqual(len(pm.orders), 1)
+        self.assertEqual(len(hl.orders), 1)
+        for order, price in ((pm.orders[0], Decimal("0.10")), (hl.orders[0], Decimal("0.80"))):
+            self.assertEqual(order.direction, "buy")
+            self.assertEqual(order.order_type, "limit")
+            self.assertEqual(order.tif, "ioc")
+            self.assertEqual(order.size, Decimal("20"))
+            self.assertEqual(order.price, price)
+        self.assertTrue(pm.closed)
+        self.assertTrue(hl.closed)
+
+    async def test_rejected_leg_is_reported_without_any_compensating_order(self) -> None:
+        """Keep a one-leg fill visible as partial exposure and place nothing else."""
+        clients, pm, hl = self._clients(
+            _filled("0xabc123", Decimal("0.10")),
+            _result("error", error="Insufficient margin", client_order_id="0xcloid"),
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "partial")
+        self.assertEqual(report.error, "Insufficient margin")
+        self.assertEqual([leg.status for leg in report.legs], ["filled", "error"])
+        self.assertEqual(report.legs[1].error, "Insufficient margin")
+        self.assertEqual(report.legs[1].client_order_id, "0xcloid")
+        self.assertIsNone(report.legs[1].oid_text)
+        self.assertEqual(len(pm.orders), 1)
+        self.assertEqual(len(hl.orders), 1)
+
+    async def test_every_leg_rejected_reports_one_joined_pair_error(self) -> None:
+        """Report a dead attempt as an error carrying each venue's own rejection."""
+        clients, _pm, _hl = self._clients(
+            _result("error", error="not enough balance"),
+            _result("error", error="Insufficient margin"),
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "error")
+        self.assertEqual(report.error, "not enough balance; Insufficient margin")
+        self.assertEqual([leg.status for leg in report.legs], ["error", "error"])
+
+    async def test_ambiguous_submission_is_unknown_and_keeps_its_cloid(self) -> None:
+        """Report an unestablished submission as unknown, not as a rejection."""
+        clients, _pm, hl = self._clients(
+            _filled("0xabc123", Decimal("0.10")),
+            ExecutionError("exchange transport failure: read timeout", client_order_id="0xcloid"),
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "partial")
+        self.assertEqual([leg.status for leg in report.legs], ["filled", "unknown"])
+        self.assertEqual(report.legs[1].client_order_id, "0xcloid")
+        self.assertIsNotNone(report.legs[1].error)
+        assert report.legs[1].error is not None
+        self.assertIn("read timeout", report.legs[1].error)
+        self.assertEqual(len(hl.orders), 1)
+
+    async def test_ambiguous_submission_with_no_fill_reports_the_pair_unknown(self) -> None:
+        """Let an unestablished leg outrank a definite rejection while nothing filled."""
+        clients, _pm, _hl = self._clients(
+            _result("error", error="not enough balance"),
+            ExecutionError("exchange returned HTTP 500", client_order_id="0xcloid"),
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "unknown")
+        self.assertEqual([leg.status for leg in report.legs], ["error", "unknown"])
+
+    async def test_short_fill_is_reported_as_a_partial_leg(self) -> None:
+        """Keep a venue's short fill visible instead of rounding it up to a fill."""
+        clients, _pm, _hl = self._clients(
+            _filled("0xabc123", Decimal("0.10"), size=Decimal("5")),
+            _filled(44651, Decimal("0.80"), cloid="0xcloid"),
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "partial")
+        self.assertEqual([leg.status for leg in report.legs], ["partial", "filled"])
+        self.assertEqual(report.legs[0].filled_size, Decimal("5"))
+        self.assertEqual(report.legs[0].requested_size, Decimal("20"))
+        self.assertIsNone(report.error)
+
+    async def test_unresolved_venue_statuses_report_unknown_and_cancel_nothing(self) -> None:
+        """Surface a resting or pending answer to an immediate-or-cancel order."""
+        clients, _pm, _hl = self._clients(
+            _result("resting", oid="0xabc123"),
+            _result("pending", oid=44651, client_order_id="0xcloid"),
+        )
+        report = await _one_report(_signal(), clients)
+
+        self.assertEqual(report.status, "unknown")
+        self.assertIsNone(report.error)
+        self.assertEqual([leg.status for leg in report.legs], ["resting", "pending"])
+        self.assertEqual([leg.oid_text for leg in report.legs], ["0xabc123", "44651"])
+
+    async def test_leg_venue_without_a_client_is_skipped_before_any_order(self) -> None:
+        """Refuse to place half an arb when only one leg's venue is armed."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        report = await _one_report(_signal(), {"polymarket": pm})
+
+        self.assertEqual(report.status, "skipped")
+        assert report.error is not None
+        self.assertIn("no armed execution client for venue hyperliquid", report.error)
+        self.assertEqual(pm.orders, [])
+        self.assertTrue(pm.closed)
+
+    async def test_second_signal_for_an_in_flight_pair_is_skipped(self) -> None:
+        """Keep one attempt per pair: a signal arriving mid-attempt is reported, not stacked."""
+        gate = asyncio.Event()
+        pm = _FakeExecutionClient(
+            "polymarket", {"1": _filled("0xabc123", Decimal("0.10"))}, gate=gate
+        )
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {"#44650": _filled(44651, Decimal("0.80"), cloid="0xcloid")},
+            gate=gate,
+        )
+        bus = EventBus()
+        resolved = _resolve_text(_config_text())
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            {"polymarket": pm, "hyperliquid": hl},
+        )
+        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            bus.publish(_signal())
+            skipped = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(skipped.status, "skipped")
+            assert skipped.error is not None
+            self.assertIn("already has an execution in flight", skipped.error)
+            self.assertIsNone(skipped.requested_size)
+            gate.set()
+            report = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(report.status, "filled")
+        self.assertEqual(len(pm.orders), 1)
+        self.assertEqual(len(hl.orders), 1)
+
+    async def test_observation_mode_still_plans_without_touching_a_venue(self) -> None:
+        """Keep the unarmed composition planning: no client is required to report."""
+        report = await _one_report(_signal())
+
+        self.assertEqual(report.status, "planned")
+        self.assertEqual([leg.status for leg in report.legs], ["planned", "planned"])
+
+
+class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
+    """Prove one attempted report reaches its parquet dataset and the telegram sink."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Make the production telegram sink importable without a real bot token."""
+        _telegram_sink()
+
+    async def test_attempt_report_lands_in_parquet_and_telegram_with_normalized_oid(self) -> None:
+        """Record one partial attempt as a row and one message carrying its oid."""
+        api = _FakeTelegramApi()
+        pm = _FakeExecutionClient(
+            "polymarket", {"1": _filled("0xabc123", Decimal("0.10"), size=Decimal("5"))}
+        )
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {"#44650": _result("error", error="Insufficient margin", client_order_id="0xcloid")},
+        )
+        with TemporaryDirectory() as directory:
+            out_dir = Path(directory)
+            bus = EventBus()
+            resolved = _resolve_text(_config_text())
+            sink = ParquetSink(bus, PARQUET_MODELS, out_dir=out_dir)
+            telegram = entry._telegram(bus)
+            assert telegram is not None
+            service = ArbExecutionService(
+                bus,
+                resolved.pairs,
+                resolved.execution,
+                resolved.polymarket_metadata,
+                {"polymarket": pm, "hyperliquid": hl},
+            )
+            reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+            with patch.object(httpx.AsyncClient, "post", api.post):
+                tasks = [
+                    asyncio.create_task(sink.run(), name="ParquetSink"),
+                    asyncio.create_task(telegram.run(), name="TelegramService"),
+                    asyncio.create_task(service.run(), name="ArbExecutionService"),
+                ]
+                try:
+                    bus.publish(_signal())
+                    report = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+                    await _drain()
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    for composed in (service, telegram, sink):
+                        await composed.shutdown()
+
+            self.assertEqual(report.status, "partial")
+            files = sorted((out_dir / "execution_report").rglob("*.parquet"))
+            self.assertEqual(len(files), 1)
+            frame = pl.read_parquet(files[0])
+            self.assertEqual(frame.height, 1)
+            row = frame.row(0, named=True)
+            self.assertEqual(row["pair_id"], 2)
+            self.assertEqual(row["status"], "partial")
+            self.assertEqual(row["requested_size"], Decimal("20.000000"))
+            self.assertEqual(row["error"], "Insufficient margin")
+            self.assertEqual(
+                [(leg["status"], leg["oid_text"]) for leg in row["legs"]],
+                [("partial", "0xabc123"), ("error", None)],
+            )
+            self.assertEqual(row["legs"][0]["filled_size"], Decimal("5.000000"))
+
+            exec_messages = [text for text in api.texts if text.startswith("EXEC pair 2")]
+            self.assertEqual(len(exec_messages), 1)
+            message = exec_messages[0]
+            self.assertIn("EXEC pair 2 partial: size=20", message)
+            self.assertIn("partial price=0.10 size=20", message)
+            self.assertIn("oid=0xabc123", message)
+            self.assertIn("error price=0.80", message)
+            self.assertIn("oid=- error=Insufficient margin", message)
+            self.assertEqual(len(pm.orders), 1)
+            self.assertEqual(len(hl.orders), 1)
+
+
+class ArbExecPlannerTests(unittest.TestCase):
+    """Exercise the equal-quantity planner and every preflight gate it applies."""
+
+    def _plan(
+        self,
+        signal: ArbSignal,
+        *,
+        resolved: ResolvedArbExec | None = None,
+        execution: ResolvedExecution | None = None,
+        markets: Mapping[str, ResolvedPolymarketMarket] | None = None,
+    ) -> ExecutionPlan:
+        """Plan one signal against its config fixture pair.
+
+        Args:
+            signal: The fired signal to plan; its pair must exist in the config.
+            resolved: Validated config supplying the pair and the Polymarket
+                metadata; defaults to the complete cross-venue fixture.
+            execution: Execution settings; default to the fixture's $2 target
+                and 1000ms age limit.
+            markets: Polymarket metadata override, to price a leg whose asset the
+                config no longer pins; defaults to the fixture's own map.
+
+        Returns:
+            The plan for the signal.
+
+        Raises:
+            PreflightError: If any preflight gate refuses the signal, which is
+                what the gate tests assert on.
+        """
+        config = resolved if resolved is not None else _resolve_text(_config_text())
+        pair = next(pair for pair in config.pairs if pair.id == signal.pair_id)
+        return plan_signal(
+            signal,
+            pair,
+            execution if execution is not None else config.execution,
+            now_ms=_now_ms(),
+            markets=markets if markets is not None else config.polymarket_metadata,
+        )
+
+    def test_target_prices_plan_the_same_quantity_on_every_leg(self) -> None:
+        """Size 0.10 and 0.80 legs for a $2 cheapest-leg target as 20 and 18 USDC out."""
+        plan = self._plan(_signal(prices=_TARGET_PRICES))
+
+        self.assertEqual(plan.size, Decimal("20.00"))
+        self.assertEqual(plan.cheapest_leg_notional, Decimal("2.0000"))
+        self.assertEqual(plan.total_notional, Decimal("18.0000"))
+        self.assertEqual(
+            [(leg.venue, leg.asset_id, leg.size) for leg in plan.legs],
+            [
+                ("polymarket", "1", Decimal("20.00")),
+                ("hyperliquid", "#44650", Decimal("20.00")),
+            ],
+        )
+        self.assertEqual(
+            [leg.notional for leg in plan.legs], [Decimal("2.0000"), Decimal("16.0000")]
+        )
+
+    def test_quantity_rounds_up_onto_the_coarsest_venue_size_grid(self) -> None:
+        """Round the target-derived quantity up so every venue can place it whole."""
+        cross_venue = self._plan(_signal(prices=_DEEP_PRICES), execution=_execution("1"))
+        polymarket_only = self._plan(
+            _signal(pair_id=1, legs=_PM_PAIR_LEGS, prices=_DEEP_PRICES),
+            execution=_execution("1"),
+        )
+        hyperliquid_only = self._plan(
+            _signal(pair_id=1, legs=_HL_PAIR_LEGS, prices=_DEEP_PRICES),
+            resolved=_resolve_text(_HL_ONLY_CONFIG),
+            execution=_execution("1"),
+        )
+
+        self.assertLess(_RAW_QUANTITY, cross_venue.size)
+        self.assertEqual(polymarket_only.size, Decimal("33.34"))
+        self.assertEqual(cross_venue.size, Decimal("34"))
+        self.assertEqual(hyperliquid_only.size, Decimal("34"))
+
+    def test_top_size_below_the_derived_quantity_is_refused(self) -> None:
+        """Refuse a leg that cannot absorb the whole quantity at its own top ask."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(prices=_TARGET_PRICES, sizes=(Decimal("100"), Decimal("19.99"))))
+
+        self.assertIn("hyperliquid #44650 offers 19.99", str(raised.exception))
+        self.assertIn("less than the required 20", str(raised.exception))
+
+    def test_top_size_exactly_at_the_derived_quantity_is_accepted(self) -> None:
+        """Accept the boundary: a leg offering exactly the planned quantity is enough."""
+        plan = self._plan(
+            _signal(prices=_TARGET_PRICES, sizes=(Decimal("20.00"), Decimal("20.00")))
+        )
+
+        self.assertEqual(plan.size, Decimal("20.00"))
+
+    def test_quantity_above_max_size_is_refused_instead_of_capped(self) -> None:
+        """Report a target that outgrows the pair's cap rather than shrinking the order."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(
+                _signal(prices=_TARGET_PRICES),
+                resolved=_resolve_text(_config_text(max_size="5")),
+            )
+
+        self.assertIn("above its max_size 5", str(raised.exception))
+        self.assertIn("the order is not shrunk", str(raised.exception))
+
+    def test_stale_signal_is_refused(self) -> None:
+        """Refuse a signal detected longer ago than the configured age limit."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(ts_ms=_SIGNAL_TS_MS))
+
+        self.assertIn("pair 2 signal is", str(raised.exception))
+        self.assertIn("above the 1000ms limit", str(raised.exception))
+
+    def test_stale_leg_is_refused_on_an_otherwise_fresh_signal(self) -> None:
+        """Refuse a fresh signal whose one leg's book arrival is old."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(leg_age_ms=1500))
+
+        self.assertRegex(str(raised.exception), r"book is 150[01]ms old")
+        self.assertIn("above the 1000ms limit", str(raised.exception))
+
+    def test_non_unit_weight_is_refused(self) -> None:
+        """Refuse a weighted pair instead of treating it as an equal-quantity order."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(weight=Decimal("2")))
+
+        self.assertIn("has weight 2", str(raised.exception))
+        self.assertIn("unit weights only", str(raised.exception))
+
+    def test_target_below_the_confirmed_minimum_is_refused(self) -> None:
+        """Refuse a target under the operator-confirmed $1 venue minimum."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(prices=_TARGET_PRICES), execution=_execution("0.99"))
+
+        self.assertIn("below the confirmed 1 USDC minimum", str(raised.exception))
+
+    def test_polymarket_leg_without_fixed_metadata_is_refused(self) -> None:
+        """Refuse to size a Polymarket leg whose size grid the config does not pin."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(prices=_TARGET_PRICES), markets={})
+
+        self.assertIn("no fixed polymarket metadata for asset 1", str(raised.exception))
+
+    def test_signal_pricing_a_different_leg_set_is_refused(self) -> None:
+        """Refuse a signal whose legs do not match the pair the config declared."""
+        with self.assertRaises(PreflightError) as raised:
+            self._plan(_signal(pair_id=1))
+
+        self.assertIn(
+            "pair 1 leg polymarket 2 is not priced by the fired signal", str(raised.exception)
+        )
+
+
+_TEST_PK: Final[str] = "0x" + "11" * 32
+"""Throwaway signing key for the arm tests; no test ever reaches an exchange with it."""
+
+_TEST_EOA: Final[str] = Account.from_key(_TEST_PK).address
+"""Address of :data:`_TEST_PK`, used to prove the arm log never prints the key itself."""
+
+_TEST_WALLET: Final[str] = "0x2222222222222222222222222222222222222222"
+"""A wallet distinct from the throwaway EOA, so it classifies as a deposit wallet."""
+
+_ARM_ENV: Final[dict[str, str]] = {
+    **_TELEGRAM_ENV,
+    "POLYMARKET_PK": _TEST_PK,
+    "POLYMARKET_WALLET": _TEST_WALLET,
+    "POLYMARKET_API_KEY": "",
+    "POLYMARKET_API_SECRET": "",
+    "POLYMARKET_API_PASSPHRASE": "",
+    "DOSAI_PK": _TEST_PK,
+}
+"""Every secret an armed run reads, so ``load_dotenv`` and the OS env never supply one."""
+
+
+class _RunRecorder:
+    """Stand in for ``run_all``: record the composed services and return at once.
+
+    Composition is the part of an armed run the tests can inspect safely: the
+    real runner would start the venue feeds and, with armed clients, place
+    orders, so a test records the pipeline instead of running it. ``main`` owns
+    the event loop, so the recorded services are driven afterwards from a fresh
+    one, which is safe because no composed service was ever started in it.
+    """
+
+    def __init__(self) -> None:
+        """Start with an empty record of composed services."""
+        self.services: list[Service] = []
+
+    async def __call__(self, services: Sequence[Service]) -> None:
+        """Record the composed pipeline and return immediately.
+
+        Args:
+            services: The services the run would have started, in start order.
+        """
+        self.services = list(services)
+
+    def of(self, kind: type[Service]) -> Service:
+        """Return the one composed service of a type.
+
+        Args:
+            kind: The service class to look for.
+
+        Returns:
+            The composed service.
+
+        Raises:
+            AssertionError: If the pipeline does not hold exactly one of them.
+        """
+        found = [service for service in self.services if isinstance(service, kind)]
+        if len(found) != 1:
+            raise AssertionError(f"expected one {kind.__name__}, composed {self.services}")
+        return found[0]
+
+    def shutdown(self) -> None:
+        """Shut the recorded pipeline down in reverse order, as the runner does."""
+
+        async def drain() -> None:
+            for service in reversed(self.services):
+                await service.shutdown()
+
+        asyncio.run(drain())
+
+
+def _client_mock(assets: Sequence[str] = ()) -> MagicMock:
+    """Build a stand-in venue client whose awaited methods resolve cleanly.
+
+    Args:
+        assets: Asset ids the fixed-metadata preload should appear to have
+            cached, so the arm log can count them.
+
+    Returns:
+        A mock client: ``preload_metadata`` returns a cache of that size and
+        ``aclose`` is awaitable, so the execution service can own and close it.
+    """
+    client = MagicMock()
+    client.preload_metadata.return_value = dict.fromkeys(assets)
+    client.aclose = AsyncMock()
+    return client
+
+
+def _book(venue: Venue, asset_id: str, ask: Decimal, size: Decimal) -> Book:
+    """Build a standardized top-of-book snapshot for one instrument.
+
+    Args:
+        venue: Instrument's venue.
+        asset_id: Venue-native instrument id.
+        ask: Price of the top ask level.
+        size: Size offered at that level.
+
+    Returns:
+        A book with one ask level and no bids, stamped now.
+    """
+    stamp_ms = _now_ms()
+    return Book(
+        venue=venue,
+        asset_id=asset_id,
+        bids=[],
+        asks=[BookLevel(price=ask, size=size)],
+        timestamp_ms=stamp_ms,
+        conn_id="test",
+        seq_id=1,
+        received_ts_ms=stamp_ms,
+    )
+
+
+async def _detector_fires(recorder: _RunRecorder, books: Sequence[Book]) -> ArbSignal | None:
+    """Run only the composed detector and return the first signal it publishes.
+
+    Args:
+        recorder: Holds the pipeline composed by a recorded run.
+        books: Standardized books to publish, in order.
+
+    Returns:
+        The first fired signal, or None when the published books price no fire.
+    """
+    detector = recorder.of(ArbDetectService)
+    bus = detector.bus
+    signals: asyncio.Queue[ArbSignal] = bus.subscribe({ArbSignal})
+    task = asyncio.create_task(detector.run(), name="ArbDetectService")
+    try:
+        for book in books:
+            bus.publish(book)
+        await _drain()
+        if signals.empty():
+            return None
+        return await asyncio.wait_for(signals.get(), _EVENT_DRAIN_S)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+async def _single_report(recorder: _RunRecorder, signal: ArbSignal) -> ExecutionReport:
+    """Run only the composed execution service and return the one report it publishes.
+
+    Args:
+        recorder: Holds the pipeline composed by a recorded run.
+        signal: The signal to publish onto the pipeline's bus.
+
+    Returns:
+        The execution service's single report for that signal.
+    """
+    service = recorder.of(ArbExecutionService)
+    bus = service.bus
+    reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+    task = asyncio.create_task(service.run(), name="ArbExecutionService")
+    try:
+        bus.publish(signal)
+        return await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+class ArbExecArmTests(unittest.TestCase):
+    """Exercise the ``--arm`` preflight: nothing is armed until everything validates."""
+
+    def _config(self, directory: str, text: str | None = None) -> Path:
+        """Write a config fixture into a directory.
+
+        Args:
+            directory: Directory the config is written to.
+            text: TOML fixture text; defaults to the complete cross-venue fixture.
+
+        Returns:
+            The written config path.
+        """
+        path = Path(directory) / "config.toml"
+        path.write_text(_config_text() if text is None else text)
+        return path
+
+    def test_observation_never_constructs_an_authenticated_client(self) -> None:
+        """Never read a secret or build a venue client without the explicit arm flag."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            recorder = _RunRecorder()
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                _captured_logs() as lines,
+                patch.object(entry, "run_all", recorder),
+                patch.object(entry, "load_account") as pm_account,
+                patch.object(entry, "load_wallet") as pm_wallet,
+                patch.object(entry, "load_credentials") as pm_credentials,
+                patch.object(entry, "load_hl_account") as hl_account,
+                patch.object(entry, "PolymarketExecutionClient") as pm_client,
+                patch.object(entry, "HyperliquidExecutionClient") as hl_client,
+            ):
+                main([str(path), "--dry-run"])
+            recorder.shutdown()
+
+        for loader in (pm_account, pm_wallet, pm_credentials, hl_account):
+            loader.assert_not_called()
+        pm_client.assert_not_called()
+        hl_client.assert_not_called()
+        self.assertIn("observation mode (--dry-run)", "\n".join(lines))
+        self.assertIsInstance(recorder.of(ArbExecutionService), ArbExecutionService)
+
+    def test_arm_refuses_a_missing_private_key_before_building_a_client(self) -> None:
+        """Exit non-zero on an unset key, naming the env var, with nothing armed."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                _captured_logs() as lines,
+                patch.object(
+                    entry,
+                    "load_account",
+                    side_effect=RuntimeError("execution is unconfigured: set POLYMARKET_PK"),
+                ),
+                patch.object(entry, "PolymarketExecutionClient") as pm_client,
+                patch.object(entry, "run_all") as run_all,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm"])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("--arm refused before any order", "\n".join(lines))
+        self.assertIn("POLYMARKET_PK is unusable", "\n".join(lines))
+        pm_client.assert_not_called()
+        run_all.assert_not_called()
+
+    def test_arm_refuses_a_malformed_private_key(self) -> None:
+        """Exit non-zero on a key the signer rejects, naming the env var and the reason."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                _captured_logs() as lines,
+                patch.object(
+                    entry, "load_account", side_effect=ValueError("invalid private key bytes")
+                ),
+                patch.object(entry, "HyperliquidExecutionClient") as hl_client,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm", "--pair", "2"])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("POLYMARKET_PK is unusable: invalid private key bytes", "\n".join(lines))
+        hl_client.assert_not_called()
+
+    def test_arm_refuses_an_unconfigured_telegram_before_any_client(self) -> None:
+        """Exit non-zero on an unconfigured sink before a single client is built."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                _captured_logs() as lines,
+                patch.object(entry, "_telegram_available", return_value=False),
+                patch.object(entry, "PolymarketExecutionClient") as pm_client,
+                patch.object(entry, "HyperliquidExecutionClient") as hl_client,
+                patch.object(entry, "run_all") as run_all,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm"])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("--arm needs a working telegram sink", "\n".join(lines))
+        pm_client.assert_not_called()
+        hl_client.assert_not_called()
+        run_all.assert_not_called()
+
+    def test_arm_refuses_a_broken_fixed_metadata_map(self) -> None:
+        """Exit non-zero when the configured Polymarket metadata cannot be preloaded."""
+        broken = _client_mock()
+        broken.preload_metadata.side_effect = ExecutionError(
+            "missing fixed polymarket metadata for 1 asset(s): 2"
+        )
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient", return_value=broken),
+                patch.object(entry, "HyperliquidExecutionClient") as hl_client,
+                patch.object(entry, "run_all") as run_all,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm"])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("fixed polymarket metadata is unusable", "\n".join(lines))
+        self.assertIn("missing fixed polymarket metadata", "\n".join(lines))
+        hl_client.assert_not_called()
+        run_all.assert_not_called()
+
+    def test_arm_wires_both_clients_and_preloads_the_fixed_metadata(self) -> None:
+        """Arm one client per traded venue, preloading every configured asset entry."""
+        pm = _client_mock(("1", "2"))
+        hl = _client_mock()
+        recorder = _RunRecorder()
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient", return_value=pm) as pm_class,
+                patch.object(entry, "HyperliquidExecutionClient", return_value=hl) as hl_class,
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(path), "--arm"])
+            recorder.shutdown()
+
+        self.assertEqual(pm_class.call_args.args[0].address, _TEST_EOA)
+        self.assertEqual(pm_class.call_args.args[1], _TEST_WALLET)
+        self.assertEqual(hl_class.call_args.args[0].address, _TEST_EOA)
+        assets, entries = pm.preload_metadata.call_args.args
+        self.assertEqual(assets, ["1", "2"])
+        self.assertEqual(
+            entries,
+            [
+                FixedMetadata("1", Decimal("0.01"), True),
+                FixedMetadata("2", Decimal("0.001"), False),
+            ],
+        )
+        logged = "\n".join(lines)
+        self.assertIn("ARMED mainnet", logged)
+        self.assertIn("signature_type=3 (deposit wallet)", logged)
+        self.assertIn("fixed metadata preloaded for 2 asset(s)", logged)
+        self.assertIn("armed venue client(s): polymarket, hyperliquid", logged)
+        self.assertNotIn(_TEST_PK, logged)
+        self.assertIsInstance(recorder.of(ArbExecutionService), ArbExecutionService)
+
+    def test_arm_warns_when_the_wallet_is_the_signing_eoa(self) -> None:
+        """Say plainly which signature type an EOA wallet produces, and warn about it."""
+        env = {**_ARM_ENV, "POLYMARKET_WALLET": _TEST_EOA}
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            recorder = _RunRecorder()
+            with (
+                patch.dict("os.environ", env),
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient", return_value=_client_mock()),
+                patch.object(entry, "HyperliquidExecutionClient", return_value=_client_mock()),
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(path), "--arm"])
+            recorder.shutdown()
+
+        logged = "\n".join(lines)
+        self.assertIn("signature_type=0 (EOA wallet)", logged)
+        self.assertIn("deposit-wallet account rejects every such order", logged)
+
+    def test_arm_builds_a_client_only_for_a_venue_the_pair_trades(self) -> None:
+        """Leave a venue unarmed when no selected pair trades it, reading no key either."""
+        with TemporaryDirectory() as directory:
+            recorder = _RunRecorder()
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                patch.object(
+                    entry, "PolymarketExecutionClient", return_value=_client_mock(("1", "2"))
+                ) as pm_class,
+                patch.object(entry, "HyperliquidExecutionClient") as hl_class,
+                patch.object(entry, "load_hl_account") as hl_account,
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(self._config(directory)), "--arm", "--pair", "1"])
+            recorder.shutdown()
+            self.assertTrue(pm_class.called)
+            hl_class.assert_not_called()
+            hl_account.assert_not_called()
+
+            recorder = _RunRecorder()
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                patch.object(entry, "PolymarketExecutionClient") as pm_class,
+                patch.object(entry, "load_wallet") as pm_wallet,
+                patch.object(
+                    entry, "HyperliquidExecutionClient", return_value=_client_mock()
+                ) as hl_class,
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(self._config(directory, _HL_ONLY_CONFIG)), "--arm"])
+            recorder.shutdown()
+            self.assertTrue(hl_class.called)
+            pm_class.assert_not_called()
+            pm_wallet.assert_not_called()
+
+    def test_unknown_pair_is_rejected_before_anything_is_armed(self) -> None:
+        """Exit non-zero for an unconfigured pair id, listing the ids that exist."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient") as pm_client,
+                patch.object(entry, "run_all") as run_all,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm", "--pair", "99"])
+        self.assertEqual(raised.exception.code, 1)
+        self.assertIn("pair 99 is not configured", "\n".join(lines))
+        self.assertIn("1, 2, 3", "\n".join(lines))
+        pm_client.assert_not_called()
+        run_all.assert_not_called()
+
+    def test_pair_filter_narrows_the_detector_to_the_selected_pair(self) -> None:
+        """Fire only the selected pair: books that price an unselected pair stay silent."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            recorder = _RunRecorder()
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                patch.object(entry, "PolymarketExecutionClient", return_value=_client_mock()),
+                patch.object(entry, "HyperliquidExecutionClient", return_value=_client_mock()),
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(path), "--arm", "--pair", "2"])
+            recorder.shutdown()
+
+            unselected = asyncio.run(
+                _detector_fires(
+                    recorder,
+                    [
+                        _book("polymarket", "1", Decimal("0.10"), Decimal("100")),
+                        _book("polymarket", "2", Decimal("0.80"), Decimal("100")),
+                    ],
+                )
+            )
+            self.assertIsNone(unselected, "the unselected pair 1 must not fire")
+            fired = asyncio.run(
+                _detector_fires(
+                    recorder, [_book("hyperliquid", "#44650", Decimal("0.80"), Decimal("100"))]
+                )
+            )
+        self.assertIsNotNone(fired)
+        assert fired is not None
+        self.assertEqual(fired.pair_id, 2)
+
+    def test_pair_filter_narrows_the_execution_service_to_the_selected_pair(self) -> None:
+        """Refuse a fired signal for a pair this run was not armed to execute."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            recorder = _RunRecorder()
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                patch.object(entry, "PolymarketExecutionClient", return_value=_client_mock()),
+                patch.object(entry, "HyperliquidExecutionClient", return_value=_client_mock()),
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(path), "--arm", "--pair", "2"])
+            recorder.shutdown()
+            report = asyncio.run(_single_report(recorder, _signal(pair_id=1, legs=_PM_PAIR_LEGS)))
+
+        self.assertEqual(report.status, "skipped")
+        self.assertIsNotNone(report.error)
+        assert report.error is not None
+        self.assertIn("pair 1 fired but is not configured for execution", report.error)
+        self.assertIsNone(report.requested_size)
+
+    def test_arm_cannot_be_combined_with_a_dry_run_flag(self) -> None:
+        """Keep the live gate unambiguous: --arm is live, --dry-run and --test-alert are not."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            for argv in ([str(path), "--arm", "--dry-run"], [str(path), "--arm", "--test-alert"]):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                    main(argv)
+                self.assertEqual(raised.exception.code, 2)
+
+
+class ArbExecSelfTestTests(unittest.TestCase):
+    """Exercise the no-connection ``--test-alert`` self-test end to end."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        """Make the production telegram sink importable without a real bot token."""
+        _telegram_sink()
+
+    def _config(self, directory: str) -> Path:
+        """Write the complete cross-venue fixture into a directory.
+
+        Args:
+            directory: Directory the config is written to.
+
+        Returns:
+            The written config path.
+        """
+        path = Path(directory) / "config.toml"
+        path.write_text(_config_text())
+        return path
+
+    def test_test_alert_without_dry_run_is_rejected(self) -> None:
+        """Keep the self-test gated behind the explicit observation flag."""
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
+                main([str(path), "--test-alert"])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_test_alert_validates_the_config_before_anything_else(self) -> None:
+        """Reject the asset-only seed before any sink, message or row exists."""
+        with (
+            _captured_logs() as lines,
+            self.assertRaises(SystemExit) as raised,
+            patch.object(entry, "_self_test") as self_test,
+        ):
+            main(["script/arb/arm_v_lat.toml", "--dry-run", "--test-alert"])
+        self.assertEqual(raised.exception.code, 1)
+        self_test.assert_not_called()
+        self.assertIn("incomplete arb_exec config", "\n".join(lines))
+
+    def test_self_test_confirms_two_messages_and_writes_two_rows(self) -> None:
+        """Publish one synthetic signal, get its planned report, confirm both messages."""
+        api = _FakeTelegramApi()
+        with TemporaryDirectory() as directory:
+            out_dir = Path(directory)
+            with ExitStack() as stack:
+                for name in _VENUE_SERVICES:
+                    stack.enter_context(patch.object(entry, name))
+                stack.enter_context(patch.object(httpx.AsyncClient, "post", api.post))
+                with _captured_logs() as lines:
+                    _self_test(_resolve_text(_config_text()), DEFAULT_FLUSH_ROWS, out_dir)
+                for name in _VENUE_SERVICES:
+                    getattr(entry, name).assert_not_called()
+
+            self.assertEqual(len(api.texts), 2)
+            signal_text, report_text = api.texts
+            for text in api.texts:
+                self.assertTrue(text.startswith(_TEST_BANNER))
+            self.assertIn(_SIGNAL_FRAGMENT, signal_text)
+            self.assertIn("ARB long pair 1 fired", signal_text)
+            self.assertIn(_REPORT_FRAGMENT, report_text)
+            self.assertIn("EXEC pair 1 planned: size=20.00", report_text)
+            self.assertIn("total=18.0000", report_text)
+            self.assertEqual(len(set(api.texts)), 2)
+
+            logged = "\n".join(lines)
+            self.assertEqual(logged.count(f"telegram sent: {_TEST_BANNER}"), 2)
+            self.assertIn("--test-alert ok", logged)
+
+            self.assertEqual(
+                {path.name for path in out_dir.iterdir()}, {"arb_signal", "execution_report"}
+            )
+            frames: dict[str, pl.DataFrame] = {}
+            for dataset in ("arb_signal", "execution_report"):
+                files = sorted((out_dir / dataset).rglob("*.parquet"))
+                self.assertEqual(len(files), 1, dataset)
+                frames[dataset] = pl.read_parquet(files[0])
+                self.assertEqual(frames[dataset].height, 1, dataset)
+            report_row = frames["execution_report"].row(0, named=True)
+            self.assertEqual(report_row["status"], "planned")
+            self.assertEqual(report_row["pair_id"], 1)
+            self.assertEqual(report_row["requested_size"], Decimal("20.000000"))
+            self.assertEqual(report_row["total_notional"], Decimal("18.000000"))
+            self.assertEqual(len(report_row["legs"]), 2)
+
+    def test_self_test_fails_when_a_message_is_not_confirmed(self) -> None:
+        """Exit non-zero when the sink drops a test message, writing the row anyway."""
+        api = _FakeTelegramApi(status_code=500)
+        with TemporaryDirectory() as directory:
+            out_dir = Path(directory)
+            with (
+                patch.object(httpx.AsyncClient, "post", api.post),
+                patch.object(entry, "_TEST_ALERT_TIMEOUT_S", 0.2),
+                _captured_logs() as lines,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                _self_test(_resolve_text(_config_text()), DEFAULT_FLUSH_ROWS, out_dir)
+            self.assertEqual(raised.exception.code, 1)
+            self.assertEqual(len(api.texts), 2)
+            self.assertIn(
+                "--test-alert failed: 2 of 2 test message(s) not confirmed", "\n".join(lines)
+            )
+            self.assertTrue(sorted((out_dir / "execution_report").rglob("*.parquet")))
+
+    def test_self_test_without_telegram_credentials_exits_one(self) -> None:
+        """Exit non-zero with a clear message and write nothing when telegram is unconfigured."""
+        with TemporaryDirectory() as directory:
+            out_dir = Path(directory)
+            with (
+                patch.object(entry, "_telegram", return_value=None),
+                _captured_logs() as lines,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                _self_test(_resolve_text(_config_text()), DEFAULT_FLUSH_ROWS, out_dir)
+            self.assertEqual(raised.exception.code, 1)
+            self.assertIn("--test-alert needs a working telegram sink", "\n".join(lines))
+            self.assertEqual(list(out_dir.iterdir()), [])
 
 
 if __name__ == "__main__":

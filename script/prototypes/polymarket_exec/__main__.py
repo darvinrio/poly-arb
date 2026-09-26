@@ -94,7 +94,7 @@ USAGE = (
     " [--token <id>] [--conditional] [--timeout <s>]\n"
     "       uv run python -m script.prototypes.polymarket_exec place"
     " --asset <token> --direction buy|sell --size <n> --price <px>"
-    " [--tick <tick>] [--neg-risk|--no-neg-risk] [--tif gtc|alo]"
+    " [--tick <tick>] [--neg-risk|--no-neg-risk] [--tif gtc|ioc|alo]"
     " [--timeout <s>] [--dry-run]\n"
     "       uv run python -m script.prototypes.polymarket_exec cancel"
     " --oid 0x... [--timeout <s>] [--dry-run]\n"
@@ -509,7 +509,7 @@ def main(argv: list[str]) -> None:
         "--tif",
         choices=["gtc", "ioc", "alo"],
         default="gtc",
-        help="Time-in-force: gtc, or alo for post-only GTC (ioc is rejected; no PM mapping)",
+        help="Time-in-force: gtc, ioc for fill-or-kill FAK, or alo for post-only GTC",
     )
     place.add_argument(
         "--timeout",
