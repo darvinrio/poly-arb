@@ -219,6 +219,23 @@ legs = [
 """
 
 
+def _seed_text() -> str:
+    """Build the operator's asset-only seed: instruments, no execution data.
+
+    The real seeds are operator-owned and change as new matches are added, so the
+    fixture carries the shape rather than the file: subscribed instruments, no
+    ``[[pairs]]`` and no ``[[polymarket.markets]]``.
+    """
+    assets = [str(index) for index in range(1, 7)]
+    return f"""
+[polymarket]
+assets = [{", ".join(f'"{asset}"' for asset in assets)}]
+
+[hyperliquid]
+coins = ["44650", "44651", "44660", "44661", "44670", "44671"]
+"""
+
+
 def _resolve_text(text: str) -> ResolvedArbExec:
     """Decode and resolve a TOML fixture in a temporary directory.
 
@@ -585,7 +602,10 @@ class ArbExecConfigTests(unittest.TestCase):
 
     def test_seed_is_readable_but_incomplete(self) -> None:
         """Keep the operator asset-only seed explicit about missing execution data."""
-        config = load_config(Path("script/arb/arm_v_lat.toml"))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.toml"
+            path.write_text(_seed_text())
+            config = load_config(path)
 
         polymarket = config.polymarket
         self.assertIsNotNone(polymarket)
@@ -1794,12 +1814,15 @@ class ArbExecSelfTestTests(unittest.TestCase):
 
     def test_test_alert_validates_the_config_before_anything_else(self) -> None:
         """Reject the asset-only seed before any sink, message or row exists."""
-        with (
-            _captured_logs() as lines,
-            self.assertRaises(SystemExit) as raised,
-            patch.object(entry, "_self_test") as self_test,
-        ):
-            main(["script/arb/arm_v_lat.toml", "--dry-run", "--test-alert"])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "seed.toml"
+            path.write_text(_seed_text())
+            with (
+                _captured_logs() as lines,
+                self.assertRaises(SystemExit) as raised,
+                patch.object(entry, "_self_test") as self_test,
+            ):
+                main([str(path), "--dry-run", "--test-alert"])
         self.assertEqual(raised.exception.code, 1)
         self_test.assert_not_called()
         self.assertIn("incomplete arb_exec config", "\n".join(lines))
