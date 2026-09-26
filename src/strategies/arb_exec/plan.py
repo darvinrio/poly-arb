@@ -18,7 +18,10 @@ no order is built for it.
 The per-venue $1 minimum is satisfied structurally rather than by a second check:
 every leg's ask is at least the cheapest leg's ask, so every leg's notional is at
 least the target, and rounding the quantity up only grows it. The Hyperliquid
-client still enforces its own minimum locally and reports a rejection.
+client still enforces its own minimum locally and reports a rejection. Rounding
+up is not a free choice: it can overspend the target by a whole step and can push
+the quantity past ``max_size``. That trade-off is recorded, with measured
+examples, as a known execution risk in spec/012-arb-execution-demo.md.
 """
 
 from collections.abc import Mapping, Sequence
@@ -157,9 +160,22 @@ def _common_size_step(
 def _ceil_to_step(value: Decimal, step: Decimal) -> Decimal:
     """Round a derived quantity up onto a venue's size grid.
 
-    Rounding up, never down: a venue that floors an off-grid size would
-    otherwise fill less than the other legs and quietly break the equal-quantity
-    contract of the pair.
+    The coarsest step fixes *which* grid the quantity must land on; rounding up
+    fixes which side of it. Only rounding up keeps the planned cheapest-leg
+    notional at or above the operator's target and therefore at or above the
+    per-venue $1 minimum. Flooring a fractional remainder instead plans an order
+    the venue rejects locally before it is sent, and a raw quantity below one
+    step floors to zero, which passes every gate and orders nothing.
+
+    The quantization happens once, here, so every leg is sized from the same
+    already-grid-valid value and the equal-quantity contract does not depend on
+    how any venue treats an off-grid size.
+
+    The cost of rounding up is deliberate and bounded by one step: the plan may
+    overspend the target by up to a step of notional, and may push the quantity
+    above the pair's ``max_size``, which is reported as a skip rather than
+    shrunk. The measured worst case is a near-2x overspend; see
+    spec/012-arb-execution-demo.md.
 
     Args:
         value: Raw quantity derived from the notional target.
