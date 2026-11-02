@@ -28,7 +28,11 @@ opens no venue websocket, no execution endpoint and no private key.
 execution client per venue the eligible pairs trade — the keys, the Deposit
 Wallet and the optional L2 credentials come from the existing environment
 pattern — and the execution service then submits each planned leg as a buy
-IOC/FAK order instead of only planning it. Everything that can be checked
+IOC/FAK order instead of only planning it. Before the loop starts it seeds the
+balance ledger from every armed venue's own account-level USDC answer and
+refuses the run — before any order can exist — when a venue's balance cannot
+be read, because a venue the run cannot read is a venue it cannot budget.
+Everything else that can be checked
 offline is checked before the loop starts and the process exits non-zero
 without arming anything: an unknown ``--pair`` id, an unconfigured telegram sink
 (required here, optional in observation), a missing or malformed private key or
@@ -66,7 +70,7 @@ from src.common.logs import setup_logging
 from src.common.models import Book, Venue
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
-from src.execution.client import ExecutionClient, ExecutionError
+from src.execution.client import BalanceQuery, ExecutionClient, ExecutionError
 from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ModelSpec, ParquetSink
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
@@ -174,9 +178,10 @@ PARQUET_MODELS: Final[tuple[ModelSpec, ...]] = (
 class ArmError(Exception):
     """Raised when an armed run cannot start, so no order is ever built or sent.
 
-    Covers the whole pre-arm preflight: an unknown ``--pair`` id, an unconfigured
-    telegram sink, a missing or malformed secret, a partially configured L2
-    credential triple and an incomplete or unsupported fixed metadata map.
+    Covers the whole pre-arm preflight: an unknown ``--pair`` id, an
+    unconfigured telegram sink, a missing or malformed secret, a partially
+    configured L2 credential triple, an incomplete or unsupported fixed
+    metadata map, and a venue whose USDC balance could not be seeded.
     """
 
 
@@ -577,6 +582,68 @@ def _arm_clients(
     return clients
 
 
+async def _seed_balances(clients: Mapping[Venue, ExecutionClient]) -> dict[Venue, Decimal]:
+    """Fetch every armed venue's account-level USDC balance, failing closed.
+
+    Each armed venue is read once, before the run starts, and its answer is
+    logged — the ledger the balance gate spends against starts from the
+    venue's own number, never from a guess. A venue whose client cannot report
+    a balance, or whose balance read fails, refuses the run: an armed run that
+    cannot see what a venue can cover must not send that venue an order.
+
+    Args:
+        clients: The armed venue clients, keyed by venue.
+
+    Returns:
+        The per-venue USDC balances the execution ledger starts from, in armed
+        venue order.
+
+    Raises:
+        ArmError: If an armed client cannot report a balance, or the venue's
+            balance read fails for any reason.
+    """
+    balances: dict[Venue, Decimal] = {}
+    for venue, client in clients.items():
+        if not isinstance(client, BalanceQuery):
+            raise ArmError(
+                f"{venue} execution client cannot report a balance:"
+                " an armed run refuses to trade a venue it cannot read"
+            )
+        try:
+            balance = await client.available_balance()
+        except Exception as exc:
+            raise ArmError(f"{venue} balance seed failed: {exc}") from None
+        balances[venue] = balance
+        logger.info("armed {}: seeded USDC balance {}", venue, balance)
+    return balances
+
+
+async def _arm_seeded_run(
+    resolved: ResolvedArbExec,
+    pairs: Sequence[ResolvedPair],
+    flush_rows: int,
+    clients: Mapping[Venue, ExecutionClient],
+) -> None:
+    """Seed the balance ledger from every armed venue, then run the armed loop.
+
+    The seed happens inside the same event loop that runs the pipeline, before
+    any service starts, so no signal can be attempted against an unseeded
+    ledger and no transport is carried across event loops.
+
+    Args:
+        resolved: Validated arb-execution configuration.
+        pairs: The eligible pairs, already filtered by ``--pair``.
+        flush_rows: Rows per parquet partition before rotation.
+        clients: The armed venue clients, keyed by venue.
+
+    Raises:
+        ArmError: If any venue's balance cannot be seeded.
+    """
+    balances = await _seed_balances(clients)
+    services = _wire(resolved, flush_rows, pairs=pairs, clients=clients, balances=balances)
+    await run_all(services)
+
+
 def _log_arm(
     resolved: ResolvedArbExec,
     pairs: Sequence[ResolvedPair],
@@ -626,9 +693,9 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
     """Validate every live precondition, then run the mainnet loop with real clients.
 
     Nothing is armed and no order is built until the pair selection, the
-    telegram sink, both venues' secrets, the account/wallet type and the fixed
-    Polymarket metadata have all been accepted; the first failure exits 1 with
-    the reason.
+    telegram sink, both venues' secrets, the account/wallet type, the fixed
+    Polymarket metadata and every venue's balance seed have all been accepted;
+    the first failure exits 1 with the reason.
 
     Args:
         resolved: Validated arb-execution configuration.
@@ -648,10 +715,12 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
         logger.error("--arm refused before any order: {}", exc)
         raise SystemExit(1) from None
     _log_arm(resolved, pairs, clients)
-    services = _wire(resolved, flush_rows, pairs=pairs, clients=clients)
     try:
         ensure_sigint()
-        asyncio.run(run_all(services))
+        asyncio.run(_arm_seeded_run(resolved, pairs, flush_rows, clients))
+    except ArmError as exc:
+        logger.error("--arm refused before any order: {}", exc)
+        raise SystemExit(1) from None
     except KeyboardInterrupt:
         logger.info("stopped by user")
 
@@ -744,20 +813,23 @@ def _execution_service(
     *,
     pairs: Sequence[ResolvedPair] | None = None,
     clients: Mapping[Venue, ExecutionClient] | None = None,
+    balances: Mapping[Venue, Decimal] | None = None,
 ) -> ArbExecutionService:
     """Compose the execution service with the planner's validated inputs.
 
     Args:
         bus: Event bus the service subscribes to and publishes on.
-        resolved: Validated arb-execution config; supplies the notional target and
-            signal-age limit, and the fixed Polymarket metadata that gives a
-            Polymarket leg its size grid.
+        resolved: Validated arb-execution config; supplies the notional target,
+            signal-age limit, balance-refresh interval and the fixed Polymarket
+            metadata that gives a Polymarket leg its size grid.
         pairs: The pairs this run may execute, in config order; ``None`` uses
             every configured pair. The same selection is given to the detector,
             so a ``--pair``-filtered run can never fire an unselected pair.
         clients: Armed venue clients, or ``None`` for observation mode, where a
             fired signal is only planned and no order is built. The service owns
             and closes whatever it is given.
+        balances: The per-venue USDC balances the armed ledger starts from,
+            seeded by :func:`_seed_balances`; ``None`` trades ungated.
 
     Returns:
         The execution service, reading no secret beyond what the caller loaded.
@@ -768,6 +840,7 @@ def _execution_service(
         resolved.execution,
         resolved.polymarket_metadata,
         clients,
+        balances,
     )
 
 
@@ -838,6 +911,7 @@ def _wire(
     *,
     pairs: Sequence[ResolvedPair] | None = None,
     clients: Mapping[Venue, ExecutionClient] | None = None,
+    balances: Mapping[Venue, Decimal] | None = None,
 ) -> list[Service]:
     """Compose the pipeline: one bus, the sinks, the strategies and the venues.
 
@@ -845,7 +919,8 @@ def _wire(
     config opens no Hyperliquid connection. Without ``clients`` — observation
     mode, the default — no venue execution client exists, so the run touches no
     private key, no credential and no order endpoint. With them, the execution
-    service owns the armed clients and closes them during shutdown.
+    service owns the armed clients and closes them during shutdown, and
+    ``balances`` seeds its gate ledger.
 
     Args:
         resolved: Validated arb-execution inputs; each venue section present
@@ -857,6 +932,8 @@ def _wire(
             ``None`` uses every configured pair.
         clients: Armed venue clients for the execution service, or ``None`` for
             observation mode.
+        balances: Per-venue USDC seed for the armed balance gate; ``None``
+            leaves the gate idle.
 
     Returns:
         The services in start order; ``run_all`` shuts them down in reverse.
@@ -868,7 +945,9 @@ def _wire(
     if telegram is not None:
         services.append(telegram)
     services.append(ArbDetectService(bus, resolved.pairs if pairs is None else pairs))
-    services.append(_execution_service(bus, resolved, pairs=pairs, clients=clients))
+    services.append(
+        _execution_service(bus, resolved, pairs=pairs, clients=clients, balances=balances)
+    )
     if resolved.polymarket_assets:
         services.append(ClobBookService(list(resolved.polymarket_assets), bus))
         services.append(ClobMarketFeed(resolved.polymarket_assets, bus))
@@ -924,7 +1003,8 @@ def main(argv: Sequence[str]) -> None:
         action="store_true",
         help="Live mainnet mode: build real Polymarket and Hyperliquid clients and submit"
         " every planned leg as a buy IOC/FAK order; requires every secret, the fixed"
-        " Polymarket metadata and a working telegram sink, all checked before any order",
+        " Polymarket metadata, a readable USDC balance per armed venue and a working"
+        " telegram sink, all checked before any order",
     )
     parser.add_argument(
         "--pair",

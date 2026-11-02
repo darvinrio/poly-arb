@@ -12,7 +12,7 @@ by :class:`BalanceQuery` for venues that expose a readable trading balance.
 """
 
 from decimal import Decimal
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from src.execution.models import CancelResult, ExecutionVenue, OrderResult, StandardOrder
 
@@ -118,12 +118,14 @@ class CloidCancellable(Protocol):
         ...
 
 
+@runtime_checkable
 class BalanceQuery(Protocol):
     """Optional seam for venues that expose an account-level trading balance.
 
     Declared separately from :class:`ExecutionClient` because not every venue
     offers a readable USDC balance, and callers — the armed-run balance gate —
-    must probe for the capability instead of assuming it. A returned value is
+    must probe for the capability instead of assuming it; the protocol is
+    runtime-checkable so ``isinstance`` is that probe. A returned value is
     the venue's own account-level USDC number unencumbered for trading; no
     per-asset or margin arithmetic belongs behind this seam.
     """
