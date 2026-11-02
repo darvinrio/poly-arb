@@ -15,6 +15,11 @@ credentials once, on first authenticated use. Exactly one POST is issued per
 call and nothing is ever retried: an allowance or transport failure surfaces as
 an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
 limit-only (GTC, or ALO as GTC + post-only), mainnet only.
+
+The same transport serves the signed L2 ``/balance-allowance`` read, where
+:meth:`PolymarketExecutionClient.available_balance` returns the Deposit
+Wallet's USDC balance for the optional
+:class:`~src.execution.client.BalanceQuery` capability.
 """
 
 import asyncio
@@ -38,12 +43,14 @@ from src.execution.models import (
     TimeInForce,
 )
 from src.venues.polymarket.auth import (
+    BALANCE_ALLOWANCE_PATH,
     CLOB_BASE_URL,
     DEFAULT_TIMEOUT_S,
     ApiKeyCreds,
     PolymarketAuth,
     authenticated_request,
     create_or_derive_api_key,
+    parse_balance_allowance,
 )
 from src.venues.polymarket.signing import (
     BYTES32_ZERO,
@@ -71,6 +78,9 @@ ORDER_PATH: Final = "/order"
 
 BOOK_PATH: Final = "/book"
 """Public endpoint returning an asset's tick size, neg-risk flag and book."""
+
+COLLATERAL_ASSET_TYPE: Final = "COLLATERAL"
+"""``/balance-allowance`` asset type naming the account's USDC collateral."""
 
 GTC_EXPIRATION: Final = 0
 """Expiration sent for GTC orders; the exchange treats ``0`` as no expiry."""
@@ -364,6 +374,35 @@ def parse_market_metadata(body: object) -> MarketMetadata:
     return MarketMetadata(tick_size=tick_size, neg_risk=neg_risk)
 
 
+def parse_collateral_balance(body: object) -> Decimal:
+    """Parse the account-level USDC balance from a COLLATERAL balance-allowance body.
+
+    The parsed value is the account-level USDC unencumbered for trading: the
+    venue's own answer to "how much can this wallet still spend", read from the
+    wallet the signed orders spend from (the Deposit Wallet, wallet type 3).
+    The CLOB reports the balance in USDC base units, so it is scaled down by
+    USDC's 6 decimals into the value a balance gate compares against. Parsing
+    fails closed — a body without a well-formed balance, or a negative one, is
+    rejected rather than defaulted, because a defaulted balance is a guess the
+    gate would spend against.
+
+    Args:
+        body: Decoded ``GET /balance-allowance`` response body for
+            ``asset_type`` ``COLLATERAL``; allowances in the body are ignored.
+
+    Returns:
+        The balance in USDC as an exact finite Decimal.
+
+    Raises:
+        ExecutionError: If the body is not the expected balance/allowances
+            object or its balance is negative.
+    """
+    balance = parse_balance_allowance(body).balance
+    if balance < 0:
+        raise ExecutionError(f"negative COLLATERAL balance in balance-allowance: {balance}")
+    return Decimal(balance).scaleb(-COLLATERAL_DECIMALS)
+
+
 def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
     """Map a ``POST /order`` body onto a single-order result.
 
@@ -486,6 +525,9 @@ class PolymarketExecutionClient:
     construction) and reused. Market metadata is cached per asset without
     expiry; caller-supplied values update that cache and ``GET /book`` is only a
     cold-start fallback. It performs exactly one POST per call and never retries.
+    It additionally implements the optional
+    :class:`~src.execution.client.BalanceQuery` capability with
+    :meth:`available_balance`, a signed L2 read of the wallet's USDC balance.
     """
 
     def __init__(
@@ -759,6 +801,41 @@ class PolymarketExecutionClient:
             timeout_s=self._config.timeout_s,
         )
         return parse_cancel_response(body, oid=normalized)
+
+    async def available_balance(self) -> Decimal:
+        """Fetch the account-level USDC balance unencumbered for trading.
+
+        One signed L2 ``GET /balance-allowance`` request for the ``COLLATERAL``
+        asset type, reusing the L2 credentials derived on first authenticated
+        use. The wallet type matches the order path's own classification —
+        ``0`` when the configured wallet is the signing EOA, ``3`` for a
+        Deposit Wallet — because the CLOB resolves collateral per wallet type.
+        The balance is scaled from USDC base units into a USDC Decimal: the
+        number the balance gate spends against. The result is never cached;
+        each call re-reads the venue.
+
+        Returns:
+            The available USDC balance as an exact finite Decimal.
+
+        Raises:
+            ExecutionError: On transport failure, an auth rejection, a non-200
+                response or a malformed balance payload.
+        """
+        credentials = await self._ensure_credentials()
+        auth = PolymarketAuth(self._account, credentials)
+        body = await authenticated_request(
+            self._transport(),
+            auth,
+            "GET",
+            BALANCE_ALLOWANCE_PATH,
+            params={
+                "asset_type": COLLATERAL_ASSET_TYPE,
+                "signature_type": str(resolve_signature_type(self._account, self._wallet)),
+            },
+            base_url=self._config.base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return parse_collateral_balance(body)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
