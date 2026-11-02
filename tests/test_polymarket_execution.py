@@ -1,32 +1,52 @@
-"""Tests for Polymarket execution metadata resolution and caching."""
+"""Tests for Polymarket execution metadata resolution, caching and the FAK wire type."""
 
 import base64
+import json
 import unittest
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Final
+from typing import Final, cast
+from unittest.mock import patch
 
 import httpx
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
 
 from src.execution.client import ExecutionError
-from src.execution.models import StandardOrder
+from src.execution.models import StandardOrder, TimeInForce
 from src.venues.polymarket.auth import ApiKeyCreds
-from src.venues.polymarket.execution import MarketMetadata, PolymarketExecutionClient
-from src.venues.polymarket.signing import NEG_RISK_EXCHANGE, STANDARD_EXCHANGE
+from src.venues.polymarket.execution import (
+    FixedMetadata,
+    MarketMetadata,
+    PolymarketExecutionClient,
+    SignedOrder,
+    build_order_payload,
+    build_signed_order,
+    resolve_tif,
+)
+from src.venues.polymarket.signing import (
+    NEG_RISK_EXCHANGE,
+    STANDARD_EXCHANGE,
+    recover_order_signer,
+)
 
 _TEST_WALLET: Final = "0x" + "02" * 20
 _ASSET_ID: Final = str((1 << 64) + 1)
+_SECOND_ASSET_ID: Final = str((1 << 64) + 2)
 _ORDER_ID: Final = "0x" + "ab" * 32
+_PINNED_SALT: Final = 12_345
+_PINNED_TS_MS: Final = 1_757_000_000_000
 
 
-def _order(*, asset_id: str = _ASSET_ID, price: str = "0.5") -> StandardOrder:
+def _order(
+    *, asset_id: str = _ASSET_ID, price: str = "0.5", tif: TimeInForce = "gtc"
+) -> StandardOrder:
     """Build a valid standardized Polymarket order for metadata tests.
 
     Args:
         asset_id: Venue-native position id.
         price: Exact limit price.
+        tif: Standard time-in-force; ``gtc`` unless a test needs another wire type.
 
     Returns:
         The standardized limit order.
@@ -37,6 +57,7 @@ def _order(*, asset_id: str = _ASSET_ID, price: str = "0.5") -> StandardOrder:
         direction="buy",
         size=Decimal("20"),
         price=Decimal(price),
+        tif=tif,
     )
 
 
@@ -222,4 +243,252 @@ class PolymarketExecutionMetadataTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.status, "resting")
         self.assertEqual(result.oid, _ORDER_ID)
         self.assertEqual([request.url.path for request in requests], ["/order"])
+        self.assertEqual(client.fetch_count, 0)
+
+
+class PolymarketFakOrderTests(unittest.IsolatedAsyncioTestCase):
+    """Prove the common ``ioc`` order becomes a CLOB FAK, offline."""
+
+    def setUp(self) -> None:
+        """Create a fresh throwaway signing account for each test."""
+        self.account: LocalAccount = Account.create()
+        self.wallet = _TEST_WALLET
+
+    def _signed(self, order: StandardOrder) -> SignedOrder:
+        """Build one signed order against fixed market metadata.
+
+        Args:
+            order: The standardized order to sign.
+
+        Returns:
+            The signed order with its wire order type and post-only flag.
+        """
+        return build_signed_order(
+            order,
+            account=self.account,
+            wallet=self.wallet,
+            tick_size=Decimal("0.01"),
+            neg_risk=False,
+        )
+
+    def test_ioc_maps_to_fak_without_post_only(self) -> None:
+        """Map the common ``ioc`` to FAK, leaving the order not post-only."""
+        self.assertEqual(resolve_tif("ioc"), ("FAK", False))
+
+        signed = self._signed(_order(tif="ioc"))
+        payload = build_order_payload(signed, owner_api_key="owner-key")
+
+        self.assertEqual(signed.order_type, "FAK")
+        self.assertFalse(signed.post_only)
+        self.assertEqual(payload["orderType"], "FAK")
+        self.assertNotIn("postOnly", payload)
+
+    def test_fak_keeps_the_wire_expiration_at_zero(self) -> None:
+        """Add no deadline to an immediate-or-cancel order."""
+        signed = self._signed(_order(tif="ioc"))
+        payload = build_order_payload(signed, owner_api_key="owner-key")
+        order_body = cast(dict[str, object], payload["order"])
+
+        self.assertEqual(signed.order.expiration, 0)
+        self.assertEqual(order_body["expiration"], "0")
+
+    def test_fak_does_not_change_the_signed_order(self) -> None:
+        """Prove the wire order type is outside the signed EIP-712 order."""
+        with (
+            patch("src.venues.polymarket.execution.generate_salt", return_value=_PINNED_SALT),
+            patch(
+                "src.venues.polymarket.execution.current_timestamp_ms",
+                return_value=_PINNED_TS_MS,
+            ),
+        ):
+            fak = self._signed(_order(tif="ioc"))
+            gtc = self._signed(_order(tif="gtc"))
+
+        self.assertEqual(fak.order, gtc.order)
+        self.assertEqual(fak.signature, gtc.signature)
+        self.assertNotEqual(fak.order_type, gtc.order_type)
+        self.assertEqual(fak.order.salt, _PINNED_SALT)
+        self.assertEqual(fak.order.timestamp, _PINNED_TS_MS)
+        self.assertEqual(
+            recover_order_signer(fak.order, fak.signature), self.account.address.lower()
+        )
+
+    def test_gtc_and_alo_keep_their_gtc_mapping(self) -> None:
+        """Leave the resting mappings untouched while FAK is added."""
+        self.assertEqual(resolve_tif("gtc"), ("GTC", False))
+        self.assertEqual(resolve_tif("alo"), ("GTC", True))
+
+        payload = build_order_payload(self._signed(_order(tif="alo")), owner_api_key="owner-key")
+
+        self.assertEqual(payload["orderType"], "GTC")
+        self.assertIs(payload["postOnly"], True)
+
+    def test_unmapped_time_in_force_is_rejected(self) -> None:
+        """Reject a time-in-force the CLOB has no control for."""
+        with self.assertRaisesRegex(ExecutionError, "unsupported time-in-force"):
+            resolve_tif(cast(TimeInForce, "fok"))
+
+    async def test_place_order_posts_fak_and_no_book_read(self) -> None:
+        """Send exactly one ``orderType: FAK`` POST and no metadata read."""
+        credentials = ApiKeyCreds(
+            key="test-key",
+            secret=base64.urlsafe_b64encode(b"test-secret").decode(),
+            passphrase="test-passphrase",
+        )
+        client = _StubMetadataClient(self.account, self.wallet, (), credentials=credentials)
+        bodies: list[dict[str, object]] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Accept the single order POST and record its body."""
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.path, "/order")
+            bodies.append(cast(dict[str, object], json.loads(request.read())))
+            return httpx.Response(
+                200,
+                json={
+                    "success": True,
+                    "errorMsg": "",
+                    "orderID": _ORDER_ID,
+                    "status": "matched",
+                },
+            )
+
+        client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        try:
+            result = await client.place_order(
+                _order(tif="ioc"), tick_size=Decimal("0.01"), neg_risk=False
+            )
+        finally:
+            await client.aclose()
+
+        self.assertEqual(result.status, "filled")
+        self.assertEqual(len(bodies), 1)
+        self.assertEqual(bodies[0]["orderType"], "FAK")
+        self.assertNotIn("postOnly", bodies[0])
+        self.assertEqual(client.fetch_count, 0)
+
+
+class PolymarketMetadataPreloadTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the public fixed-metadata preload, offline."""
+
+    def setUp(self) -> None:
+        """Create a fresh throwaway signing account for each test."""
+        self.account: LocalAccount = Account.create()
+        self.wallet = _TEST_WALLET
+        self.assets = [_ASSET_ID, _SECOND_ASSET_ID]
+
+    def _entries(self) -> tuple[FixedMetadata, ...]:
+        """Return one metadata entry per configured asset, in order.
+
+        Returns:
+            A standard-market entry and a neg-risk fine-tick entry.
+        """
+        return (
+            FixedMetadata(asset_id=_ASSET_ID, tick_size=Decimal("0.01"), neg_risk=False),
+            FixedMetadata(asset_id=_SECOND_ASSET_ID, tick_size=Decimal("0.001"), neg_risk=True),
+        )
+
+    def _new_client(
+        self, responses: Sequence[MarketMetadata | ExecutionError] = ()
+    ) -> _StubMetadataClient:
+        """Build a client with deterministic metadata reads.
+
+        Args:
+            responses: Metadata values or failures returned by successive fetches.
+
+        Returns:
+            The stubbed execution client.
+        """
+        return _StubMetadataClient(self.account, self.wallet, responses)
+
+    async def test_preload_populates_the_cache_and_skips_the_book(self) -> None:
+        """Seed every configured asset and answer both orders from the cache."""
+        client = self._new_client()
+
+        cache = client.preload_metadata(self.assets, self._entries())
+        standard = await client.build_order(_order(tif="ioc"))
+        neg_risk = await client.build_order(
+            _order(asset_id=_SECOND_ASSET_ID, price="0.001", tif="ioc")
+        )
+
+        self.assertEqual(list(cache), self.assets)
+        self.assertEqual(
+            cache[_ASSET_ID], MarketMetadata(tick_size=Decimal("0.01"), neg_risk=False)
+        )
+        self.assertEqual(
+            cache[_SECOND_ASSET_ID],
+            MarketMetadata(tick_size=Decimal("0.001"), neg_risk=True),
+        )
+        self.assertEqual(standard.order_type, "FAK")
+        self.assertEqual(standard.order.exchange_address, STANDARD_EXCHANGE)
+        self.assertEqual(neg_risk.order.exchange_address, NEG_RISK_EXCHANGE)
+        self.assertEqual(client.fetch_count, 0)
+
+    async def test_preload_normalizes_padded_asset_ids(self) -> None:
+        """Canonicalize the cache key so a padded id cannot force a cold read."""
+        client = self._new_client()
+        padded = f"0{_ASSET_ID}"
+
+        cache = client.preload_metadata(
+            [padded], (FixedMetadata(asset_id=padded, tick_size=Decimal("0.01"), neg_risk=True),)
+        )
+        signed = await client.build_order(_order(tif="ioc"))
+
+        self.assertEqual(list(cache), [_ASSET_ID])
+        self.assertEqual(signed.order.exchange_address, NEG_RISK_EXCHANGE)
+        self.assertEqual(client.fetch_count, 0)
+
+    async def test_missing_entry_is_rejected_and_caches_nothing(self) -> None:
+        """Fail closed on an incomplete map, leaving the cache cold."""
+        client = self._new_client([MarketMetadata(tick_size=Decimal("0.01"), neg_risk=True)])
+
+        with self.assertRaisesRegex(
+            ExecutionError,
+            f"missing fixed polymarket metadata for 1 asset\\(s\\): {_SECOND_ASSET_ID}",
+        ):
+            client.preload_metadata(self.assets, self._entries()[:1])
+        await client.build_order(_order(tif="ioc"))
+
+        self.assertEqual(client.fetch_count, 1)
+
+    async def test_duplicate_entry_is_rejected(self) -> None:
+        """Reject a second, possibly conflicting, entry for one asset."""
+        client = self._new_client()
+        conflicting = FixedMetadata(asset_id=_ASSET_ID, tick_size=Decimal("0.1"), neg_risk=True)
+
+        with self.assertRaisesRegex(
+            ExecutionError,
+            f"duplicate or conflicting fixed polymarket metadata for asset: {_ASSET_ID}",
+        ):
+            client.preload_metadata(self.assets, (*self._entries(), conflicting))
+
+        self.assertEqual(client.fetch_count, 0)
+
+    async def test_unconfigured_asset_is_rejected(self) -> None:
+        """Reject metadata for an asset the run is not configured to trade."""
+        client = self._new_client()
+
+        with self.assertRaisesRegex(ExecutionError, "is not a configured asset"):
+            client.preload_metadata([_ASSET_ID], self._entries())
+
+        self.assertEqual(client.fetch_count, 0)
+
+    async def test_unsupported_tick_is_rejected(self) -> None:
+        """Reject a tick the exchange's fixed amount math cannot express."""
+        client = self._new_client()
+        entries = (FixedMetadata(asset_id=_ASSET_ID, tick_size=Decimal("0.002"), neg_risk=False),)
+
+        with self.assertRaisesRegex(ExecutionError, "unsupported tick size: 0.002"):
+            client.preload_metadata([_ASSET_ID], entries)
+
+        self.assertEqual(client.fetch_count, 0)
+
+    async def test_malformed_asset_id_is_rejected(self) -> None:
+        """Reject a non-decimal position id before anything is cached."""
+        client = self._new_client()
+        entries = (FixedMetadata(asset_id="0x1", tick_size=Decimal("0.01"), neg_risk=False),)
+
+        with self.assertRaisesRegex(ExecutionError, "must be a decimal uint256 string"):
+            client.preload_metadata([_ASSET_ID], entries)
+
         self.assertEqual(client.fetch_count, 0)

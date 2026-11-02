@@ -4,8 +4,10 @@ This module owns the HIP-4 grid, inferred from live outcome books because
 ``outcomeMeta`` exposes no ``szDecimals`` or tick and the official SDK's
 ``asset_to_sz_decimals`` only covers ``spotMeta``: prices carry at most 5
 decimal places, sizes are integral (``szDecimals = 0``), notional is at least
-10 USDC and ``0 < price <= 1``. Validation fails closed — if quantization
-would change a value the order is rejected, never silently rounded.
+the operator-confirmed 1 USDC and ``0 < price <= 1``. Validation fails closed —
+if quantization would change a value the order is rejected, never silently
+rounded. The common ``ioc`` maps to the exchange's own ``Ioc``, so the venue
+cancels whatever did not fill itself; no application-side cancel is issued.
 
 Order conversion produces the exchange's ``a,b,p,s,r,t,c`` wire shape and
 :class:`HyperliquidExecutionClient` signs and POSTs it over one long-lived
@@ -231,8 +233,8 @@ def convert_order(order: StandardOrder) -> HlOrder:
     """Validate a standardized order against the HIP-4 grid and convert it to a wire order.
 
     Validation fails closed: a price beyond 5 decimal places, a fractional size,
-    a non-positive value or a notional below 10 USDC is rejected rather than
-    rounded onto the grid.
+    a non-positive value or a notional below the 1 USDC minimum is rejected
+    rather than rounded onto the grid.
 
     Args:
         order: The standardized limit order.
