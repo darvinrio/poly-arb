@@ -18,6 +18,14 @@ IOC/FAK limit at the detected top ask, every leg of the pair is submitted as one
 concurrent set, and each venue's own answer is captured independently into its
 own ``ExecutionLegReport`` before one report for the pair is published.
 
+When the run is armed with a balance ledger, every attempt is also gated on
+venue funds before any order is built: a plan that requires more of a venue's
+USDC than is available — the venue's last known balance minus what other
+in-flight attempts have already reserved — is published as one ``skipped``
+report, whole attempt or nothing. The gate is judged per attempt and never
+latched: a passing attempt reserves its required notional until it settles,
+and the next signal for the pair re-evaluates from scratch.
+
 Failures are reported, never managed: nothing is retried, cancelled, sold or
 compensated. A leg whose submission outcome could not be established is
 ``unknown`` and keeps the client order id it was sent with, a leg that filled
@@ -37,6 +45,7 @@ from decimal import Decimal
 from typing import Final
 
 from loguru import logger
+from msgspec import Struct
 
 from script.arb.config import ResolvedPair
 from script.arb_exec.config import ResolvedExecution, ResolvedPolymarketMarket
@@ -68,6 +77,18 @@ _FILLED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"filled"
 
 _UNRESOLVED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"resting", "pending"})
 """Leg statuses a venue may still resolve later; an IOC/FAK order should not reach them."""
+
+
+class _LedgerBalance(Struct, frozen=True):
+    """One venue's known account-level USDC balance in the execution ledger.
+
+    ``balance`` is the venue's last adopted trading balance and
+    ``last_refresh_ms`` the local epoch time it was adopted at; the in-flight
+    reservations are held separately on the service, keyed by attempt.
+    """
+
+    balance: Decimal
+    last_refresh_ms: int
 
 
 def _now_ms() -> int:
@@ -307,9 +328,13 @@ def _log_report(report: ExecutionReport, note: str = "") -> None:
 class ArbExecutionService(Publisher, Subscriber):
     """Consumes ``ArbSignal`` events and publishes one ``ExecutionReport`` per signal.
 
-    The service holds no venue state beyond its config: the resolved pairs for
-    each pair's ``max_size`` and legs, the execution limits, and the fixed
-    Polymarket metadata that gives a Polymarket leg its size grid. It is
+    The service holds the resolved pairs for each pair's ``max_size`` and legs,
+    the execution limits, and the fixed Polymarket metadata that gives a
+    Polymarket leg its size grid. When it is armed it also holds a per-venue
+    USDC balance ledger, seeded by the caller before the run starts: every
+    armed attempt's plan must fit inside each venue's available balance — the
+    venue's balance minus the notional other in-flight attempts have reserved —
+    or the whole attempt is skipped before any order is built. It is
     constructed without clients for observation mode, or with one
     :class:`~src.execution.client.ExecutionClient` per leg venue to place the
     planned orders; it closes the clients it owns when it shuts down.
@@ -326,8 +351,9 @@ class ArbExecutionService(Publisher, Subscriber):
         execution: ResolvedExecution,
         polymarket_metadata: Mapping[str, ResolvedPolymarketMarket],
         clients: Mapping[Venue, ExecutionClient] | None = None,
+        balances: Mapping[Venue, Decimal] | None = None,
     ) -> None:
-        """Index the pairs by id and keep the execution limits and clients for planning.
+        """Index the pairs by id and keep the execution limits, clients and ledger for planning.
 
         Args:
             bus: Event bus carrying ``ArbSignal`` events; this service
@@ -341,6 +367,14 @@ class ArbExecutionService(Publisher, Subscriber):
                 with; ``None`` for observation mode, where reports stay planned
                 and no order is built. The service owns and closes whatever it
                 is given.
+            balances: The caller-seeded per-venue USDC balance the gate starts
+                from; the armed CLI seeds every venue's balance before the run
+                begins, and an armed service without a seed trades ungated.
+                Requires ``clients`` — the ledger exists only to gate a run
+                that can place orders.
+
+        Raises:
+            ValueError: If a balance ledger is seeded without armed clients.
         """
         self._pairs: dict[int, ResolvedPair] = {pair.id: pair for pair in pairs}
         self._execution = execution
@@ -348,6 +382,19 @@ class ArbExecutionService(Publisher, Subscriber):
         self._clients: dict[Venue, ExecutionClient] | None = (
             None if clients is None else dict(clients)
         )
+        if balances is not None and clients is None:
+            raise ValueError("balances require armed clients: the ledger gates an armed run only")
+        self._ledger: dict[Venue, _LedgerBalance] | None = (
+            None
+            if balances is None
+            else {
+                venue: _LedgerBalance(balance=value, last_refresh_ms=_now_ms())
+                for venue, value in balances.items()
+            }
+        )
+        self._ledger_lock: asyncio.Lock = asyncio.Lock()
+        self._attempt_seq: int = 0
+        self._reservations: dict[int, dict[Venue, Decimal]] = {}
         super().__init__(bus)
         self._queue: asyncio.Queue[ArbSignal] = self.subscribe({ArbSignal})
         self._inflight: dict[int, asyncio.Task[None]] = {}
@@ -410,6 +457,10 @@ class ArbExecutionService(Publisher, Subscriber):
     async def _execute(self, signal: ArbSignal) -> None:
         """Plan one fired signal and publish its single report for the attempt.
 
+        With a balance ledger, the planned order set is gated on venue funds
+        and its required notional reserved before any order is built; the
+        reservation is released when the attempt settles.
+
         Args:
             signal: The fired arb signal to act on.
         """
@@ -419,11 +470,22 @@ class ArbExecutionService(Publisher, Subscriber):
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
             return
-        clients = self._clients
-        if clients is None:
+        if self._clients is None:
             self._publish(self._planned(signal, plan, started_ms))
             return
-        self._publish(await self._attempt(signal, plan, started_ms))
+        ledger = self._ledger
+        reservation: int | None = None
+        try:
+            if ledger is not None:
+                reservation = await self._balance_gate(ledger, plan)
+        except PreflightError as exc:
+            self._publish(self._skipped(signal, started_ms, str(exc)))
+            return
+        try:
+            self._publish(await self._attempt(signal, plan, started_ms))
+        finally:
+            if reservation is not None:
+                self._release_reservation(reservation)
 
     def _plan(self, signal: ArbSignal, now_ms: int) -> ExecutionPlan:
         """Run the equal-quantity planner and its preflight gates for one signal.
@@ -473,6 +535,98 @@ class ArbExecutionService(Publisher, Subscriber):
                 " the run is not live for that venue, no order was built"
             )
         return client
+
+    def _venue_requirements(self, plan: ExecutionPlan) -> dict[Venue, Decimal]:
+        """Sum the plan's required notional per venue it touches.
+
+        Legs sharing a venue sum into that venue's one requirement — a pair
+        with both legs on Polymarket asks one account-level number of it — so
+        the gate judges the order set the venue will actually see.
+
+        Args:
+            plan: The plan whose legs' notionals are summed.
+
+        Returns:
+            Required USDC per venue, in the plan's first-appearance order.
+        """
+        required: dict[Venue, Decimal] = {}
+        for leg in plan.legs:
+            required[leg.venue] = required.get(leg.venue, Decimal(0)) + leg.notional
+        return required
+
+    def _reserved(self, venue: Venue) -> Decimal:
+        """Sum the notional every in-flight attempt reserved on one venue.
+
+        Args:
+            venue: The venue whose in-flight reservations are summed.
+
+        Returns:
+            The venue's total reserved notional across unsettled attempts.
+        """
+        return sum(
+            (reservation.get(venue, Decimal(0)) for reservation in self._reservations.values()),
+            Decimal(0),
+        )
+
+    async def _balance_gate(self, ledger: dict[Venue, _LedgerBalance], plan: ExecutionPlan) -> int:
+        """Require every leg venue's available balance to cover its planned legs.
+
+        The gate reads ledger state only, per attempt and never latched:
+        ``available = balance − reserved_in_flight``. A short venue skips the
+        whole attempt — including legs on funded venues, since placing only
+        the funded legs is the one-sided exposure the gate exists to prevent —
+        and the next signal re-evaluates from scratch. A passing check and its
+        reservation booking are one critical section under the ledger lock,
+        held with no ``await`` inside: on the single event loop the
+        check-and-reserve cannot interleave with another attempt's, and the
+        lock documents that invariant for any refactor that someday adds an
+        ``await``. Reserving at accept, before any order is built, is what
+        prices an in-flight attempt into the next signal's gate during a
+        cross-pair burst.
+
+        Args:
+            ledger: The armed run's per-venue balance ledger.
+            plan: The plan whose legs were already checked against the armed
+                clients.
+
+        Returns:
+            The attempt's reservation key, released by the attempt at settle.
+
+        Raises:
+            PreflightError: If a leg venue has no known balance, or its
+                available balance is below the sum its planned legs require.
+        """
+        required = self._venue_requirements(plan)
+        async with self._ledger_lock:
+            for venue, need in required.items():
+                entry = ledger.get(venue)
+                if entry is None:
+                    raise PreflightError(
+                        f"no known balance for venue {venue}:"
+                        " the run cannot verify the venue can cover its legs,"
+                        " no order was built"
+                    )
+                available = entry.balance - self._reserved(venue)
+                if available < need:
+                    raise PreflightError(
+                        f"{venue} balance {available} < required {need} for its legs:"
+                        " attempt skipped until the venue can cover the order"
+                    )
+            self._attempt_seq += 1
+            self._reservations[self._attempt_seq] = dict(required)
+            return self._attempt_seq
+
+    def _release_reservation(self, seq: int) -> None:
+        """Release one settled attempt's reservation from the ledger.
+
+        The release runs synchronously on the owning attempt's task, so the
+        single event loop cannot interleave it with another attempt's
+        check-and-reserve and the exact reservation is dropped without a lock.
+
+        Args:
+            seq: The attempt's reservation key from :meth:`_balance_gate`.
+        """
+        self._reservations.pop(seq, None)
 
     async def _attempt(
         self,
