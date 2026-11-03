@@ -6,9 +6,10 @@ per-order result — transport failures, non-200 responses and top-level
 when one exists, because an ambiguous timed-out place is only recoverable via
 ``cancel_by_cloid``; the protocol itself never retries. Client-order-id cancels
 are an optional capability, declared separately by :class:`CloidCancellable`,
-since only venues that let the caller choose a cloid can support them;
-account-level USDC balances are the same kind of optional capability, declared
-by :class:`BalanceQuery` for venues that expose a readable trading balance.
+since only venues that let the caller choose a cloid can support them.
+Account-level USDC balances are not that kind of capability: every execution
+client must answer :meth:`ExecutionClient.available_balance`, because an armed
+run refuses to trade a venue whose balance it cannot read.
 """
 
 from decimal import Decimal
@@ -42,7 +43,10 @@ class ExecutionClient(Protocol):
 
     Implementations own their transport (one lazily created long-lived client)
     and are used as an async context manager or explicitly closed with
-    :meth:`aclose`. No method retries: a place is attempted exactly once.
+    :meth:`aclose`. No method retries: a place is attempted exactly once. Every
+    implementation reports its venue's account-level trading balance as well:
+    an armed run refuses to trade a venue whose balance it cannot read, so
+    :meth:`available_balance` is a duty of this seam, not an optional capability.
     """
 
     async def place_order(self, order: StandardOrder) -> OrderResult:
@@ -77,6 +81,20 @@ class ExecutionClient(Protocol):
             ExecutionError: On transport failure, a non-200 response or a
                 top-level ``{"status": "err"}`` payload, or if the oid form does
                 not match the venue's.
+        """
+        ...
+
+    async def available_balance(self) -> Decimal:
+        """Return the account-level USDC balance unencumbered for trading.
+
+        Returns:
+            The venue's own withdrawable/available USDC as an exact
+            :class:`~decimal.Decimal`, re-read from the venue on every call —
+            the value is never cached inside the client.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed balance payload.
         """
         ...
 
