@@ -698,17 +698,6 @@ class ArbExecutionService(Publisher, Subscriber):
         """
         self._reservations.pop(seq, None)
 
-    def _balance_client(self, venue: Venue) -> ExecutionClient | None:
-        """Return one armed venue's execution client, or None when not armed.
-
-        Args:
-            venue: The venue whose client is looked up.
-
-        Returns:
-            The venue's client when the run is armed for it, otherwise None.
-        """
-        return None if self._clients is None else self._clients.get(venue)
-
     async def _refresh_venue(
         self, ledger: dict[Venue, _LedgerBalance], venue: Venue, context: str
     ) -> None:
@@ -724,7 +713,7 @@ class ArbExecutionService(Publisher, Subscriber):
             venue: The venue to re-read.
             context: Short reason the refresh fired, for the log line.
         """
-        client = self._balance_client(venue)
+        client = None if self._clients is None else self._clients.get(venue)
         if client is None:
             logger.warning(
                 "{}: {} balance refresh skipped, no armed client for the venue;"
