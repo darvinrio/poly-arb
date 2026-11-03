@@ -27,8 +27,8 @@ per configured asset, so an order is never signed against a cold-start
 
 The same transport serves the signed L2 ``/balance-allowance`` read, where
 :meth:`PolymarketExecutionClient.available_balance` returns the Deposit
-Wallet's USDC balance for the optional
-:class:`~src.execution.client.BalanceQuery` capability.
+Wallet's USDC balance — the balance duty
+:class:`~src.execution.client.ExecutionClient` puts on every client.
 """
 
 import asyncio
@@ -611,9 +611,9 @@ class PolymarketExecutionClient:
     expiry; :meth:`preload_metadata` seeds the whole configured asset set before
     a run is armed, caller-supplied values update the cache, and ``GET /book``
     is only a cold-start fallback. It performs exactly one POST per call and
-    never retries. It additionally implements the optional
-    :class:`~src.execution.client.BalanceQuery` capability with
-    :meth:`available_balance`, a signed L2 read of the wallet's USDC balance.
+    never retries. It also answers :meth:`available_balance`, the balance duty
+    :class:`~src.execution.client.ExecutionClient` puts on every client — a
+    signed L2 read of the wallet's USDC balance.
     """
 
     def __init__(

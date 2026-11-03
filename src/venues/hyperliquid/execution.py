@@ -17,7 +17,8 @@ assigned cloid so the operator can cancel-by-cloid before re-placing. The same
 transport serves the unsigned info endpoint, where
 :meth:`HyperliquidExecutionClient.available_balance` reads the account's
 spot USDC — HIP-4 outcome markets settle against the spot wallet, not perp
-margin — for the ``BalanceQuery`` capability.
+margin — the balance duty :class:`~src.execution.client.ExecutionClient`
+puts on every client.
 """
 
 import secrets
@@ -502,10 +503,10 @@ class HyperliquidExecutionClient:
     used as an async context manager or closed explicitly with :meth:`aclose`.
     It performs exactly one POST per call and never retries: a transport failure
     whose outcome is unknown raises ``ExecutionError`` carrying the cloid so the
-    order can be reconciled via ``cancelByCloid``. It additionally implements
-    the optional :class:`~src.execution.client.BalanceQuery` capability with
-    :meth:`available_balance`, an unsigned info read of the account's
-    available spot USDC.
+    order can be reconciled via ``cancelByCloid``. It also answers
+    :meth:`available_balance`, the balance duty
+    :class:`~src.execution.client.ExecutionClient` puts on every client — an
+    unsigned info read of the account's available spot USDC.
     """
 
     def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:

@@ -1,9 +1,10 @@
 """Print the USDC trading balance of each configured execution venue.
 
 Builds each venue's execution client from the same ``.env`` credentials
-``script.arb_exec`` uses and calls its :meth:`available_balance`, the
-:class:`~src.execution.client.BalanceQuery` capability, once per venue: an
-unsigned info read on Hyperliquid and a signed L2 read on Polymarket. The
+``script.arb_exec`` uses and calls its :meth:`available_balance`, the balance
+duty :class:`~src.execution.client.ExecutionClient` puts on every client, once
+per venue: an unsigned info read on Hyperliquid and a signed L2 read on
+Polymarket. The
 balances go to stdout so they can be piped or redirected; progress and failures
 go to the loguru console sink on stderr. A venue whose credentials are unset is
 skipped with a warning naming its env var, so one unconfigured venue never hides
@@ -36,9 +37,9 @@ VENUES: Final[frozenset[str]] = frozenset({"hyperliquid", "polymarket"})
 class BalanceClient(Protocol):
     """A live client that is an async context manager and a balance source.
 
-    The structural shape both venue execution clients already have; probing it
-    keeps the script honest about the venue's
-    :class:`~src.execution.client.BalanceQuery` capability before calling it.
+    The structural shape both venue execution clients already have: an async
+    context manager that answers :meth:`available_balance`. Probing it keeps
+    the script honest about what it calls before calling it.
     """
 
     async def __aenter__(self) -> "BalanceClient":

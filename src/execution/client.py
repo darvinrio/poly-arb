@@ -13,7 +13,7 @@ run refuses to trade a venue whose balance it cannot read.
 """
 
 from decimal import Decimal
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 from src.execution.models import CancelResult, ExecutionVenue, OrderResult, StandardOrder
 
@@ -132,32 +132,5 @@ class CloidCancellable(Protocol):
         Raises:
             ExecutionError: On transport failure, a non-200 response or a
                 top-level ``{"status": "err"}`` payload.
-        """
-        ...
-
-
-@runtime_checkable
-class BalanceQuery(Protocol):
-    """Optional seam for venues that expose an account-level trading balance.
-
-    Declared separately from :class:`ExecutionClient` because not every venue
-    offers a readable USDC balance, and callers — the armed-run balance gate —
-    must probe for the capability instead of assuming it; the protocol is
-    runtime-checkable so ``isinstance`` is that probe. A returned value is
-    the venue's own account-level USDC number unencumbered for trading; no
-    per-asset or margin arithmetic belongs behind this seam.
-    """
-
-    async def available_balance(self) -> Decimal:
-        """Return the account-level USDC balance unencumbered for trading.
-
-        Returns:
-            The venue's own withdrawable/available USDC as an exact
-            :class:`~decimal.Decimal`, re-read from the venue on every call —
-            the value is never cached inside the client.
-
-        Raises:
-            ExecutionError: On transport failure, a non-200 response, a
-                non-JSON body or a malformed balance payload.
         """
         ...
