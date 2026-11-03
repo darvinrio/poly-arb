@@ -70,7 +70,7 @@ from src.common.logs import setup_logging
 from src.common.models import Book, Venue
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
-from src.execution.client import BalanceQuery, ExecutionClient, ExecutionError
+from src.execution.client import ExecutionClient, ExecutionError
 from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ModelSpec, ParquetSink
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
@@ -587,9 +587,9 @@ async def _seed_balances(clients: Mapping[Venue, ExecutionClient]) -> dict[Venue
 
     Each armed venue is read once, before the run starts, and its answer is
     logged — the ledger the balance gate spends against starts from the
-    venue's own number, never from a guess. A venue whose client cannot report
-    a balance, or whose balance read fails, refuses the run: an armed run that
-    cannot see what a venue can cover must not send that venue an order.
+    venue's own number, never from a guess. A balance read that fails for any
+    reason refuses the run: an armed run that cannot see what a venue can cover
+    must not send that venue an order.
 
     Args:
         clients: The armed venue clients, keyed by venue.
@@ -599,16 +599,10 @@ async def _seed_balances(clients: Mapping[Venue, ExecutionClient]) -> dict[Venue
         venue order.
 
     Raises:
-        ArmError: If an armed client cannot report a balance, or the venue's
-            balance read fails for any reason.
+        ArmError: If a venue's balance read fails for any reason.
     """
     balances: dict[Venue, Decimal] = {}
     for venue, client in clients.items():
-        if not isinstance(client, BalanceQuery):
-            raise ArmError(
-                f"{venue} execution client cannot report a balance:"
-                " an armed run refuses to trade a venue it cannot read"
-            )
         try:
             balance = await client.available_balance()
         except Exception as exc:

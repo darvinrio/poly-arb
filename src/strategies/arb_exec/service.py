@@ -59,7 +59,7 @@ from script.arb_exec.config import ResolvedExecution, ResolvedPolymarketMarket
 from src.common.models import Venue
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages, Subscriber
-from src.execution.client import BalanceQuery, ExecutionClient, ExecutionError
+from src.execution.client import ExecutionClient, ExecutionError
 from src.execution.models import OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.models import (
@@ -698,31 +698,26 @@ class ArbExecutionService(Publisher, Subscriber):
         """
         self._reservations.pop(seq, None)
 
-    def _balance_client(self, venue: Venue) -> BalanceQuery | None:
-        """Return one armed venue's balance capability, or None when absent.
+    def _balance_client(self, venue: Venue) -> ExecutionClient | None:
+        """Return one armed venue's execution client, or None when not armed.
 
         Args:
-            venue: The venue whose client is probed for the capability.
+            venue: The venue whose client is looked up.
 
         Returns:
-            The venue's client as a :class:`~src.execution.client.BalanceQuery`
-            when it can report a balance, otherwise None.
+            The venue's client when the run is armed for it, otherwise None.
         """
-        client = None if self._clients is None else self._clients.get(venue)
-        if client is None or not isinstance(client, BalanceQuery):
-            return None
-        return client
+        return None if self._clients is None else self._clients.get(venue)
 
     async def _refresh_venue(
         self, ledger: dict[Venue, _LedgerBalance], venue: Venue, context: str
     ) -> None:
         """Re-read one venue's balance and adopt the venue's own answer.
 
-        A refresh failure — a transport problem, a malformed body, or an armed
-        client without the :class:`~src.execution.client.BalanceQuery`
-        capability — keeps the last known value and logs a warning: the ledger
-        is never moved against a venue it could not hear from, and a failed
-        refresh must never fail the attempt that triggered it.
+        A refresh failure — a transport problem or a malformed body — keeps the
+        last known value and logs a warning: the ledger is never moved against
+        a venue it could not hear from, and a failed refresh must never fail the
+        attempt that triggered it.
 
         Args:
             ledger: The armed run's per-venue balance ledger.
@@ -732,7 +727,7 @@ class ArbExecutionService(Publisher, Subscriber):
         client = self._balance_client(venue)
         if client is None:
             logger.warning(
-                "{}: {} balance refresh skipped, the armed client cannot report a balance;"
+                "{}: {} balance refresh skipped, no armed client for the venue;"
                 " keeping the ledger estimate",
                 context,
                 venue,

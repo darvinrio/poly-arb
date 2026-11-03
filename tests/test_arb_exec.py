@@ -439,10 +439,9 @@ class _FakeExecutionClient(ExecutionClient):
     A scripted outcome that is an exception is raised instead of returned, which
     is how an ambiguous transport failure reaches the service, and an optional
     gate holds the submission open so a test can keep an attempt in flight. It
-    also implements :class:`~src.execution.client.BalanceQuery`: a scripted
-    balance list answers ``available_balance`` reads in order (the last value
-    repeats), and no script makes every read fail the way an unreadable venue
-    does.
+    also answers ``available_balance`` reads: a scripted balance list replies in
+    order (the last value repeats), and no script makes every read fail the way
+    an unreadable venue does.
     """
 
     def __init__(
@@ -2326,7 +2325,12 @@ class ArbExecArmTests(unittest.TestCase):
         hl.available_balance.assert_not_awaited()
 
     def test_arm_refuses_a_client_that_cannot_report_a_balance(self) -> None:
-        """Exit non-zero when an armed client lacks the BalanceQuery capability."""
+        """Exit non-zero when an armed client's balance read raises.
+
+        A client that lacks ``available_balance`` altogether now fails through
+        the read itself (``AttributeError``) rather than a capability probe;
+        the seed's try/except turns either failure into the same ``ArmError``.
+        """
         pm = _client_mock(("1", "2"))
         del pm.available_balance
         hl = _client_mock()
@@ -2344,7 +2348,8 @@ class ArbExecArmTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1)
         logged = "\n".join(lines)
         self.assertIn("--arm refused before any order", logged)
-        self.assertIn("polymarket execution client cannot report a balance", logged)
+        self.assertIn("polymarket balance seed failed", logged)
+        self.assertIn("available_balance", logged)
         run_all.assert_not_called()
         hl.available_balance.assert_not_awaited()
 
