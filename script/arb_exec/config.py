@@ -2,8 +2,9 @@
 
 The execution command consumes a superset of the detector TOML.  Subscription
 sections, detector defaults and pair declarations use the same shape as
-``script.arb``; execution adds a finite notional target, a signal-age limit and
-one authoritative Polymarket metadata entry per configured asset.
+``script.arb``; execution adds a finite notional target, a signal-age limit, the
+balance-ledger refresh interval and one authoritative Polymarket metadata entry
+per configured asset.
 
 Decoding intentionally permits an empty pair list and empty metadata list.  The
 operator-provided subscription seeds are therefore readable by the validator,
@@ -42,6 +43,9 @@ DEFAULT_LEG_NOTIONAL_TARGET: Final[str] = "2"
 DEFAULT_MAX_SIGNAL_AGE_MS: Final[str] = "1000"
 """Default maximum accepted signal age in milliseconds."""
 
+DEFAULT_BALANCE_REFRESH_MS: Final[str] = "60000"
+"""Default balance-ledger maintenance interval in milliseconds."""
+
 MIN_LEG_NOTIONAL_TARGET: Final[Decimal] = Decimal("1")
 """Operator-confirmed minimum cheapest-leg notional in USDC."""
 
@@ -58,6 +62,7 @@ class ExecutionConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
     leg_notional_target: str = DEFAULT_LEG_NOTIONAL_TARGET
     max_signal_age_ms: str = DEFAULT_MAX_SIGNAL_AGE_MS
+    balance_refresh_ms: str = DEFAULT_BALANCE_REFRESH_MS
 
 
 class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -120,10 +125,11 @@ class ArbExecConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ResolvedExecution(msgspec.Struct, frozen=True):
-    """Validated execution limits and sizing target."""
+    """Validated execution limits, sizing target and ledger refresh interval."""
 
     leg_notional_target: Decimal
     max_signal_age_ms: int
+    balance_refresh_ms: int
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -542,10 +548,10 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
         config: Decoded execution section.
 
     Returns:
-        Resolved target and age values.
+        Resolved target, age and balance-refresh values.
 
     Raises:
-        ConfigError: If either execution value is outside its contract.
+        ConfigError: If any execution value is outside its contract.
     """
     target = _parse_decimal(config.leg_notional_target, "execution.leg_notional_target")
     if target < MIN_LEG_NOTIONAL_TARGET:
@@ -554,7 +560,14 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
             f"{config.leg_notional_target!r}"
         )
     age = _parse_integer(config.max_signal_age_ms, "execution.max_signal_age_ms")
-    return ResolvedExecution(leg_notional_target=target, max_signal_age_ms=age)
+    refresh_ms = _parse_integer(config.balance_refresh_ms, "execution.balance_refresh_ms")
+    if refresh_ms <= 0:
+        raise ConfigError(
+            f"execution.balance_refresh_ms must be > 0: {config.balance_refresh_ms!r}"
+        )
+    return ResolvedExecution(
+        leg_notional_target=target, max_signal_age_ms=age, balance_refresh_ms=refresh_ms
+    )
 
 
 def _warn_limits(asset_count: int, coin_count: int) -> None:

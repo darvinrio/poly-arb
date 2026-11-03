@@ -90,6 +90,13 @@ _PM_PAIR_LEGS: Final[tuple[tuple[Venue, str], ...]] = (
 )
 """The Polymarket-only legs of config fixture pair 1."""
 
+_PAIR3_LEGS: Final[tuple[tuple[Venue, str], ...]] = (
+    ("polymarket", "1"),
+    ("polymarket", "2"),
+    ("hyperliquid", "#44651"),
+)
+"""The three legs of config fixture pair 3: both Polymarket assets and one Hyperliquid coin."""
+
 _HL_PAIR_LEGS: Final[tuple[tuple[Venue, str], ...]] = (
     ("hyperliquid", "#44650"),
     ("hyperliquid", "#44651"),
@@ -161,6 +168,7 @@ tick_size = "0.001"
 neg_risk = false
 """,
     extra: str = "",
+    balance_refresh_ms: str | None = None,
 ) -> str:
     """Build a complete cross-venue TOML fixture.
 
@@ -169,13 +177,15 @@ neg_risk = false
         max_size: Detector size cap every fixture pair declares.
         markets: PM metadata table text.
         extra: Additional TOML text appended to the fixture.
+        balance_refresh_ms: Optional explicit balance-ledger TTL in milliseconds.
 
     Returns:
         Complete TOML fixture.
     """
+    refresh = "" if balance_refresh_ms is None else f'\nbalance_refresh_ms = "{balance_refresh_ms}"'
     return f"""
 [execution]
-leg_notional_target = "{target}"
+leg_notional_target = "{target}"{refresh}
 
 [polymarket]
 assets = ["1", "2"]
@@ -251,18 +261,23 @@ def _resolve_text(text: str) -> ResolvedArbExec:
         return resolve(load_config(path))
 
 
-def _execution(target: str = "2", max_signal_age_ms: str = "1000") -> ResolvedExecution:
+def _execution(
+    target: str = "2", max_signal_age_ms: str = "1000", balance_refresh_ms: str = "60000"
+) -> ResolvedExecution:
     """Build validated execution settings for a direct planner call.
 
     Args:
         target: Cheapest-leg notional target in USDC.
         max_signal_age_ms: Signal and leg age limit in milliseconds.
+        balance_refresh_ms: Balance-ledger maintenance interval in milliseconds.
 
     Returns:
         The execution settings the planner reads.
     """
     return ResolvedExecution(
-        leg_notional_target=Decimal(target), max_signal_age_ms=int(max_signal_age_ms)
+        leg_notional_target=Decimal(target),
+        max_signal_age_ms=int(max_signal_age_ms),
+        balance_refresh_ms=int(balance_refresh_ms),
     )
 
 
@@ -423,7 +438,11 @@ class _FakeExecutionClient(ExecutionClient):
     exactly one order per leg and issued no cancel, retry or compensating order.
     A scripted outcome that is an exception is raised instead of returned, which
     is how an ambiguous transport failure reaches the service, and an optional
-    gate holds the submission open so a test can keep an attempt in flight.
+    gate holds the submission open so a test can keep an attempt in flight. It
+    also implements :class:`~src.execution.client.BalanceQuery`: a scripted
+    balance list answers ``available_balance`` reads in order (the last value
+    repeats), and no script makes every read fail the way an unreadable venue
+    does.
     """
 
     def __init__(
@@ -431,6 +450,7 @@ class _FakeExecutionClient(ExecutionClient):
         venue: Venue,
         outcomes: Mapping[str, OrderResult | Exception],
         gate: asyncio.Event | None = None,
+        balance_script: Sequence[Decimal] | None = None,
     ) -> None:
         """Record every order and answer each one from the scripted outcome map.
 
@@ -441,11 +461,17 @@ class _FakeExecutionClient(ExecutionClient):
                 of returned, and an unscripted asset fails the test.
             gate: When set, ``place_order`` waits for it, holding the attempt in
                 flight until the test releases it.
+            balance_script: Balances ``available_balance`` answers with, one per
+                read until the script is exhausted, then the last repeats;
+                ``None`` makes every balance read raise, as an unreadable
+                venue would.
         """
         self._venue = venue
         self._outcomes = dict(outcomes)
         self._gate = gate
+        self._balance_script = list(balance_script) if balance_script is not None else []
         self.orders: list[StandardOrder] = []
+        self.balance_reads = 0
         self.closed = False
 
     async def place_order(self, order: StandardOrder) -> OrderResult:
@@ -473,6 +499,23 @@ class _FakeExecutionClient(ExecutionClient):
             raise outcome
         return outcome
 
+    async def available_balance(self) -> Decimal:
+        """Answer the ledger's balance read with the next scripted venue balance.
+
+        Returns:
+            The next scripted balance, or the last one once the script ran out.
+
+        Raises:
+            ExecutionError: When no balance was scripted, the way an unreadable
+                venue or a failing transport would.
+        """
+        self.balance_reads += 1
+        if not self._balance_script:
+            raise ExecutionError(f"no scripted USDC balance for {self._venue}")
+        if len(self._balance_script) > 1:
+            return self._balance_script.pop(0)
+        return self._balance_script[0]
+
     async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
         """Fail the test: the strategy must never cancel an order itself.
 
@@ -489,6 +532,31 @@ class _FakeExecutionClient(ExecutionClient):
     async def aclose(self) -> None:
         """Mark the fake closed, so a test can prove the service owns its clients."""
         self.closed = True
+
+
+async def _await_reads(clients: Sequence[_FakeExecutionClient], reads: int) -> None:
+    """Wait until every fake client has served the expected number of balance reads.
+
+    The settle path adopts a venue's balance right after its read returns, so
+    the extra loop turns after the reads land also let the adoption reach the
+    ledger before the test publishes the next signal.
+
+    Args:
+        clients: The fake clients whose balance reads are awaited.
+        reads: Number of balance reads each fake must have served.
+
+    Raises:
+        AssertionError: If the reads do not land within a bounded wait.
+    """
+    for _ in range(200):
+        if all(client.balance_reads >= reads for client in clients):
+            break
+        await asyncio.sleep(0.005)
+    else:
+        raise AssertionError(
+            f"balance reads did not land: {[client.balance_reads for client in clients]}"
+        )
+    await _drain(5)
 
 
 def _filled(
@@ -509,7 +577,9 @@ def _filled(
 
 
 async def _one_report(
-    signal: ArbSignal, clients: Mapping[Venue, ExecutionClient] | None = None
+    signal: ArbSignal,
+    clients: Mapping[Venue, ExecutionClient] | None = None,
+    balances: Mapping[Venue, Decimal] | None = None,
 ) -> ExecutionReport:
     """Publish one signal through a fresh execution service and return its report.
 
@@ -517,6 +587,8 @@ async def _one_report(
         signal: The signal to publish; it must be freshly stamped to pass the
             planner's own freshness gate.
         clients: Armed venue clients, or None for observation mode.
+        balances: Optional per-venue USDC seed for the balance gate; it needs
+            armed clients to exist.
 
     Returns:
         The single report the service published for the synthetic signal.
@@ -524,7 +596,7 @@ async def _one_report(
     bus = EventBus()
     resolved = _resolve_text(_config_text())
     service = ArbExecutionService(
-        bus, resolved.pairs, resolved.execution, resolved.polymarket_metadata, clients
+        bus, resolved.pairs, resolved.execution, resolved.polymarket_metadata, clients, balances
     )
     reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
     task = asyncio.create_task(service.run(), name="ArbExecutionService")
@@ -621,6 +693,7 @@ class ArbExecConfigTests(unittest.TestCase):
 
         self.assertEqual(resolved.execution.leg_notional_target, 2)
         self.assertEqual(resolved.execution.max_signal_age_ms, 1000)
+        self.assertEqual(resolved.execution.balance_refresh_ms, 60_000)
         self.assertEqual(resolved.polymarket_assets, ("1", "2"))
         self.assertEqual(resolved.hyperliquid_coins, ("#44650", "#44651"))
         self.assertEqual(len(resolved.polymarket_metadata), 2)
@@ -628,6 +701,24 @@ class ArbExecConfigTests(unittest.TestCase):
         self.assertEqual(len(resolved.pairs[0].legs), 2)
         self.assertEqual(resolved.pairs[1].legs[1].venue, "hyperliquid")
         self.assertEqual(len(resolved.pairs[2].legs), 3)
+
+    def test_balance_refresh_ms_override_is_resolved(self) -> None:
+        """Carry an explicit balance-ledger TTL into the resolved execution settings."""
+        resolved = _resolve_text(_config_text(balance_refresh_ms="250"))
+
+        self.assertEqual(resolved.execution.balance_refresh_ms, 250)
+
+    def test_non_positive_balance_refresh_ms_is_rejected(self) -> None:
+        """Reject a balance-ledger TTL that would never fire."""
+        with self.assertRaisesRegex(ConfigError, "balance_refresh_ms must be >= 0"):
+            _resolve_text(_config_text(balance_refresh_ms="-1"))
+        with self.assertRaisesRegex(ConfigError, "balance_refresh_ms must be > 0"):
+            _resolve_text(_config_text(balance_refresh_ms="0"))
+
+    def test_malformed_balance_refresh_ms_is_rejected(self) -> None:
+        """Reject a balance-ledger TTL that is not an integer."""
+        with self.assertRaisesRegex(ConfigError, "balance_refresh_ms must be a non-negative"):
+            _resolve_text(_config_text(balance_refresh_ms="soon"))
 
     def test_target_below_confirmed_minimum_is_rejected(self) -> None:
         """Reject a finite target below the confirmed one-USDC minimum."""
@@ -1098,6 +1189,512 @@ class ArbExecAttemptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([leg.status for leg in report.legs], ["planned", "planned"])
 
 
+class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the per-venue balance ledger and the reserve-on-accept gate."""
+
+    async def test_short_venue_skips_the_whole_attempt_before_any_order(self) -> None:
+        """Skip every leg when one venue cannot cover its own legs' notional."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        report = await _one_report(
+            _signal(),
+            {"polymarket": pm, "hyperliquid": hl},
+            balances={"polymarket": Decimal("20"), "hyperliquid": Decimal("4.10")},
+        )
+
+        self.assertEqual(report.status, "skipped")
+        self.assertEqual(
+            report.error,
+            "hyperliquid balance 4.10 < required 16.00 for its legs:"
+            " attempt skipped until the venue can cover the order",
+        )
+        self.assertIsNone(report.requested_size)
+        self.assertIsNone(report.total_notional)
+        self.assertEqual([leg.status for leg in report.legs], ["planned", "planned"])
+        self.assertEqual(pm.orders, [])
+        self.assertEqual(hl.orders, [])
+
+    async def test_same_venue_legs_sum_into_one_requirement(self) -> None:
+        """Gate a two-leg single-venue pair against one summed venue requirement."""
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10")), "2": _filled("0xdef456", Decimal("0.80"))},
+        )
+        report = await _one_report(
+            _signal(
+                legs=_PM_PAIR_LEGS,
+                prices=(Decimal("0.10"), Decimal("0.80")),
+                pair_id=1,
+            ),
+            {"polymarket": pm},
+            balances={"polymarket": Decimal("10")},
+        )
+
+        self.assertEqual(report.status, "skipped")
+        assert report.error is not None
+        self.assertIn("polymarket balance 10 < required 18.0000 for its legs", report.error)
+        self.assertEqual(pm.orders, [])
+
+    async def test_available_exactly_at_the_requirement_trades(self) -> None:
+        """Let a venue whose balance equals its legs' sum cover the attempt."""
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10")), "2": _filled("0xdef456", Decimal("0.80"))},
+        )
+        report = await _one_report(
+            _signal(
+                legs=_PM_PAIR_LEGS,
+                prices=(Decimal("0.10"), Decimal("0.80")),
+                pair_id=1,
+            ),
+            {"polymarket": pm},
+            balances={"polymarket": Decimal("18.00")},
+        )
+
+        self.assertEqual(report.status, "filled")
+        self.assertEqual(len(pm.orders), 2)
+
+    async def test_funded_pair_trades_unchanged(self) -> None:
+        """Keep a fully funded armed attempt trading as the gate would never touch it."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        report = await _one_report(
+            _signal(),
+            {"polymarket": pm, "hyperliquid": hl},
+            balances={"polymarket": Decimal("20"), "hyperliquid": Decimal("20")},
+        )
+
+        self.assertEqual(report.status, "filled")
+        self.assertEqual(len(pm.orders), 1)
+        self.assertEqual(len(hl.orders), 1)
+
+    async def test_venue_without_a_ledger_entry_is_fail_closed(self) -> None:
+        """Skip the attempt when a leg venue's balance is not known at all."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        report = await _one_report(
+            _signal(),
+            {"polymarket": pm, "hyperliquid": hl},
+            balances={"polymarket": Decimal("20")},
+        )
+
+        self.assertEqual(report.status, "skipped")
+        assert report.error is not None
+        self.assertIn("no known balance for venue hyperliquid", report.error)
+        self.assertEqual(pm.orders, [])
+        self.assertEqual(hl.orders, [])
+
+    async def test_clients_without_a_seed_trade_ungated(self) -> None:
+        """Keep an armed-but-unseeded service trading exactly as before the gate."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        report = await _one_report(_signal(), {"polymarket": pm, "hyperliquid": hl})
+
+        self.assertEqual(report.status, "filled")
+        self.assertEqual(len(pm.orders), 1)
+        self.assertEqual(len(hl.orders), 1)
+
+    async def test_balances_without_clients_are_rejected(self) -> None:
+        """Refuse a ledger seed on an observation-mode service."""
+        resolved = _resolve_text(_config_text())
+        with self.assertRaisesRegex(ValueError, "balances require armed clients"):
+            ArbExecutionService(
+                EventBus(),
+                resolved.pairs,
+                resolved.execution,
+                resolved.polymarket_metadata,
+                None,
+                {"polymarket": Decimal("20")},
+            )
+
+    async def test_skipped_attempt_latches_nothing(self) -> None:
+        """Re-judge every signal: two short-balance signals each get their own skip."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        bus = EventBus()
+        resolved = _resolve_text(_config_text())
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("1.00"), "hyperliquid": Decimal("20")},
+        )
+        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            bus.publish(_signal())
+            second = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        reason = (
+            "polymarket balance 1.00 < required 2.00 for its legs:"
+            " attempt skipped until the venue can cover the order"
+        )
+        for report in (first, second):
+            self.assertEqual(report.status, "skipped")
+            self.assertEqual(report.error, reason)
+        self.assertEqual(pm.orders, [])
+        self.assertEqual(hl.orders, [])
+
+    async def test_in_flight_reservation_makes_an_overlapping_attempt_skip(self) -> None:
+        """Price an in-flight attempt into a second attempt's gate on the same venue.
+
+        Pair 2 reserves 2 USDC on Polymarket and 16 on Hyperliquid while its
+        legs sit in flight. Pair 3 needs 18 of Polymarket (both legs sum) and
+        16 of Hyperliquid, so with 20 seeded per venue the reservation leaves
+        Hyperliquid 4 available and pair 3 is skipped whole — while a third
+        signal after pair 2 settles trades normally, proving the reservation
+        is released and nothing is latched. The settle re-adopts each venue's
+        own balance answer, scripted back to 20 here, so the third attempt is
+        judged on the venue's word rather than on the spent estimate.
+        """
+        gate = asyncio.Event()
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10")), "2": _filled("0xdef456", Decimal("0.80"))},
+            gate=gate,
+            balance_script=[Decimal("20")],
+        )
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {
+                "#44650": _filled(44651, Decimal("0.80"), cloid="0xcloid"),
+                "#44651": _filled(44661, Decimal("0.80")),
+            },
+            gate=gate,
+            balance_script=[Decimal("20")],
+        )
+        pair3_prices = (Decimal("0.10"), Decimal("0.80"), Decimal("0.80"))
+        pair3_sizes = (Decimal("100"), Decimal("100"), Decimal("100"))
+        bus = EventBus()
+        resolved = _resolve_text(_config_text())
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("20"), "hyperliquid": Decimal("20")},
+        )
+        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            while not pm.orders:
+                await _drain(1)
+            bus.publish(
+                _signal(legs=_PAIR3_LEGS, prices=pair3_prices, sizes=pair3_sizes, pair_id=3)
+            )
+            skipped = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(skipped.pair_id, 3)
+            self.assertEqual(skipped.status, "skipped")
+            self.assertEqual(
+                skipped.error,
+                "hyperliquid balance 4.00 < required 16.00 for its legs:"
+                " attempt skipped until the venue can cover the order",
+            )
+            self.assertEqual(len(pm.orders), 1)
+            self.assertEqual(len(hl.orders), 1)
+
+            gate.set()
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(first.pair_id, 2)
+            self.assertEqual(first.status, "filled")
+            await _await_reads([pm, hl], 1)
+
+            bus.publish(
+                _signal(legs=_PAIR3_LEGS, prices=pair3_prices, sizes=pair3_sizes, pair_id=3)
+            )
+            third = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(third.pair_id, 3)
+        self.assertEqual(third.status, "filled")
+        self.assertEqual(len(pm.orders), 3)
+        self.assertEqual(len(hl.orders), 2)
+
+
+class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the ledger's settle accounting and its refresh triggers, offline.
+
+    Every test drives the real service over the bus with fake clients whose
+    ``available_balance`` answers are scripted, so the settle adjustment, the
+    settle re-adoption, the evidence-forced re-adoption and the TTL
+    maintenance sweep are all observable through the gate's own skip reasons
+    without any venue connection.
+    """
+
+    def _service(
+        self,
+        clients: Mapping[Venue, _FakeExecutionClient],
+        balances: Mapping[Venue, Decimal],
+        balance_refresh_ms: str = "60000",
+    ) -> tuple[ArbExecutionService, EventBus, asyncio.Queue[ExecutionReport]]:
+        """Build a seeded armed service on a fresh bus and subscribe to its reports.
+
+        Args:
+            clients: Armed fake clients, keyed by venue.
+            balances: The per-venue USDC seed for the ledger.
+            balance_refresh_ms: The ledger's maintenance interval.
+
+        Returns:
+            The service, its bus and the queue its reports are published to.
+        """
+        bus = EventBus()
+        resolved = _resolve_text(_config_text(balance_refresh_ms=balance_refresh_ms))
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            clients,
+            balances,
+        )
+        return service, bus, bus.subscribe({ExecutionReport})
+
+    async def test_settle_adopts_the_venue_answer_over_the_estimate(self) -> None:
+        """Charge the actual spend at settle, then replace the estimate with the venue's.
+
+        Pair 2 spends 2 USDC on Polymarket and 16 on Hyperliquid, so the
+        adjusted estimates are 18.00 and 4.00; the venues answer 17.50 and
+        3.40, and the next signals are gated on those adopted numbers —
+        pair 3 misses Polymarket by 0.50 and pair 2 misses Hyperliquid, each
+        with the venue's own figure in its skip reason.
+        """
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10"))},
+            balance_script=[Decimal("17.50")],
+        )
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {"#44650": _filled(44651, Decimal("0.80"))},
+            balance_script=[Decimal("3.40")],
+        )
+        service, bus, reports = self._service(
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("20"), "hyperliquid": Decimal("20")},
+        )
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(first.status, "filled")
+            await _await_reads([pm, hl], 1)
+
+            bus.publish(
+                _signal(
+                    legs=_PAIR3_LEGS,
+                    prices=(Decimal("0.10"), Decimal("0.80"), Decimal("0.80")),
+                    sizes=(Decimal("100"), Decimal("100"), Decimal("100")),
+                    pair_id=3,
+                )
+            )
+            second = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            bus.publish(_signal())
+            third = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(second.status, "skipped")
+        assert second.error is not None
+        self.assertIn("polymarket balance 17.50 < required 18.00 for its legs", second.error)
+        self.assertEqual(third.status, "skipped")
+        assert third.error is not None
+        self.assertIn("hyperliquid balance 3.40 < required 16.00 for its legs", third.error)
+        self.assertEqual(len(pm.orders), 1)
+        self.assertEqual(len(hl.orders), 1)
+
+    async def test_settle_keeps_the_adjusted_estimate_when_the_refresh_fails(self) -> None:
+        """Gate on the spend-adjusted estimate when the venue cannot be re-read.
+
+        Pair 2 spends 2 USDC on Polymarket out of a 19.00 seed, so the adjusted
+        estimate is 17.00; the balance re-read fails (no scripted answer), the
+        estimate stays, and pair 3 — which needs 18.0000 of Polymarket — is
+        skipped on it rather than on the stale 19.00 seed.
+        """
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        service, bus, reports = self._service(
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("19.00"), "hyperliquid": Decimal("20")},
+        )
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(first.status, "filled")
+            await _await_reads([pm, hl], 1)
+
+            bus.publish(
+                _signal(
+                    legs=_PAIR3_LEGS,
+                    prices=(Decimal("0.10"), Decimal("0.80"), Decimal("0.80")),
+                    sizes=(Decimal("100"), Decimal("100"), Decimal("100")),
+                    pair_id=3,
+                )
+            )
+            second = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(second.status, "skipped")
+        assert second.error is not None
+        self.assertIn("polymarket balance 17.00 < required 18.00 for its legs", second.error)
+
+    async def test_unknown_leg_is_charged_its_full_requested_notional(self) -> None:
+        """Reserve the conservative cost of a leg whose outcome stayed unknown.
+
+        Pair 2's Hyperliquid leg dies ambiguously, so the settle charges its
+        full 16.00 requested notional against the 17.00 seed and the next
+        signal finds only 1.00 available there — the conservative interim
+        accounting before any venue answer can correct it.
+        """
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": RuntimeError("transport hiccup")})
+        service, bus, reports = self._service(
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("20"), "hyperliquid": Decimal("17.00")},
+        )
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(first.status, "partial")
+            await _await_reads([pm, hl], 1)
+
+            bus.publish(
+                _signal(
+                    legs=_PAIR3_LEGS,
+                    prices=(Decimal("0.10"), Decimal("0.80"), Decimal("0.80")),
+                    sizes=(Decimal("100"), Decimal("100"), Decimal("100")),
+                    pair_id=3,
+                )
+            )
+            second = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(second.status, "skipped")
+        assert second.error is not None
+        self.assertIn("hyperliquid balance 1.00 < required 16.00 for its legs", second.error)
+
+    async def test_insufficient_balance_evidence_forces_a_venue_refresh(self) -> None:
+        """Re-adopt a venue whose leg was rejected for insufficient funds.
+
+        Pair 2's Hyperliquid leg is rejected with ``Insufficient margin`` and
+        nothing was spent there, so only the evidence trigger re-reads it; the
+        venue answers 10.00 and the next signal for the pair is skipped on
+        that answer instead of trading against the stale 20.00 seed.
+        Polymarket, whose leg filled, is re-adopted by the settle trigger.
+        """
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10"))},
+            balance_script=[Decimal("17.50")],
+        )
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {"#44650": _result("error", error="Insufficient margin")},
+            balance_script=[Decimal("10.00")],
+        )
+        service, bus, reports = self._service(
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("20"), "hyperliquid": Decimal("20")},
+        )
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(_signal())
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(first.status, "partial")
+            await _await_reads([pm, hl], 1)
+
+            bus.publish(_signal())
+            second = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            bus.publish(
+                _signal(legs=_PM_PAIR_LEGS, prices=(Decimal("0.10"), Decimal("0.80")), pair_id=1)
+            )
+            third = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(second.status, "skipped")
+        assert second.error is not None
+        self.assertIn("hyperliquid balance 10.00 < required 16.00 for its legs", second.error)
+        self.assertEqual(third.status, "skipped")
+        assert third.error is not None
+        self.assertIn("polymarket balance 17.50 < required 18.0000 for its legs", third.error)
+
+    async def test_maintenance_loop_adopts_a_topped_up_balance(self) -> None:
+        """Make an operator top-up visible within one TTL interval.
+
+        Polymarket is seeded at 1.00, so pair 1 is skipped whole; the
+        maintenance loop then re-adopts the venue's 25.00 answer, and the very
+        next signal for the pair trades. The sweep covers every ledger venue,
+        so Hyperliquid is re-adopted to 5.00 in the same pass.
+        """
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10")), "2": _filled("0xdef456", Decimal("0.80"))},
+            balance_script=[Decimal("25.00")],
+        )
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {"#44650": _filled(44651, Decimal("0.80"))},
+            balance_script=[Decimal("5.00")],
+        )
+        service, bus, reports = self._service(
+            {"polymarket": pm, "hyperliquid": hl},
+            {"polymarket": Decimal("1.00"), "hyperliquid": Decimal("20")},
+            balance_refresh_ms="20",
+        )
+        task = asyncio.create_task(service.run(), name="ArbExecutionService")
+        try:
+            bus.publish(
+                _signal(legs=_PM_PAIR_LEGS, prices=(Decimal("0.10"), Decimal("0.80")), pair_id=1)
+            )
+            first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            self.assertEqual(first.status, "skipped")
+            assert first.error is not None
+            self.assertIn("polymarket balance 1.00 < required 18.00", first.error)
+            await _await_reads([pm, hl], 1)
+
+            bus.publish(
+                _signal(legs=_PM_PAIR_LEGS, prices=(Decimal("0.10"), Decimal("0.80")), pair_id=1)
+            )
+            second = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            bus.publish(_signal())
+            third = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            await service.shutdown()
+
+        self.assertEqual(second.status, "filled")
+        self.assertEqual(third.status, "skipped")
+        assert third.error is not None
+        self.assertIn("hyperliquid balance 5.00 < required 16.00 for its legs", third.error)
+        self.assertEqual(len(pm.orders), 2)
+
+
 class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
     """Prove one attempted report reaches its parquet dataset and the telegram sink."""
 
@@ -1404,11 +2001,13 @@ def _client_mock(assets: Sequence[str] = ()) -> MagicMock:
             cached, so the arm log can count them.
 
     Returns:
-        A mock client: ``preload_metadata`` returns a cache of that size and
-        ``aclose`` is awaitable, so the execution service can own and close it.
+        A mock client: ``preload_metadata`` returns a cache of that size,
+        ``available_balance`` answers a 20 USDC seed, and ``aclose`` is
+        awaitable, so the execution service can own and close it.
     """
     client = MagicMock()
     client.preload_metadata.return_value = dict.fromkeys(assets)
+    client.available_balance = AsyncMock(return_value=Decimal("20"))
     client.aclose = AsyncMock()
     return client
 
@@ -1701,6 +2300,85 @@ class ArbExecArmTests(unittest.TestCase):
             self.assertTrue(hl_class.called)
             pm_class.assert_not_called()
             pm_wallet.assert_not_called()
+
+    def test_arm_refuses_when_a_venue_balance_cannot_be_seeded(self) -> None:
+        """Exit non-zero when an armed venue's USDC balance read fails."""
+        pm = _client_mock(("1", "2"))
+        pm.available_balance = AsyncMock(side_effect=ExecutionError("CLOB transport failure"))
+        hl = _client_mock()
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient", return_value=pm),
+                patch.object(entry, "HyperliquidExecutionClient", return_value=hl),
+                patch.object(entry, "run_all") as run_all,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm"])
+        self.assertEqual(raised.exception.code, 1)
+        logged = "\n".join(lines)
+        self.assertIn("--arm refused before any order", logged)
+        self.assertIn("polymarket balance seed failed", logged)
+        self.assertIn("CLOB transport failure", logged)
+        run_all.assert_not_called()
+        hl.available_balance.assert_not_awaited()
+
+    def test_arm_refuses_a_client_that_cannot_report_a_balance(self) -> None:
+        """Exit non-zero when an armed client lacks the BalanceQuery capability."""
+        pm = _client_mock(("1", "2"))
+        del pm.available_balance
+        hl = _client_mock()
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient", return_value=pm),
+                patch.object(entry, "HyperliquidExecutionClient", return_value=hl),
+                patch.object(entry, "run_all") as run_all,
+                self.assertRaises(SystemExit) as raised,
+            ):
+                main([str(path), "--arm"])
+        self.assertEqual(raised.exception.code, 1)
+        logged = "\n".join(lines)
+        self.assertIn("--arm refused before any order", logged)
+        self.assertIn("polymarket execution client cannot report a balance", logged)
+        run_all.assert_not_called()
+        hl.available_balance.assert_not_awaited()
+
+    def test_arm_seeds_each_venue_balance_and_wires_the_ledger(self) -> None:
+        """Log one seeded balance line per venue and gate the armed run on them."""
+        pm = _client_mock(("1", "2"))
+        pm.available_balance = AsyncMock(return_value=Decimal("20"))
+        hl = _client_mock()
+        hl.available_balance = AsyncMock(return_value=Decimal("4.10"))
+        recorder = _RunRecorder()
+        with TemporaryDirectory() as directory:
+            path = self._config(directory)
+            with (
+                patch.dict("os.environ", _ARM_ENV, clear=True),
+                _captured_logs() as lines,
+                patch.object(entry, "PolymarketExecutionClient", return_value=pm),
+                patch.object(entry, "HyperliquidExecutionClient", return_value=hl),
+                patch.object(entry, "run_all", recorder),
+            ):
+                main([str(path), "--arm"])
+            logged = "\n".join(lines)
+            self.assertIn("armed polymarket: seeded USDC balance 20", logged)
+            self.assertIn("armed hyperliquid: seeded USDC balance 4.10", logged)
+            pm.available_balance.assert_awaited_once()
+            hl.available_balance.assert_awaited_once()
+            recorder.shutdown()
+            report = asyncio.run(_single_report(recorder, _signal()))
+
+        self.assertEqual(report.status, "skipped")
+        self.assertEqual(
+            report.error,
+            "hyperliquid balance 4.10 < required 16.00 for its legs:"
+            " attempt skipped until the venue can cover the order",
+        )
 
     def test_unknown_pair_is_rejected_before_anything_is_armed(self) -> None:
         """Exit non-zero for an unconfigured pair id, listing the ids that exist."""

@@ -13,7 +13,10 @@ Order conversion produces the exchange's ``a,b,p,s,r,t,c`` wire shape and
 :class:`HyperliquidExecutionClient` signs and POSTs it over one long-lived
 ``httpx.AsyncClient``. The client performs exactly one POST per call and never
 retries: an ambiguous transport failure raises ``ExecutionError`` carrying the
-assigned cloid so the operator can cancel-by-cloid before re-placing.
+assigned cloid so the operator can cancel-by-cloid before re-placing. The same
+transport serves the unsigned info endpoint, where
+:meth:`HyperliquidExecutionClient.available_balance` reads the account's
+withdrawable USDC for the ``BalanceQuery`` capability.
 """
 
 import secrets
@@ -39,6 +42,9 @@ from src.venues.hyperliquid.signing import sign_l1_action
 
 EXCHANGE_URL: Final = "https://api.hyperliquid.xyz/exchange"
 """Mainnet exchange endpoint; the only environment in v1."""
+
+INFO_URL: Final = "https://api.hyperliquid.xyz/info"
+"""Mainnet info endpoint: unsigned read requests for account-level state."""
 
 DEFAULT_TIMEOUT_S: Final = 10.0
 """Default HTTP timeout for one exchange call, in seconds."""
@@ -427,6 +433,43 @@ def _parse_cancel_response(body: dict[str, Any], cloid: str | None) -> CancelRes
     raise ExecutionError(f"unrecognized cancel status: {status!r}", client_order_id=cloid)
 
 
+def parse_withdrawable(body: Any) -> Decimal:
+    """Parse the account's withdrawable USDC from a ``clearinghouseState`` body.
+
+    The parsed value is the account-level USDC unencumbered for trading: the
+    venue's own answer to "how much can this account still spend". Parsing
+    fails closed — a body without a well-formed ``withdrawable`` is rejected
+    rather than defaulted, because a defaulted balance is a guess the gate
+    would spend against.
+
+    Args:
+        body: Decoded ``POST /info`` JSON body for ``type``
+            ``clearinghouseState``. The numeric fields arrive as decimal
+            strings per the exchange's convention.
+
+    Returns:
+        The ``withdrawable`` amount as an exact finite Decimal.
+
+    Raises:
+        ExecutionError: If the body is not a mapping, is an error response, or
+            lacks a finite numeric ``withdrawable``.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected clearinghouseState body shape: {body!r}")
+    if "error" in body:
+        raise ExecutionError(f"clearinghouseState rejected the request: {body['error']!r}")
+    raw = body.get("withdrawable")
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        raise ExecutionError(f"missing numeric withdrawable in clearinghouseState: {raw!r}")
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation as exc:
+        raise ExecutionError(f"malformed withdrawable in clearinghouseState: {raw!r}") from exc
+    if not value.is_finite():
+        raise ExecutionError(f"non-finite withdrawable in clearinghouseState: {raw!r}")
+    return value
+
+
 class HlExecutionConfig(Struct):
     """Transport configuration for :class:`HyperliquidExecutionClient`.
 
@@ -445,7 +488,10 @@ class HyperliquidExecutionClient:
     used as an async context manager or closed explicitly with :meth:`aclose`.
     It performs exactly one POST per call and never retries: a transport failure
     whose outcome is unknown raises ``ExecutionError`` carrying the cloid so the
-    order can be reconciled via ``cancelByCloid``.
+    order can be reconciled via ``cancelByCloid``. It additionally implements
+    the optional :class:`~src.execution.client.BalanceQuery` capability with
+    :meth:`available_balance`, an unsigned info read of the account's
+    withdrawable USDC.
     """
 
     def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:
@@ -517,6 +563,7 @@ class HyperliquidExecutionClient:
         nonce = self._next_nonce()
         signature = sign_l1_action(self._account, action, None, nonce, None, True)
         return await self._post(
+            self._config.base_url,
             {
                 "action": action,
                 "nonce": nonce,
@@ -525,11 +572,13 @@ class HyperliquidExecutionClient:
             cloid,
         )
 
-    async def _post(self, payload: dict[str, Any], cloid: str | None) -> dict[str, Any]:
-        """POST one signed payload to the exchange, classifying transport failures.
+    async def _post(self, url: str, payload: dict[str, Any], cloid: str | None) -> dict[str, Any]:
+        """POST one payload onto the venue, classifying transport failures.
 
         Args:
-            payload: The ``action``/``nonce``/``signature`` request body.
+            url: Endpoint to POST to — the exchange endpoint for signed
+                actions, the info endpoint for unsigned reads.
+            payload: The JSON request body.
             cloid: Cloid the payload belongs to, carried on any failure.
 
         Returns:
@@ -541,22 +590,20 @@ class HyperliquidExecutionClient:
         """
         ref = cloid if cloid is not None else "-"
         try:
-            response = await self._transport().post(self._config.base_url, json=payload)
+            response = await self._transport().post(url, json=payload)
         except httpx.HTTPError as exc:
-            logger.warning("exchange POST failed (cloid {}): {}", ref, exc)
-            raise ExecutionError(
-                f"exchange transport failure: {exc}", client_order_id=cloid
-            ) from exc
+            logger.warning("venue POST failed -> {} (cloid {}): {}", url, ref, exc)
+            raise ExecutionError(f"venue transport failure: {exc}", client_order_id=cloid) from exc
         if response.status_code != 200:
-            logger.warning("exchange returned HTTP {} (cloid {})", response.status_code, ref)
+            logger.warning("venue returned HTTP {} (cloid {})", response.status_code, ref)
             raise ExecutionError(
-                f"exchange returned HTTP {response.status_code}", client_order_id=cloid
+                f"venue returned HTTP {response.status_code}", client_order_id=cloid
             )
         try:
             body: dict[str, Any] = response.json()
         except ValueError as exc:
             raise ExecutionError(
-                "exchange returned a non-JSON response", client_order_id=cloid
+                "venue returned a non-JSON response", client_order_id=cloid
             ) from exc
         return body
 
@@ -628,6 +675,27 @@ class HyperliquidExecutionClient:
         normalized = _validate_cloid(cloid)
         body = await self._sign_and_post(cancel_by_cloid_action(asset_id, normalized), normalized)
         return _parse_cancel_response(body, normalized)
+
+    async def available_balance(self) -> Decimal:
+        """Fetch the account-level USDC balance unencumbered for trading.
+
+        One unsigned ``POST /info`` request with ``type`` ``clearinghouseState``
+        and no nonce or signature: info reads carry no action to hash. The
+        venue's ``withdrawable`` field is the balance not encumbered by open
+        orders or positions — the number the balance gate spends against. The
+        result is never cached; each call re-reads the venue.
+
+        Returns:
+            The withdrawable USDC amount as an exact finite Decimal.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed clearinghouseState payload.
+        """
+        body = await self._post(
+            INFO_URL, {"type": "clearinghouseState", "user": self._account.address}, None
+        )
+        return parse_withdrawable(body)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
