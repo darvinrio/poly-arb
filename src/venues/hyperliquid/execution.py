@@ -16,7 +16,9 @@ retries: an ambiguous transport failure raises ``ExecutionError`` carrying the
 assigned cloid so the operator can cancel-by-cloid before re-placing. The same
 transport serves the unsigned info endpoint, where
 :meth:`HyperliquidExecutionClient.available_balance` reads the account's
-withdrawable USDC for the ``BalanceQuery`` capability.
+spot USDC — HIP-4 outcome markets settle against the spot wallet, not perp
+margin — the balance duty :class:`~src.execution.client.ExecutionClient`
+puts on every client.
 """
 
 import secrets
@@ -433,41 +435,54 @@ def _parse_cancel_response(body: dict[str, Any], cloid: str | None) -> CancelRes
     raise ExecutionError(f"unrecognized cancel status: {status!r}", client_order_id=cloid)
 
 
-def parse_withdrawable(body: Any) -> Decimal:
-    """Parse the account's withdrawable USDC from a ``clearinghouseState`` body.
+def parse_spot_available(body: Any) -> Decimal:
+    """Parse the account's available spot USDC from a ``spotClearinghouseState`` body.
 
-    The parsed value is the account-level USDC unencumbered for trading: the
-    venue's own answer to "how much can this account still spend". Parsing
-    fails closed — a body without a well-formed ``withdrawable`` is rejected
-    rather than defaulted, because a defaulted balance is a guess the gate
-    would spend against.
+    The parsed value is the account-level spot USDC unencumbered for trading:
+    the USDC entry's ``total`` minus its ``hold``, the latter being what open
+    spot orders have reserved. Parsing fails closed — a body without a
+    well-formed USDC entry is rejected rather than defaulted, because a
+    defaulted balance is a guess the gate would spend against.
 
     Args:
         body: Decoded ``POST /info`` JSON body for ``type``
-            ``clearinghouseState``. The numeric fields arrive as decimal
+            ``spotClearinghouseState``. The numeric fields arrive as decimal
             strings per the exchange's convention.
 
     Returns:
-        The ``withdrawable`` amount as an exact finite Decimal.
+        The unencumbered spot USDC amount as an exact finite Decimal.
 
     Raises:
-        ExecutionError: If the body is not a mapping, is an error response, or
-            lacks a finite numeric ``withdrawable``.
+        ExecutionError: If the body is not a mapping, is an error response,
+            lacks a ``balances`` list with a USDC entry, or any of that entry's
+            numeric fields is missing, malformed or non-finite.
     """
     if not isinstance(body, dict):
-        raise ExecutionError(f"unexpected clearinghouseState body shape: {body!r}")
+        raise ExecutionError(f"unexpected spotClearinghouseState body shape: {body!r}")
     if "error" in body:
-        raise ExecutionError(f"clearinghouseState rejected the request: {body['error']!r}")
-    raw = body.get("withdrawable")
-    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
-        raise ExecutionError(f"missing numeric withdrawable in clearinghouseState: {raw!r}")
-    try:
-        value = Decimal(str(raw))
-    except InvalidOperation as exc:
-        raise ExecutionError(f"malformed withdrawable in clearinghouseState: {raw!r}") from exc
-    if not value.is_finite():
-        raise ExecutionError(f"non-finite withdrawable in clearinghouseState: {raw!r}")
-    return value
+        raise ExecutionError(f"spotClearinghouseState rejected the request: {body['error']!r}")
+    balances = body.get("balances")
+    if not isinstance(balances, list):
+        raise ExecutionError(f"missing balances list in spotClearinghouseState: {balances!r}")
+    entry = next(
+        (item for item in balances if isinstance(item, dict) and item.get("coin") == "USDC"),
+        None,
+    )
+    if entry is None:
+        raise ExecutionError("no USDC entry in spotClearinghouseState balances")
+    fields: dict[str, Decimal] = {}
+    for field in ("total", "hold"):
+        raw = entry.get(field)
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise ExecutionError(f"missing numeric {field} in spot USDC entry: {raw!r}")
+        try:
+            value = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ExecutionError(f"malformed {field} in spot USDC entry: {raw!r}") from exc
+        if not value.is_finite():
+            raise ExecutionError(f"non-finite {field} in spot USDC entry: {raw!r}")
+        fields[field] = value
+    return fields["total"] - fields["hold"]
 
 
 class HlExecutionConfig(Struct):
@@ -488,10 +503,10 @@ class HyperliquidExecutionClient:
     used as an async context manager or closed explicitly with :meth:`aclose`.
     It performs exactly one POST per call and never retries: a transport failure
     whose outcome is unknown raises ``ExecutionError`` carrying the cloid so the
-    order can be reconciled via ``cancelByCloid``. It additionally implements
-    the optional :class:`~src.execution.client.BalanceQuery` capability with
-    :meth:`available_balance`, an unsigned info read of the account's
-    withdrawable USDC.
+    order can be reconciled via ``cancelByCloid``. It also answers
+    :meth:`available_balance`, the balance duty
+    :class:`~src.execution.client.ExecutionClient` puts on every client — an
+    unsigned info read of the account's available spot USDC.
     """
 
     def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:
@@ -679,23 +694,24 @@ class HyperliquidExecutionClient:
     async def available_balance(self) -> Decimal:
         """Fetch the account-level USDC balance unencumbered for trading.
 
-        One unsigned ``POST /info`` request with ``type`` ``clearinghouseState``
-        and no nonce or signature: info reads carry no action to hash. The
-        venue's ``withdrawable`` field is the balance not encumbered by open
-        orders or positions — the number the balance gate spends against. The
+        One unsigned ``POST /info`` request with ``type``
+        ``spotClearinghouseState`` and no nonce or signature: info reads carry
+        no action to hash. HIP-4 outcome markets settle against the spot
+        wallet, so the gate spends against its USDC entry's ``total`` minus
+        its ``hold`` — the balance not reserved by open spot orders. The
         result is never cached; each call re-reads the venue.
 
         Returns:
-            The withdrawable USDC amount as an exact finite Decimal.
+            The available spot USDC amount as an exact finite Decimal.
 
         Raises:
             ExecutionError: On transport failure, a non-200 response, a
-                non-JSON body or a malformed clearinghouseState payload.
+                non-JSON body or a malformed spotClearinghouseState payload.
         """
         body = await self._post(
-            INFO_URL, {"type": "clearinghouseState", "user": self._account.address}, None
+            INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
         )
-        return parse_withdrawable(body)
+        return parse_spot_available(body)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

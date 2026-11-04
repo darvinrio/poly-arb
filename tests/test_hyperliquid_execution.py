@@ -1,7 +1,7 @@
 """Tests for Hyperliquid execution: the IOC wire path, notional floor and balance reads.
 
 Nothing here opens a transport: every case converts, wraps, signs or parses in
-process, so the wire mappings, the 1 USDC floor and the ``withdrawable`` parser
+process, so the wire mappings, the 1 USDC floor and the spot balance parser
 are proven without an authenticated request or a live venue read.
 """
 
@@ -21,77 +21,106 @@ from src.venues.hyperliquid.execution import (
     HyperliquidExecutionClient,
     convert_order,
     order_action,
-    parse_withdrawable,
+    parse_spot_available,
 )
 from src.venues.hyperliquid.signing import recover_l1_signer, sign_l1_action
 
-_STATE_BODY: Final[dict[str, Any]] = {
-    "marginSummary": {
-        "accountValue": "20.0",
-        "totalNtlPos": "0.0",
-        "totalRawUsd": "20.0",
-        "totalMarginUsed": "0.0",
-    },
-    "crossMaintenanceMarginUsed": "0.0",
-    "withdrawable": "20.0",
-    "timestamp": 1767000000000,
+_SPOT_BODY: Final[dict[str, Any]] = {
+    "balances": [
+        {
+            "coin": "USDC",
+            "token": 0,
+            "total": "36.90001862",
+            "hold": "0.0",
+            "entryNtl": "0.0",
+        }
+    ],
+    "tokenToAvailableAfterMaintenance": [[0, "36.90001862"]],
 }
-"""Crafted HLPv3 ``clearinghouseState`` info response, mainnet numeric strings."""
+"""Crafted ``spotClearinghouseState`` info response, mainnet numeric strings."""
 
 
-class ParseWithdrawableTests(unittest.TestCase):
-    """Exercise offline ``clearinghouseState`` body parsing, no network."""
+class ParseSpotAvailableTests(unittest.TestCase):
+    """Exercise offline ``spotClearinghouseState`` body parsing, no network."""
 
-    def test_parses_withdrawable_as_exact_decimal(self) -> None:
-        """Read the withdrawable field into an exact Decimal."""
-        self.assertEqual(parse_withdrawable(_STATE_BODY), Decimal("20.0"))
+    def test_parses_total_minus_hold_as_exact_decimal(self) -> None:
+        """Subtract the held amount from the total into an exact Decimal."""
+        self.assertEqual(parse_spot_available(_SPOT_BODY), Decimal("36.90001862"))
+
+    def test_parses_held_balance(self) -> None:
+        """Subtract a nonzero hold, the open-order reservation."""
+        body = dict(_SPOT_BODY, balances=[dict(_SPOT_BODY["balances"][0], total="50", hold="10")])
+
+        self.assertEqual(parse_spot_available(body), Decimal("40"))
 
     def test_parses_differing_precision_strings(self) -> None:
         """Keep every significant digit the venue sends."""
-        high_precision = dict(_STATE_BODY, withdrawable="4.123456789012345678")
-        zero = dict(_STATE_BODY, withdrawable="0")
-        fractional = dict(_STATE_BODY, withdrawable="0.00000001")
+        body = dict(
+            _SPOT_BODY,
+            balances=[
+                dict(_SPOT_BODY["balances"][0], total="4.123456789012345678", hold="0.00000001")
+            ],
+        )
 
-        self.assertEqual(parse_withdrawable(high_precision), Decimal("4.123456789012345678"))
-        self.assertEqual(parse_withdrawable(zero), Decimal("0"))
-        self.assertEqual(parse_withdrawable(fractional), Decimal("0.00000001"))
+        self.assertEqual(parse_spot_available(body), Decimal("4.123456779012345678"))
 
     def test_parses_json_number_values(self) -> None:
-        """Accept a numeric (non-string) withdrawable per JSON coercion."""
-        self.assertEqual(parse_withdrawable(dict(_STATE_BODY, withdrawable=16)), Decimal("16"))
-        self.assertEqual(parse_withdrawable(dict(_STATE_BODY, withdrawable=4.5)), Decimal("4.5"))
+        """Accept numeric (non-string) fields per JSON coercion."""
+        body = dict(_SPOT_BODY, balances=[dict(_SPOT_BODY["balances"][0], total=16, hold=4.5)])
+
+        self.assertEqual(parse_spot_available(body), Decimal("11.5"))
 
     def test_non_mapping_body_raises(self) -> None:
         """Reject a decoded body that is not an object."""
-        for body in (None, [], "clearinghouseState", 20.0):
+        for body in (None, [], "spotClearinghouseState", 20.0):
             with self.assertRaises(ExecutionError):
-                parse_withdrawable(body)
+                parse_spot_available(body)
 
     def test_error_body_raises(self) -> None:
         """Surface a top-level info error as an ExecutionError."""
         body = {"error": "User 0xabc does not exist."}
 
         with self.assertRaisesRegex(ExecutionError, "does not exist"):
-            parse_withdrawable(body)
+            parse_spot_available(body)
 
-    def test_missing_withdrawable_raises(self) -> None:
-        """Reject a shape without a withdrawable field."""
-        body = {"marginSummary": {"accountValue": "20.0"}, "timestamp": 1}
+    def test_missing_balances_raises(self) -> None:
+        """Reject a shape without a balances list."""
+        body = {"tokenToAvailableAfterMaintenance": [[0, "20"]]}
 
-        with self.assertRaisesRegex(ExecutionError, "missing numeric withdrawable"):
-            parse_withdrawable(body)
+        with self.assertRaisesRegex(ExecutionError, "missing balances list"):
+            parse_spot_available(body)
 
-    def test_non_numeric_withdrawable_raises(self) -> None:
-        """Reject a withdrawable that is not a JSON number or numeric string."""
-        for raw in ("free margin", None, True, ["20"], {"usd": 20}):
+    def test_no_usdc_entry_raises(self) -> None:
+        """Reject a balances list without a USDC entry."""
+        body = dict(_SPOT_BODY, balances=[{"coin": "HYPE", "token": 1, "total": "5", "hold": "0"}])
+
+        with self.assertRaisesRegex(ExecutionError, "no USDC entry"):
+            parse_spot_available(body)
+
+    def test_missing_field_raises(self) -> None:
+        """Reject a USDC entry without one of the numeric fields."""
+        for field in ("total", "hold"):
+            entry = {k: v for k, v in _SPOT_BODY["balances"][0].items() if k != field}
+            body = dict(_SPOT_BODY, balances=[entry])
+
+            with self.assertRaisesRegex(ExecutionError, f"missing numeric {field}"):
+                parse_spot_available(body)
+
+    def test_non_numeric_field_raises(self) -> None:
+        """Reject a field that is not a JSON number or numeric string."""
+        for raw in ("free balance", None, True, ["20"], {"usd": 20}):
+            body = dict(_SPOT_BODY, balances=[dict(_SPOT_BODY["balances"][0], total=raw)])
+
             with self.assertRaisesRegex(ExecutionError, "malformed|missing numeric"):
-                parse_withdrawable(dict(_STATE_BODY, withdrawable=raw))
+                parse_spot_available(body)
 
-    def test_non_finite_withdrawable_raises(self) -> None:
-        """Reject a withdrawable that coerces to a non-finite Decimal."""
+    def test_non_finite_field_raises(self) -> None:
+        """Reject a field that coerces to a non-finite Decimal."""
         for raw in ("NaN", "Infinity", "-Infinity", "sNaN"):
-            with self.assertRaisesRegex(ExecutionError, "non-finite withdrawable"):
-                parse_withdrawable(dict(_STATE_BODY, withdrawable=raw))
+            body = dict(_SPOT_BODY, balances=[dict(_SPOT_BODY["balances"][0], hold=raw)])
+
+            with self.assertRaisesRegex(ExecutionError, "non-finite hold"):
+                parse_spot_available(body)
 
 
 _COIN: Final = "#44650"

@@ -6,13 +6,14 @@ per-order result — transport failures, non-200 responses and top-level
 when one exists, because an ambiguous timed-out place is only recoverable via
 ``cancel_by_cloid``; the protocol itself never retries. Client-order-id cancels
 are an optional capability, declared separately by :class:`CloidCancellable`,
-since only venues that let the caller choose a cloid can support them;
-account-level USDC balances are the same kind of optional capability, declared
-by :class:`BalanceQuery` for venues that expose a readable trading balance.
+since only venues that let the caller choose a cloid can support them.
+Account-level USDC balances are not that kind of capability: every execution
+client must answer :meth:`ExecutionClient.available_balance`, because an armed
+run refuses to trade a venue whose balance it cannot read.
 """
 
 from decimal import Decimal
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 from src.execution.models import CancelResult, ExecutionVenue, OrderResult, StandardOrder
 
@@ -42,7 +43,10 @@ class ExecutionClient(Protocol):
 
     Implementations own their transport (one lazily created long-lived client)
     and are used as an async context manager or explicitly closed with
-    :meth:`aclose`. No method retries: a place is attempted exactly once.
+    :meth:`aclose`. No method retries: a place is attempted exactly once. Every
+    implementation reports its venue's account-level trading balance as well:
+    an armed run refuses to trade a venue whose balance it cannot read, so
+    :meth:`available_balance` is a duty of this seam, not an optional capability.
     """
 
     async def place_order(self, order: StandardOrder) -> OrderResult:
@@ -80,6 +84,20 @@ class ExecutionClient(Protocol):
         """
         ...
 
+    async def available_balance(self) -> Decimal:
+        """Return the account-level USDC balance unencumbered for trading.
+
+        Returns:
+            The venue's own withdrawable/available USDC as an exact
+            :class:`~decimal.Decimal`, re-read from the venue on every call —
+            the value is never cached inside the client.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed balance payload.
+        """
+        ...
+
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
         ...
@@ -114,32 +132,5 @@ class CloidCancellable(Protocol):
         Raises:
             ExecutionError: On transport failure, a non-200 response or a
                 top-level ``{"status": "err"}`` payload.
-        """
-        ...
-
-
-@runtime_checkable
-class BalanceQuery(Protocol):
-    """Optional seam for venues that expose an account-level trading balance.
-
-    Declared separately from :class:`ExecutionClient` because not every venue
-    offers a readable USDC balance, and callers — the armed-run balance gate —
-    must probe for the capability instead of assuming it; the protocol is
-    runtime-checkable so ``isinstance`` is that probe. A returned value is
-    the venue's own account-level USDC number unencumbered for trading; no
-    per-asset or margin arithmetic belongs behind this seam.
-    """
-
-    async def available_balance(self) -> Decimal:
-        """Return the account-level USDC balance unencumbered for trading.
-
-        Returns:
-            The venue's own withdrawable/available USDC as an exact
-            :class:`~decimal.Decimal`, re-read from the venue on every call —
-            the value is never cached inside the client.
-
-        Raises:
-            ExecutionError: On transport failure, a non-200 response, a
-                non-JSON body or a malformed balance payload.
         """
         ...

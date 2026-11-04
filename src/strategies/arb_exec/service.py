@@ -18,20 +18,23 @@ IOC/FAK limit at the detected top ask, every leg of the pair is submitted as one
 concurrent set, and each venue's own answer is captured independently into its
 own ``ExecutionLegReport`` before one report for the pair is published.
 
-When the run is armed with a balance ledger, every attempt is also gated on
-venue funds before any order is built: a plan that requires more of a venue's
-USDC than is available — the venue's last known balance minus what other
-in-flight attempts have already reserved — is published as one ``skipped``
-report, whole attempt or nothing. The gate is judged per attempt and never
-latched: a passing attempt reserves its required notional until it settles,
-and the next signal for the pair re-evaluates from scratch. When the attempt
-settles, its reservation is released, each venue it spent from has the money
-that actually left subtracted from the ledger estimate, and the venue's own
-answer is then re-adopted; a leg whose error text carries insufficient-balance
-evidence forces the same re-adoption for its venue even when nothing was
-spent. A maintenance loop re-adopts every armed venue's balance on the
-configured TTL, so an operator top-up becomes visible without an attempt.
-Balance reads happen only on those triggers, never on the order path.
+When the run is armed, the service first seeds its own balance ledger from the
+clients it owns: one account-level USDC read per venue, taken before the pump
+consumes a signal, and a venue whose answer cannot be read refuses the run
+before any order. Every attempt is then gated on venue funds before any order
+is built: a plan that requires more of a venue's USDC than is available — the
+venue's last known balance minus what other in-flight attempts have already
+reserved — is published as one ``skipped`` report, whole attempt or nothing.
+The gate is judged per attempt and never latched: a passing attempt reserves
+its required notional until it settles, and the next signal for the pair
+re-evaluates from scratch. When the attempt settles, its reservation is
+released, each venue it spent from has the money that actually left subtracted
+from the ledger estimate, and the venue's own answer is then re-adopted; a leg
+whose error text carries insufficient-balance evidence forces the same
+re-adoption for its venue even when nothing was spent. A maintenance loop
+re-adopts every armed venue's balance on the configured TTL, so an operator
+top-up becomes visible without an attempt. Balance reads happen only on those
+triggers, never on the order path.
 
 Failures are reported, never managed: nothing is retried, cancelled, sold or
 compensated. A leg whose submission outcome could not be established is
@@ -59,7 +62,7 @@ from script.arb_exec.config import ResolvedExecution, ResolvedPolymarketMarket
 from src.common.models import Venue
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages, Subscriber
-from src.execution.client import BalanceQuery, ExecutionClient, ExecutionError
+from src.execution.client import ExecutionClient, ExecutionError
 from src.execution.models import OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.models import (
@@ -93,16 +96,18 @@ _INSUFFICIENT_BALANCE_MARKERS: Final[tuple[str, ...]] = (
 """Case-insensitive leg error fragments that prove a venue could not cover its leg."""
 
 
+class BalanceSeedError(RuntimeError):
+    """Raised when an armed run cannot seed its ledger from a venue's balance."""
+
+
 class _LedgerBalance(Struct, frozen=True):
     """One venue's known account-level USDC balance in the execution ledger.
 
-    ``balance`` is the venue's last adopted trading balance and
-    ``last_refresh_ms`` the local epoch time it was adopted at; the in-flight
+    ``balance`` is the venue's last adopted trading balance; the in-flight
     reservations are held separately on the service, keyed by attempt.
     """
 
     balance: Decimal
-    last_refresh_ms: int
 
 
 def _now_ms() -> int:
@@ -387,14 +392,14 @@ class ArbExecutionService(Publisher, Subscriber):
     The service holds the resolved pairs for each pair's ``max_size`` and legs,
     the execution limits, and the fixed Polymarket metadata that gives a
     Polymarket leg its size grid. When it is armed it also holds a per-venue
-    USDC balance ledger, seeded by the caller before the run starts: every
-    armed attempt's plan must fit inside each venue's available balance — the
-    venue's balance minus the notional other in-flight attempts have reserved —
-    or the whole attempt is skipped before any order is built. The ledger is
-    re-adopted off the order path: after every settled attempt, when a leg's
-    rejection carries insufficient-balance evidence, and on a periodic
-    maintenance loop at ``balance_refresh_ms``. It is constructed without
-    clients for observation mode, or with one
+    USDC balance ledger, seeded from its own clients at the start of
+    :meth:`run`: every armed attempt's plan must fit inside each venue's
+    available balance — the venue's balance minus the notional other in-flight
+    attempts have reserved — or the whole attempt is skipped before any order
+    is built. The ledger is re-adopted off the order path: after every settled
+    attempt, when a leg's rejection carries insufficient-balance evidence, and
+    on a periodic maintenance loop at ``balance_refresh_ms``. It is constructed
+    without clients for observation mode, or with one
     :class:`~src.execution.client.ExecutionClient` per leg venue to place the
     planned orders; it closes the clients it owns when it shuts down.
     """
@@ -410,9 +415,8 @@ class ArbExecutionService(Publisher, Subscriber):
         execution: ResolvedExecution,
         polymarket_metadata: Mapping[str, ResolvedPolymarketMarket],
         clients: Mapping[Venue, ExecutionClient] | None = None,
-        balances: Mapping[Venue, Decimal] | None = None,
     ) -> None:
-        """Index the pairs by id and keep the execution limits, clients and ledger for planning.
+        """Index the pairs by id and keep the execution limits and clients for planning.
 
         Args:
             bus: Event bus carrying ``ArbSignal`` events; this service
@@ -425,15 +429,8 @@ class ArbExecutionService(Publisher, Subscriber):
             clients: One execution client per leg venue, to place planned orders
                 with; ``None`` for observation mode, where reports stay planned
                 and no order is built. The service owns and closes whatever it
-                is given.
-            balances: The caller-seeded per-venue USDC balance the gate starts
-                from; the armed CLI seeds every venue's balance before the run
-                begins, and an armed service without a seed trades ungated.
-                Requires ``clients`` — the ledger exists only to gate a run
-                that can place orders.
-
-        Raises:
-            ValueError: If a balance ledger is seeded without armed clients.
+                is given, and seeds the armed ledger from these clients when
+                :meth:`run` starts.
         """
         self._pairs: dict[int, ResolvedPair] = {pair.id: pair for pair in pairs}
         self._execution = execution
@@ -441,16 +438,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._clients: dict[Venue, ExecutionClient] | None = (
             None if clients is None else dict(clients)
         )
-        if balances is not None and clients is None:
-            raise ValueError("balances require armed clients: the ledger gates an armed run only")
-        self._ledger: dict[Venue, _LedgerBalance] | None = (
-            None
-            if balances is None
-            else {
-                venue: _LedgerBalance(balance=value, last_refresh_ms=_now_ms())
-                for venue, value in balances.items()
-            }
-        )
+        self._ledger: dict[Venue, _LedgerBalance] = {}
         self._ledger_lock: asyncio.Lock = asyncio.Lock()
         self._attempt_seq: int = 0
         self._reservations: dict[int, dict[Venue, Decimal]] = {}
@@ -459,15 +447,22 @@ class ArbExecutionService(Publisher, Subscriber):
         self._inflight: dict[int, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
-        """Pump fired signals from the bus into one attempt each until cancelled.
+        """Seed the armed ledger, then pump fired signals into one attempt each.
 
-        The queue is type-filtered to ``ArbSignal``, so no other bus traffic
-        reaches the execution service. Each signal is dispatched to its own task,
-        so a pair waiting on a venue round trip never delays another pair's
-        signal — and never pushes it past its own freshness gate. An armed run
-        with a ledger also starts the balance maintenance loop, which is
-        cancelled again when the pump stops.
+        An armed run reads every client's account-level balance once before any
+        signal is consumed, so the gate can never judge an unseeded venue; a
+        failed read refuses the run with :class:`BalanceSeedError`. The queue is
+        type-filtered to ``ArbSignal``, so no other bus traffic reaches the
+        execution service. Each signal is dispatched to its own task, so a pair
+        waiting on a venue round trip never delays another pair's signal — and
+        never pushes it past its own freshness gate. An armed run also starts
+        the balance maintenance loop, which is cancelled again when the pump
+        stops.
+
+        Raises:
+            BalanceSeedError: If any armed venue's balance read fails.
         """
+        await self._seed_ledger()
         maintenance = self._start_maintenance()
         try:
             while True:
@@ -475,6 +470,30 @@ class ArbExecutionService(Publisher, Subscriber):
         finally:
             if maintenance is not None:
                 await self._stop_maintenance(maintenance)
+
+    async def _seed_ledger(self) -> None:
+        """Seed the ledger from every armed client's own balance answer.
+
+        One read per client, off the order path, before the pump consumes a
+        signal. A read that fails for any reason refuses the whole run: an
+        armed run that cannot see what a venue can cover must not send that
+        venue an order. The ledger is published only after every venue
+        answered, so a refused run leaves no partial ledger behind.
+
+        Raises:
+            BalanceSeedError: If any venue's balance read fails.
+        """
+        if self._clients is None:
+            return
+        ledger: dict[Venue, _LedgerBalance] = {}
+        for venue, client in self._clients.items():
+            try:
+                balance = await client.available_balance()
+            except Exception as exc:
+                raise BalanceSeedError(f"{venue} balance seed failed: {exc}") from None
+            ledger[venue] = _LedgerBalance(balance=balance)
+            logger.info("armed {}: seeded USDC balance {}", venue, balance)
+        self._ledger = ledger
 
     async def shutdown(self) -> None:
         """Await every in-flight attempt, then close the clients this service owns.
@@ -523,11 +542,11 @@ class ArbExecutionService(Publisher, Subscriber):
     async def _execute(self, signal: ArbSignal) -> None:
         """Plan one fired signal and publish its single report for the attempt.
 
-        With a balance ledger, the planned order set is gated on venue funds
-        and its required notional reserved before any order is built; when the
-        attempt settles, the reservation is released, each venue the attempt
-        spent from is charged what actually left, and the venues the attempt
-        touched are re-adopted from the venue's own answer.
+        On the armed path the planned order set is gated on venue funds and its
+        required notional reserved before any order is built; when the attempt
+        settles, the reservation is released, each venue the attempt spent from
+        is charged what actually left, and the venues the attempt touched are
+        re-adopted from the venue's own answer.
 
         Args:
             signal: The fired arb signal to act on.
@@ -544,8 +563,7 @@ class ArbExecutionService(Publisher, Subscriber):
         ledger = self._ledger
         reservation: int | None = None
         try:
-            if ledger is not None:
-                reservation = await self._balance_gate(ledger, plan)
+            reservation = await self._balance_gate(ledger, plan)
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
             return
@@ -554,7 +572,7 @@ class ArbExecutionService(Publisher, Subscriber):
             report = await self._attempt(signal, plan, started_ms)
             self._publish(report)
         finally:
-            if reservation is not None and ledger is not None:
+            if reservation is not None:
                 await self._settle(ledger, report, reservation)
 
     def _plan(self, signal: ArbSignal, now_ms: int) -> ExecutionPlan:
@@ -698,41 +716,25 @@ class ArbExecutionService(Publisher, Subscriber):
         """
         self._reservations.pop(seq, None)
 
-    def _balance_client(self, venue: Venue) -> BalanceQuery | None:
-        """Return one armed venue's balance capability, or None when absent.
-
-        Args:
-            venue: The venue whose client is probed for the capability.
-
-        Returns:
-            The venue's client as a :class:`~src.execution.client.BalanceQuery`
-            when it can report a balance, otherwise None.
-        """
-        client = None if self._clients is None else self._clients.get(venue)
-        if client is None or not isinstance(client, BalanceQuery):
-            return None
-        return client
-
     async def _refresh_venue(
         self, ledger: dict[Venue, _LedgerBalance], venue: Venue, context: str
     ) -> None:
         """Re-read one venue's balance and adopt the venue's own answer.
 
-        A refresh failure — a transport problem, a malformed body, or an armed
-        client without the :class:`~src.execution.client.BalanceQuery`
-        capability — keeps the last known value and logs a warning: the ledger
-        is never moved against a venue it could not hear from, and a failed
-        refresh must never fail the attempt that triggered it.
+        A refresh failure — a transport problem or a malformed body — keeps the
+        last known value and logs a warning: the ledger is never moved against
+        a venue it could not hear from, and a failed refresh must never fail the
+        attempt that triggered it.
 
         Args:
             ledger: The armed run's per-venue balance ledger.
             venue: The venue to re-read.
             context: Short reason the refresh fired, for the log line.
         """
-        client = self._balance_client(venue)
+        client = None if self._clients is None else self._clients.get(venue)
         if client is None:
             logger.warning(
-                "{}: {} balance refresh skipped, the armed client cannot report a balance;"
+                "{}: {} balance refresh skipped, no armed client for the venue;"
                 " keeping the ledger estimate",
                 context,
                 venue,
@@ -748,7 +750,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 exc,
             )
             return
-        ledger[venue] = _LedgerBalance(balance=value, last_refresh_ms=_now_ms())
+        ledger[venue] = _LedgerBalance(balance=value)
         logger.info("{}: adopted {} balance {}", context, venue, value)
 
     async def _settle(
@@ -767,7 +769,8 @@ class ArbExecutionService(Publisher, Subscriber):
         from, plus every venue whose leg's rejection carries
         insufficient-balance evidence, is refreshed from the venue's own
         answer. The refresh is off the order path and its failure leaves the
-        adjusted estimate standing.
+        adjusted estimate standing. Every venue the report names is an armed
+        client the seed already read, so the ledger always holds its balance.
 
         Args:
             ledger: The armed run's per-venue balance ledger.
@@ -787,11 +790,8 @@ class ArbExecutionService(Publisher, Subscriber):
             if cost > 0:
                 spent[leg.venue] = spent.get(leg.venue, Decimal(0)) + cost
         for venue, cost in spent.items():
-            entry = ledger.get(venue)
-            if entry is None:
-                continue
-            adjusted = entry.balance - cost
-            ledger[venue] = _LedgerBalance(balance=adjusted, last_refresh_ms=entry.last_refresh_ms)
+            adjusted = ledger[venue].balance - cost
+            ledger[venue] = _LedgerBalance(balance=adjusted)
             logger.info(
                 "ledger: pair {} spent {} on {}, estimated balance {} until the venue answers",
                 report.pair_id,
@@ -801,7 +801,7 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         refreshed: list[Venue] = []
         for venue in (*spent, *evidence):
-            if venue not in refreshed and venue in ledger:
+            if venue not in refreshed:
                 refreshed.append(venue)
         for venue in refreshed:
             await self._refresh_venue(ledger, venue, f"pair {report.pair_id} settle")
@@ -810,12 +810,12 @@ class ArbExecutionService(Publisher, Subscriber):
         """Start the ledger's TTL maintenance loop for an armed, seeded run.
 
         Returns:
-            The maintenance task, or None when the run has no ledger —
-            observation mode, or an armed run whose caller seeded no balance.
+            The maintenance task, or None in observation mode, where there is
+            no ledger and no client to refresh.
         """
-        ledger = self._ledger
-        if ledger is None or not self._clients:
+        if not self._clients:
             return None
+        ledger = self._ledger
         interval_s = self._execution.balance_refresh_ms / 1000
         logger.info(
             "ledger: refreshing {} venue balance(s) every {}ms",
