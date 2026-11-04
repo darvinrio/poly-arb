@@ -33,3 +33,51 @@ uv run python -m script.prototypes.hyperliquid_exec place --asset 14740 --direct
 # resubmit the same cloid to check duplicate-cloid rejection
 uv run python -m script.prototypes.hyperliquid_exec place --asset 14740 --direction buy --size 40 --price 0.374 --cloid 0x8db739d3cc1519ad62f0d476d489fa4b
 ```
+
+arb config commands:
+```sh
+# list upcoming three-way soccer fixtures with tokens, coins and metadata URLs
+uv run arb-config discover --list --days 7
+```
+
+```sh
+# review fixtures interactively and write one match card per accepted fixture
+uv run arb-config discover --days 7 --force
+```
+
+```sh
+# build a complete arb_exec TOML from reviewed cards and validate it
+uv run arb-config build script/arb_config/matches/ucl-fen-liv-2026-11-04.json --out script/arb_exec/fen_v_liv.toml
+```
+
+```sh
+# validate a generated config without starting any connection
+uv run python -m script.arb_exec script/arb_exec/fen_v_liv.toml --validate
+```
+
+hyperliquid outcome lookup (manual token id review):
+```sh
+# find the contest triplet for a fixture; the middle id must be sportsContestDraw2
+# and the pair must be Participant2(home), draw, Participant2(away). Single-team
+# decoys (sportsTournamentParticipant) and fallback/other outcomes show up here too.
+curl -s -X POST https://api.hyperliquid.xyz/info \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"outcomeMeta"}' \
+| tr '}' '\n' | grep -E '"outcome":[0-9]+,' | grep -iE 'liverpool|fenerbahce' \
+| sed 's/,"sideSpecs.*//'
+```
+
+```sh
+# confirm the six coins for a triplet (start outcome id 22240) exist and price
+# sanely: each YES/NO pair should sum to about 1. A wrong id returns an empty
+# book, not an error.
+for coin in '#222400' '#222401' '#222410' '#222411' '#222420' '#222421'; do
+  printf '%s ' "$coin"
+  curl -s -X POST https://api.hyperliquid.xyz/info \
+    -H 'Content-Type: application/json' \
+    -d "{\"type\":\"l2Book\",\"coin\":\"$coin\"}" \
+  | grep -o '"coin":"[^"]*"\|"px":"[^"]*"' | head -2 | tr '\n' ' '
+  echo
+done
+```
+
