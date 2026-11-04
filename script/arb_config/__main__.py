@@ -9,26 +9,28 @@ reviews them one at a time and writes one match card per accepted fixture under
 ``script/arb_config/matches/``. ``--yes`` accepts every matched fixture without
 prompting, which is the only non-interactive way to write cards.
 
-The offline ``build`` command is added in a later task of spec 016.
+The offline ``build`` command turns one or more reviewed match cards into a
+complete ``script.arb_exec`` TOML and validates it with the real execution
+loader before reporting success.
 """
 
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Final
+from typing import Annotated, Final
 
 import httpx
 import typer
 from loguru import logger
 from rich.console import Console
 
-from script.arb_config import review
+from script.arb_config import render, review
 from script.arb_config.gamma import (
     DiscoveryError,
     collect_fixtures,
     fetch_events,
     make_client,
 )
-from script.arb_config.models import Fixture, HyperliquidContest, SkippedEvent
+from script.arb_config.models import CardError, Fixture, HyperliquidContest, SkippedEvent
 from script.arb_config.outcomes import (
     HyperliquidError,
     build_contests,
@@ -41,8 +43,9 @@ from src.common.logs import setup_logging
 USAGE_HINT: Final[str] = (
     "uv run arb-config discover [--list] [--days 7] [--tag soccer] [--limit N]"
     " [--show-skipped] [--no-hyperliquid] [--yes] [--force] [--matches-dir DIR]"
+    "\n  uv run arb-config build CARD [CARD ...] --out PATH"
 )
-"""The full discovery surface, printed when a run cannot proceed."""
+"""The full command surface, printed when a run cannot proceed."""
 
 _SKIPPED_PREVIEW: Final[int] = 3
 """Skipped reasons shown inline even without ``--show-skipped``."""
@@ -207,6 +210,71 @@ def discover(
         console.print(f"  {path}")
     if outcome.failed:
         raise typer.Exit(1)
+
+
+@app.command()
+def build(
+    cards: Annotated[
+        list[Path],
+        typer.Argument(help="One or more reviewed match cards; pair ids follow this order"),
+    ],
+    out: Annotated[Path, typer.Option("--out", "-o", help="Generated arb_exec TOML path")],
+    target: Annotated[str, typer.Option("--target", help="Pair target")] = render.DEFAULT_TARGET,
+    min_size: Annotated[str, typer.Option("--min-size", help="Pair min size")] = (
+        render.DEFAULT_MIN_SIZE
+    ),
+    max_size: Annotated[str, typer.Option("--max-size", help="Pair max size")] = (
+        render.DEFAULT_MAX_SIZE
+    ),
+    edge: Annotated[str, typer.Option("--edge", help="Per-pair edge")] = render.DEFAULT_PAIR_EDGE,
+    cooldown_ms: Annotated[str, typer.Option("--cooldown-ms", help="Per-pair cooldown")] = (
+        render.DEFAULT_PAIR_COOLDOWN_MS
+    ),
+    arb_edge: Annotated[
+        str, typer.Option("--arb-edge", help="Detector default edge used by pairs that omit one")
+    ] = (render.DEFAULT_ARB_EDGE),
+    arb_cooldown_ms: Annotated[
+        str,
+        typer.Option(
+            "--arb-cooldown-ms", help="Detector default cooldown used by pairs that omit one"
+        ),
+    ] = (render.DEFAULT_ARB_COOLDOWN_MS),
+    leg_notional_target: Annotated[
+        str,
+        typer.Option("--leg-notional-target", help="Cheapest-leg notional target in USDC"),
+    ] = render.DEFAULT_LEG_NOTIONAL_TARGET,
+    max_signal_age_ms: Annotated[
+        str,
+        typer.Option("--max-signal-age-ms", help="Maximum accepted signal age in ms"),
+    ] = render.DEFAULT_MAX_SIGNAL_AGE_MS,
+    balance_refresh_ms: Annotated[
+        str,
+        typer.Option("--balance-refresh-ms", help="Balance-ledger refresh interval in ms"),
+    ] = render.DEFAULT_BALANCE_REFRESH_MS,
+) -> None:
+    """Render a complete ``arb_exec`` TOML from reviewed match cards and validate it."""
+    setup_logging("arb_config")
+    options = render.BuildOptions(
+        target=target,
+        min_size=min_size,
+        max_size=max_size,
+        edge=edge,
+        cooldown_ms=cooldown_ms,
+        arb_edge=arb_edge,
+        arb_cooldown_ms=arb_cooldown_ms,
+        leg_notional_target=leg_notional_target,
+        max_signal_age_ms=max_signal_age_ms,
+        balance_refresh_ms=balance_refresh_ms,
+    )
+    try:
+        loaded = tuple(render.load_card(path) for path in cards)
+        text = render.render_toml(loaded, options)
+        written = render.write_toml(text, out)
+        resolved = render.validate_file(written)
+    except (CardError, render.BuildError) as exc:
+        logger.error("{}", exc)
+        raise typer.Exit(1) from None
+    logger.info("pair ids: 1..{}", len(resolved.pairs))
 
 
 def main() -> None:
