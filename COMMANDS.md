@@ -54,3 +54,30 @@ uv run arb-config build script/arb_config/matches/ucl-fen-liv-2026-11-04.json --
 # validate a generated config without starting any connection
 uv run python -m script.arb_exec script/arb_exec/fen_v_liv.toml --validate
 ```
+
+hyperliquid outcome lookup (manual token id review):
+```sh
+# find the contest triplet for a fixture; the middle id must be sportsContestDraw2
+# and the pair must be Participant2(home), draw, Participant2(away). Single-team
+# decoys (sportsTournamentParticipant) and fallback/other outcomes show up here too.
+curl -s -X POST https://api.hyperliquid.xyz/info \
+  -H 'Content-Type: application/json' \
+  -d '{"type":"outcomeMeta"}' \
+| tr '}' '\n' | grep -E '"outcome":[0-9]+,' | grep -iE 'liverpool|fenerbahce' \
+| sed 's/,"sideSpecs.*//'
+```
+
+```sh
+# confirm the six coins for a triplet (start outcome id 22240) exist and price
+# sanely: each YES/NO pair should sum to about 1. A wrong id returns an empty
+# book, not an error.
+for coin in '#222400' '#222401' '#222410' '#222411' '#222420' '#222421'; do
+  printf '%s ' "$coin"
+  curl -s -X POST https://api.hyperliquid.xyz/info \
+    -H 'Content-Type: application/json' \
+    -d "{\"type\":\"l2Book\",\"coin\":\"$coin\"}" \
+  | grep -o '"coin":"[^"]*"\|"px":"[^"]*"' | head -2 | tr '\n' ' '
+  echo
+done
+```
+
