@@ -113,18 +113,23 @@ Hyperliquid info endpoints.
   of silently dropped.
 - **Hyperliquid three-way contests are consecutive id triplets.** Verified live
   against `POST https://api.hyperliquid.xyz/info {"type":"outcomeMeta"}`: a
-  soccer contest is `Participant2(team A)`, `Draw2` or the
-  `template fallback`/`other` draw outcome, `Participant2(team B)` at ids
-  `n`, `n+1`, `n+2` (e.g. `24997 Valencia CF`, `24998 draw`,
-  `24999 Real Madrid`). Outcome coins are `10 * outcome + side`, side `0` = YES,
-  `1` = NO, so the six coins are derivable without a second lookup.
-- **Team matching.** Normalise both names and require a one-to-one match on the
-  two participants. A match on zero or both teams is ambiguous: the fixture is
-  still shown, with its Hyperliquid side marked unmatched, and the human may
-  choose a triplet manually or accept a Polymarket-only card. Hyperliquid
-  metadata carries no kickoff time, so the date always comes from Gamma; name
-  uniqueness within the reviewed window is what makes the match safe, and the
-  human confirms it.
+  soccer contest is `Participant2(home)`, `sportsContestDraw2`,
+  `Participant2(away)` at ids `n`, `n+1`, `n+2` (e.g. `24997 Valencia CF`,
+  `24998 draw`, `24999 Real Madrid`). Hyperliquid lists the pair in
+  home-then-away order, the same direction as the Gamma title. Standalone
+  `template fallback`/`other` outcomes are interleaved *between* contests
+  (e.g. `22238 Real Madrid`, `22239 other`, `22240 Fenerbahce`) and are never a
+  contest's draw, so only a `sportsContestDraw2` middle forms a triplet.
+  Outcome coins are `10 * outcome + side`, side `0` = YES, `1` = NO, so the six
+  coins are derivable without a second lookup.
+- **Team matching is a one-way key.** Match the pair on normalised
+  `(home, away)` exactly; since Hyperliquid never reverses the pair, a triplet
+  that would only match when swapped is treated as no match. A match on zero
+  teams leaves the fixture with its Hyperliquid side marked unmatched, and the
+  human may choose a triplet manually or accept a Polymarket-only card.
+  Hyperliquid metadata carries no kickoff time, so the date always comes from
+  Gamma; name uniqueness within the reviewed window is what makes the match
+  safe, and the human confirms it.
 - **Metadata is fetched only for accepted fixtures.** `tick_size` and
   `neg_risk` come from the public
   `GET https://clob.polymarket.com/book?token_id=<id>` via the existing
@@ -153,12 +158,12 @@ Hyperliquid info endpoints.
   Typer owns `discover`/`build` subcommands, flags and help; questionary owns
   the checkbox fixture selector and per-fixture actions. A non-TTY run must fail
   with an actionable message rather than hang, unless `--list`/`--yes` is used.
-- **Home/away swap is unproven.** The review offers an explicit swap action,
-  but task 3 must decide whether it is actually needed: Gamma titles and
-  Hyperliquid participant order should agree, and the only real mismatch risk is
-  the venue listing the away team first. If review of the live fixtures shows
-  no swaps are ever needed, the action is removed in task 3 rather than carried
-  as dead UI. This is an explicit review question, not a settled design.
+- **Home/away order is fixed, so there is no swap action.** Live review of the
+  7-day window matched 12 fixtures to Hyperliquid triplets and every one listed
+  home first, agreeing with the Gamma title. The review therefore exposes no
+  swap control; a fixture whose only candidate is reversed is logged and shown
+  unmatched, and the human can pick a triplet manually. This is a settled
+  design, not an open question.
 
 ## Heuristics summary
 
@@ -170,9 +175,9 @@ Hyperliquid info endpoints.
 | Draw slot | `groupItemTitle` starts with `Draw` |
 | Team slot | normalised `groupItemTitle` equals normalised home or away |
 | Token side | `outcomes[i]` name is `Yes`/`No`; `clobTokenIds[i]` follows the same index |
-| Hyperliquid contest | consecutive outcome ids `n`, `n+1`, `n+2` = `Participant2`, draw/fallback, `Participant2` |
+| Hyperliquid contest | consecutive outcome ids `n`, `n+1`, `n+2` = `Participant2(home)`, `sportsContestDraw2`, `Participant2(away)`; fallback/other middles are ignored |
 | Hyperliquid coin | `#<10 * outcome + side>`, side `0` = YES, `1` = NO |
-| Hyperliquid match | both normalised participants equal home and away, one-to-one |
+| Hyperliquid match | normalised `(home, away)` equals `(first, second)` exactly; no swap |
 
 ## Key constants / config
 
@@ -216,7 +221,7 @@ build.
 | `script/arb_config/models.py` | new — msgspec structs for Gamma results, fixtures, match cards, token sides |
 | `script/arb_config/gamma.py` | new — events fetch, window paging, three-way classification, metadata fetch |
 | `script/arb_config/outcomes.py` | new — `outcomeMeta` fetch, triplet reconstruction, team matching |
-| `script/arb_config/review.py` | new — questionary review flow, swap decision, tick metadata fetch for accepted fixtures |
+| `script/arb_config/review.py` | new — questionary review flow, metadata fetch for accepted fixtures |
 | `script/arb_config/render.py` | new — match-card read/write and TOML rendering, combination generation |
 | `script/arb_config/__main__.py` | new — typer app: `discover`, `build` |
 | `script/arb_config/matches/.gitkeep` | new — card output directory |
@@ -238,7 +243,7 @@ authorizes task 1.
 | 0 | Review and approve this spec: two-stage card flow, Gamma window rule, slot/token heuristics, Hyperliquid triplet rule, 12-pair combination set, and the explicit home/away-swap review question | Human confirms the card schema, the combination set (`eng_v_esp` patterns only, no neg-risk multi-NO), that metadata is frozen into the card, and that run diagnostics are report-only | — |
 | 1 | Scaffold `script/arb_config` with msgspec models and the Gamma discovery module; add `uv run arb-config discover --list` that prints upcoming three-way fixtures with the six labelled Polymarket tokens and their metadata URLs; no Hyperliquid, review or file writing yet | `uv run arb-config discover --list --days 7` prints a table that includes `Fenerbahçe SK vs. Liverpool FC` with `HOME WIN / DRAW / AWAY WIN` × `YES / NO` rows and a `https://clob.polymarket.com/book?token_id=…` URL per token; ineligible soccer events are reported with a reason; `ruff format`, `ruff check` and `ty` pass | |
 | 2 | Add `script/arb_config/outcomes.py`: fetch `outcomeMeta`, reconstruct consecutive `Participant2`/draw/`Participant2` triplets, normalise and match participants; extend `--list` with the PM+HL match state, the six coins and unmatched/ambiguous flags | The list shows `Fenerbahçe SK vs. Liverpool FC` matched to `#222400/#222401`, `#222410/#222411`, `#222420/#222421`; a deliberately renamed participant shows as unmatched instead of mismatched; `ruff`/`ty` pass | |
-| 3 | Add the questionary review flow and match-card writing: arrow-key fixture selection, per-fixture labelled token panel with metadata URLs and coins, accept / edit token / choose Hyperliquid triplet / skip; fetch `tick_size`/`neg_risk` for accepted fixtures only; write `script/arb_config/matches/<slug>.json` with `--force` guard; **decide from live review whether home/away swap is ever needed and remove the action if not** | Human completes one interactive review for the Fenerbahçe fixture and inspects the written JSON: six Polymarket tokens, six Hyperliquid coins, frozen metadata, no secrets; the swap action is either demonstrated necessary or removed with a note in the spec | |
+| 3 | Add the questionary review flow and match-card writing: arrow-key fixture selection, per-fixture labelled token panel with metadata URLs and coins, accept / edit token / choose Hyperliquid triplet / skip; fetch `tick_size`/`neg_risk` for accepted fixtures only; write `script/arb_config/matches/<slug>.json` with `--force` guard; no home/away swap action (order is fixed, see design decisions) | Human completes one interactive review for the Fenerbahçe fixture and inspects the written JSON: six Polymarket tokens, six Hyperliquid coins, frozen metadata, no secrets; no swap control is present | |
 | 4 | Add `script/arb_config/render.py` and `arb-config build`: deterministic combination generation (12 pairs with HL, 3 without), full TOML with comments, write + `load_config`/`resolve` validation; add `TODO.md` entry | `uv run arb-config build script/arb_config/matches/ucl-fen-liv-2026-11-04.json --out script/arb_exec/fen_v_liv.toml` then `uv run python -m script.arb_exec script/arb_exec/fen_v_liv.toml --validate` exits 0 and logs the 12 resolved pairs; rebuilding the same card is byte-identical; an invalid card exits non-zero naming the failing check | |
 | 5 | Tests and final verification: classification/normalisation/triplet/pairing unit tests, rendered TOML resolves, `TODO.md` and `COMMANDS.md` examples, retrospective and papercuts | `uv run python -m unittest discover -s tests`, `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; human reviews the generated config and the retrospective | |
 
@@ -248,10 +253,8 @@ after the human commits.
 
 ## Open questions to settle during review
 
-- **Home/away swap.** Is the direction ever wrong in practice? The review action
-  exists only until task 3 proves it is needed or removes it.
 - **Kickoff source.** Gamma `endDate`/`gameStartTime` is treated as kickoff;
   confirm that a fixture should be included up to its start (and excluded after),
   not until settlement.
-- **Hyperliquid ambiguity.** If two triplets match the same two teams, the human
-  picks; no automatic tie-break is defined.
+- **Hyperliquid ambiguity.** If two triplets match the same home/away pair, the
+  human picks; no automatic tie-break is defined.

@@ -147,7 +147,9 @@ def _match(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch | 
 
     Hyperliquid lists a contest in home/away order, the same direction as the
     Gamma event title, so the join is deliberately one-way: a reversed pair is
-    a miss (the reviewer picks a triplet manually) rather than a silent swap.
+    a miss (the reviewer picks a triplet manually) rather than a silent swap. A
+    reversed near-miss is logged so an unexpected ordering is visible instead of
+    looking like a plain name mismatch.
 
     Args:
         contest: Reconstructed Hyperliquid contest.
@@ -164,6 +166,15 @@ def _match(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch | 
     if not home or not away or home == away:
         return None
     if first != home or second != away:
+        if first == away and second == home:
+            logger.warning(
+                "Hyperliquid triplet {} lists {} vs {} in reverse of fixture {};"
+                " leaving it unmatched",
+                contest.start_id,
+                contest.first,
+                contest.second,
+                fixture.slug,
+            )
         return None
     return HyperliquidMatch(
         start_id=contest.start_id,
