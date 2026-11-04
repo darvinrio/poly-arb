@@ -103,13 +103,11 @@ class BalanceSeedError(RuntimeError):
 class _LedgerBalance(Struct, frozen=True):
     """One venue's known account-level USDC balance in the execution ledger.
 
-    ``balance`` is the venue's last adopted trading balance and
-    ``last_refresh_ms`` the local epoch time it was adopted at; the in-flight
+    ``balance`` is the venue's last adopted trading balance; the in-flight
     reservations are held separately on the service, keyed by attempt.
     """
 
     balance: Decimal
-    last_refresh_ms: int
 
 
 def _now_ms() -> int:
@@ -493,7 +491,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 balance = await client.available_balance()
             except Exception as exc:
                 raise BalanceSeedError(f"{venue} balance seed failed: {exc}") from None
-            ledger[venue] = _LedgerBalance(balance=balance, last_refresh_ms=_now_ms())
+            ledger[venue] = _LedgerBalance(balance=balance)
             logger.info("armed {}: seeded USDC balance {}", venue, balance)
         self._ledger = ledger
 
@@ -752,7 +750,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 exc,
             )
             return
-        ledger[venue] = _LedgerBalance(balance=value, last_refresh_ms=_now_ms())
+        ledger[venue] = _LedgerBalance(balance=value)
         logger.info("{}: adopted {} balance {}", context, venue, value)
 
     async def _settle(
@@ -771,7 +769,8 @@ class ArbExecutionService(Publisher, Subscriber):
         from, plus every venue whose leg's rejection carries
         insufficient-balance evidence, is refreshed from the venue's own
         answer. The refresh is off the order path and its failure leaves the
-        adjusted estimate standing.
+        adjusted estimate standing. Every venue the report names is an armed
+        client the seed already read, so the ledger always holds its balance.
 
         Args:
             ledger: The armed run's per-venue balance ledger.
@@ -791,11 +790,8 @@ class ArbExecutionService(Publisher, Subscriber):
             if cost > 0:
                 spent[leg.venue] = spent.get(leg.venue, Decimal(0)) + cost
         for venue, cost in spent.items():
-            entry = ledger.get(venue)
-            if entry is None:
-                continue
-            adjusted = entry.balance - cost
-            ledger[venue] = _LedgerBalance(balance=adjusted, last_refresh_ms=entry.last_refresh_ms)
+            adjusted = ledger[venue].balance - cost
+            ledger[venue] = _LedgerBalance(balance=adjusted)
             logger.info(
                 "ledger: pair {} spent {} on {}, estimated balance {} until the venue answers",
                 report.pair_id,
@@ -805,7 +801,7 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         refreshed: list[Venue] = []
         for venue in (*spent, *evidence):
-            if venue not in refreshed and venue in ledger:
+            if venue not in refreshed:
                 refreshed.append(venue)
         for venue in refreshed:
             await self._refresh_venue(ledger, venue, f"pair {report.pair_id} settle")
