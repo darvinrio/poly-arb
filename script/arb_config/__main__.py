@@ -1,10 +1,11 @@
 """CLI entry point for the interactive arb config generator.
 
 ``discover`` fetches upcoming three-way soccer fixtures from Polymarket Gamma
-and, in this stage, prints every fixture with its six labelled tokens and the
-CLOB metadata URL for each. The Hyperliquid match and the interactive review are
-added in later tasks of spec 016; until then a run without ``--list`` refuses
-instead of pretending to review anything.
+and matches each to a Hyperliquid three-way contest reconstructed from
+consecutive ``outcomeMeta`` ids. ``--list`` then prints every fixture with its
+six labelled Polymarket tokens, CLOB metadata URLs and the matching Hyperliquid
+coins. The interactive review is added in a later task of spec 016; until then a
+run without ``--list`` refuses instead of pretending to review anything.
 """
 
 from datetime import UTC, datetime
@@ -25,11 +26,25 @@ from script.arb_config.gamma import (
     make_client,
     metadata_url,
 )
-from script.arb_config.models import Fixture, SkippedEvent
+from script.arb_config.models import (
+    Fixture,
+    HyperliquidContest,
+    MatchStatus,
+    Pairing,
+    SkippedEvent,
+)
+from script.arb_config.outcomes import (
+    HyperliquidError,
+    build_contests,
+    fetch_outcome_meta,
+    pair_fixtures,
+)
+from script.arb_config.outcomes import make_client as make_info_client
 from src.common.logs import setup_logging
 
 USAGE_HINT: Final[str] = (
-    "uv run arb-config discover --list [--days 7] [--tag soccer] [--limit N] [--show-skipped]"
+    "uv run arb-config discover --list [--days 7] [--tag soccer] [--limit N]"
+    " [--show-skipped] [--no-hyperliquid]"
 )
 """The only action implemented in the discovery stage."""
 
@@ -55,25 +70,65 @@ def _root() -> None:
     """Manage Polymarket/Hyperliquid match cards and arb_exec configs."""
 
 
-def _print_fixture_listing(fixture: Fixture) -> None:
-    """Print one fixture's six labelled Polymarket tokens and metadata URLs.
+def _print_fixture_listing(pairing: Pairing) -> None:
+    """Print one fixture's six labelled tokens, coins and metadata URLs.
 
     Args:
-        fixture: Classified three-way fixture.
+        pairing: Fixture with its Hyperliquid match state.
     """
+    fixture = pairing.fixture
     console.print()
     console.print(f"[bold]{fixture.title}[/bold]  [cyan]{fixture.kickoff}[/cyan]")
     console.print(f"  slug: {fixture.slug}  neg_risk: {fixture.neg_risk}")
     console.print(f"  event: {event_url(fixture.slug)}")
+    _print_match_state(pairing)
     table = Table(box=box.SIMPLE_HEAD, show_edge=False, pad_edge=False)
     table.add_column("Outcome", style="bold", no_wrap=True)
     table.add_column("Side", no_wrap=True)
     table.add_column("Polymarket token")
+    table.add_column("Hyperliquid coin", no_wrap=True)
     table.add_column("Metadata API", overflow="fold")
-    for label, _key, tokens in fixture.outcome_rows():
-        table.add_row(label, "YES", tokens.yes, metadata_url(tokens.yes))
-        table.add_row(label, "NO", tokens.no, metadata_url(tokens.no))
+    for label, _key, polymarket, hyperliquid in pairing.coin_rows():
+        if hyperliquid is None:
+            table.add_row(
+                label, "YES", polymarket.yes, "[dim]—[/dim]", metadata_url(polymarket.yes)
+            )
+            table.add_row(label, "NO", polymarket.no, "[dim]—[/dim]", metadata_url(polymarket.no))
+            continue
+        table.add_row(
+            label,
+            "YES",
+            polymarket.yes,
+            hyperliquid.yes,
+            metadata_url(polymarket.yes),
+        )
+        table.add_row(
+            label,
+            "NO",
+            polymarket.no,
+            hyperliquid.no,
+            metadata_url(polymarket.no),
+        )
     console.print(table)
+
+
+def _print_match_state(pairing: Pairing) -> None:
+    """Print the Hyperliquid match status for one fixture.
+
+    Args:
+        pairing: Fixture with its Hyperliquid match state.
+    """
+    if pairing.match is not None:
+        console.print(
+            f"  hyperliquid: [green]matched[/green] triplet {pairing.match.start_id}"
+            f" ({pairing.match.home} / {pairing.match.away})"
+        )
+        return
+    if pairing.status is MatchStatus.AMBIGUOUS:
+        candidates = ", ".join(str(candidate) for candidate in pairing.candidates)
+        console.print(f"  hyperliquid: [yellow]ambiguous[/yellow] triplets {candidates}")
+        return
+    console.print("  hyperliquid: [yellow]unmatched[/yellow] no contest for both participants")
 
 
 def _print_skipped(skipped: list[SkippedEvent], *, show_all: bool) -> None:
@@ -121,12 +176,42 @@ def _discover_fixtures(*, tag: str, days: int) -> tuple[list[Fixture], list[Skip
     return fixtures, skipped
 
 
+def _hyperliquid_contests(*, enabled: bool) -> list[HyperliquidContest]:
+    """Fetch and reconstruct the Hyperliquid three-way contests.
+
+    Args:
+        enabled: When false, skip the network call and return no contests.
+
+    Returns:
+        Contests in outcome-id order, empty when disabled.
+
+    Raises:
+        typer.Exit: Exit 1 when the catalogue cannot be read.
+    """
+    if not enabled:
+        return []
+    try:
+        with make_info_client() as client:
+            outcomes = fetch_outcome_meta(client)
+    except HyperliquidError as exc:
+        logger.error("{}; rerun with --no-hyperliquid to list without matching", exc)
+        raise typer.Exit(1) from None
+    contests = build_contests(outcomes)
+    logger.info("reconstructed {} Hyperliquid three-way contest(s)", len(contests))
+    return contests
+
+
 @app.command()
 def discover(
     days: int = typer.Option(7, "--days", "-d", min=1, max=60, help="Days ahead to include"),
     tag: str = typer.Option("soccer", "--tag", help="Gamma tag slug"),
     limit: int = typer.Option(0, "--limit", min=0, help="Print at most N fixtures (0 = all)"),
     show_skipped: bool = typer.Option(False, "--show-skipped", help="List every skipped event"),
+    no_hyperliquid: bool = typer.Option(
+        False,
+        "--no-hyperliquid",
+        help="Skip the Hyperliquid outcomeMeta fetch and matching",
+    ),
     list_only: bool = typer.Option(
         False,
         "--list",
@@ -139,14 +224,22 @@ def discover(
         logger.error("interactive review is not implemented yet; run: {}", USAGE_HINT)
         raise typer.Exit(1)
     fixtures, skipped = _discover_fixtures(tag=tag, days=days)
-    shown = fixtures if limit == 0 else fixtures[:limit]
-    for fixture in shown:
-        _print_fixture_listing(fixture)
+    contests = _hyperliquid_contests(enabled=not no_hyperliquid)
+    pairings = pair_fixtures(fixtures, contests)
+    shown = pairings if limit == 0 else pairings[:limit]
+    for pairing in shown:
+        _print_fixture_listing(pairing)
     _print_skipped(skipped, show_all=show_skipped)
+    matched = sum(1 for pairing in pairings if pairing.match is not None)
     console.print()
     console.print(
-        f"[green]{len(fixtures)} three-way fixture(s) in the next {days} day(s)[/green]"
-        + (f"; showing {len(shown)}" if len(shown) != len(fixtures) else "")
+        f"[green]{len(pairings)} three-way fixture(s) in the next {days} day(s)[/green]"
+        + (
+            f", {matched} matched to Hyperliquid"
+            if not no_hyperliquid
+            else ", Hyperliquid matching skipped"
+        )
+        + (f"; showing {len(shown)}" if len(shown) != len(pairings) else "")
     )
 
 
