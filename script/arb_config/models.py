@@ -3,7 +3,8 @@
 Gamma returns large untyped JSON objects; only the fields this tool needs are
 declared, and everything else is ignored. The decoded structs are then reduced
 to a :class:`Fixture`, the six labelled Polymarket tokens that the review UI and
-the match card both operate on.
+the match card both operate on. :class:`MatchCard` freezes a reviewed fixture —
+tokens, coins and metadata — for the offline builder.
 """
 
 from enum import StrEnum
@@ -157,6 +158,166 @@ class HyperliquidMatch(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     home_win: TokenSide
     draw: TokenSide
     away_win: TokenSide
+
+
+class CardMarket(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Frozen CLOB metadata for one Polymarket token in a match card."""
+
+    tick_size: str
+    neg_risk: bool
+
+
+class CardOutcome(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One outcome slot as frozen into a match card.
+
+    The Hyperliquid side is ``None`` for a Polymarket-only card, so the builder
+    knows which half of its combination set is unavailable.
+    """
+
+    polymarket: TokenSide
+    hyperliquid: TokenSide | None = None
+
+
+class MatchCard(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """One reviewed fixture: the durable input to the offline builder.
+
+    The card is the single source of truth between the networked ``discover``
+    stage and the offline ``build`` stage. It carries the fixture identity, the
+    six Polymarket tokens grouped by outcome, the same six Hyperliquid coins
+    when the fixture was matched and the frozen CLOB metadata for every
+    Polymarket token.
+    """
+
+    slug: str
+    title: str
+    kickoff: str
+    home: str
+    away: str
+    outcomes: dict[str, CardOutcome]
+    polymarket_markets: dict[str, CardMarket] = msgspec.field(default_factory=dict)
+
+    def outcome(self, key: str) -> CardOutcome:
+        """Return one outcome slot, or raise when the card is incomplete.
+
+        Args:
+            key: Outcome key, one of :data:`OUTCOME_KEYS`.
+
+        Returns:
+            The frozen outcome slot.
+
+        Raises:
+            KeyError: If the card has no such slot.
+        """
+        try:
+            return self.outcomes[key]
+        except KeyError:
+            raise KeyError(f"match card {self.slug} has no {key!r} outcome") from None
+
+    def token_ids(self) -> tuple[str, ...]:
+        """Return every Polymarket token id in outcome and side order.
+
+        Returns:
+            Six token ids: ``home_win`` YES/NO, ``draw`` YES/NO, ``away_win``
+            YES/NO.
+        """
+        return tuple(
+            token
+            for key in OUTCOME_KEYS
+            for token in (self.outcome(key).polymarket.yes, self.outcome(key).polymarket.no)
+        )
+
+    def coin_ids(self) -> tuple[str, ...]:
+        """Return every Hyperliquid coin the card recorded, in pair order.
+
+        Returns:
+            Six coins for a complete card, empty when no slot has a Hyperliquid
+            side, or just the matched subset for a partial card.
+        """
+        return tuple(
+            coin
+            for key in OUTCOME_KEYS
+            if (side := self.outcome(key).hyperliquid) is not None
+            for coin in (side.yes, side.no)
+        )
+
+
+class CardError(Exception):
+    """Raised when a match card is malformed or incomplete."""
+
+
+def validate_card(card: MatchCard) -> None:
+    """Check that a card carries all three outcomes and all token metadata.
+
+    Args:
+        card: Card to check, normally just decoded from disk.
+
+    Raises:
+        CardError: If a slot is missing or unknown, a token id repeats, or a
+            Polymarket token has no frozen metadata.
+    """
+    missing = [key for key in OUTCOME_KEYS if key not in card.outcomes]
+    if missing:
+        raise CardError(f"match card {card.slug} is missing outcome(s): {', '.join(missing)}")
+    unknown = [key for key in card.outcomes if key not in OUTCOME_KEYS]
+    if unknown:
+        raise CardError(f"match card {card.slug} has unknown outcome(s): {', '.join(unknown)}")
+    tokens = [token for key in OUTCOME_KEYS for token in _token_pair(card, key)]
+    duplicates = sorted({token for token in tokens if tokens.count(token) > 1})
+    if duplicates:
+        raise CardError(
+            f"match card {card.slug} repeats Polymarket token(s): {', '.join(duplicates)}"
+        )
+    absent = [token for token in tokens if token not in card.polymarket_markets]
+    if absent:
+        raise CardError(
+            f"match card {card.slug} has no frozen metadata for token(s): {', '.join(absent)}"
+        )
+
+
+def _token_pair(card: MatchCard, key: str) -> tuple[str, str]:
+    """Return one slot's Polymarket YES/NO token ids.
+
+    Args:
+        card: Card being checked.
+        key: Outcome key, one of :data:`OUTCOME_KEYS`.
+
+    Returns:
+        The YES and NO token ids.
+    """
+    side = card.outcome(key).polymarket
+    return side.yes, side.no
+
+
+def encode_card(card: MatchCard) -> str:
+    """Render a match card as reviewable, newline-terminated JSON.
+
+    Args:
+        card: Validated card to encode.
+
+    Returns:
+        Indented JSON text.
+    """
+    return msgspec.json.format(msgspec.json.encode(card), indent=2).decode() + "\n"
+
+
+def decode_card(text: str) -> MatchCard:
+    """Decode and validate a match card.
+
+    Args:
+        text: JSON text read from a card file.
+
+    Returns:
+        The validated card.
+
+    Raises:
+        CardError: If the text does not decode into a complete card.
+    """
+    try:
+        card = msgspec.json.decode(text, type=MatchCard)
+    except (msgspec.DecodeError, msgspec.ValidationError) as exc:
+        raise CardError(f"invalid match card: {exc}") from None
+    validate_card(card)
+    return card
 
 
 class MatchStatus(StrEnum):

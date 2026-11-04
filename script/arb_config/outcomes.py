@@ -60,6 +60,10 @@ class HyperliquidError(Exception):
     """Raised when Hyperliquid ``outcomeMeta`` cannot be read or decoded."""
 
 
+class MatchError(Exception):
+    """Raised when a manually chosen triplet cannot be oriented to a fixture."""
+
+
 def outcome_coin(outcome_id: int, side: int) -> str:
     """Derive one Hyperliquid outcome coin from its id and side.
 
@@ -184,6 +188,77 @@ def _match(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch | 
         draw=contest.draw_coins,
         away_win=contest.second_coins,
     )
+
+
+def match_from_contest(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch:
+    """Orient an operator-chosen contest onto a fixture's home/away slots.
+
+    The automatic join requires venue order, but a manually chosen triplet is
+    mapped by participant name in either direction, so a reversed listing still
+    assigns the right coins to the fixture's own slots.
+
+    Args:
+        contest: The contest the operator picked.
+        fixture: Polymarket fixture with its Gamma home/away order.
+
+    Returns:
+        The match oriented to the fixture's home and away slots.
+
+    Raises:
+        MatchError: If the contest does not list exactly the fixture's two
+            teams, in either order.
+    """
+    home = normalize_team(fixture.home)
+    away = normalize_team(fixture.away)
+    first = normalize_team(contest.first)
+    second = normalize_team(contest.second)
+    if first == home and second == away:
+        return HyperliquidMatch(
+            start_id=contest.start_id,
+            home=contest.first,
+            away=contest.second,
+            home_win=contest.first_coins,
+            draw=contest.draw_coins,
+            away_win=contest.second_coins,
+        )
+    if first == away and second == home:
+        logger.warning(
+            "Hyperliquid triplet {} lists {} vs {} in reverse; mapping coins by name",
+            contest.start_id,
+            contest.first,
+            contest.second,
+        )
+        return HyperliquidMatch(
+            start_id=contest.start_id,
+            home=contest.second,
+            away=contest.first,
+            home_win=contest.second_coins,
+            draw=contest.draw_coins,
+            away_win=contest.first_coins,
+        )
+    raise MatchError(
+        f"triplet {contest.start_id} lists {contest.first} vs {contest.second},"
+        f" not {fixture.home} vs {fixture.away}"
+    )
+
+
+def contest_by_start_id(contests: list[HyperliquidContest], start_id: int) -> HyperliquidContest:
+    """Find a reconstructed contest by its first outcome id.
+
+    Args:
+        contests: Reconstructed contests, as returned by :func:`build_contests`.
+        start_id: The contest's first outcome id.
+
+    Returns:
+        The matching contest.
+
+    Raises:
+        MatchError: If no contest starts at that id.
+    """
+    for contest in contests:
+        if contest.start_id == start_id:
+            return contest
+    raise MatchError(f"no Hyperliquid contest starts at outcome id {start_id}")
 
 
 def pair_fixtures(
