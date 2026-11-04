@@ -52,13 +52,13 @@ from src.execution.models import (
     TimeInForce,
 )
 from src.venues.polymarket.auth import (
-    BALANCE_ALLOWANCE_PATH,
     CLOB_BASE_URL,
     DEFAULT_TIMEOUT_S,
     ApiKeyCreds,
     PolymarketAuth,
     authenticated_request,
     create_or_derive_api_key,
+    fetch_balance_allowance,
     parse_balance_allowance,
 )
 from src.venues.polymarket.signing import (
@@ -431,7 +431,24 @@ def parse_collateral_balance(body: object) -> Decimal:
         ExecutionError: If the body is not the expected balance/allowances
             object or its balance is negative.
     """
-    balance = parse_balance_allowance(body).balance
+    return _usdc_from_base_units(parse_balance_allowance(body).balance)
+
+
+def _usdc_from_base_units(balance: int) -> Decimal:
+    """Scale a COLLATERAL balance from USDC base units into an exact Decimal.
+
+    A negative balance is rejected rather than spent against: the gate must
+    fail closed on a venue answer it cannot interpret as money.
+
+    Args:
+        balance: Collateral balance in USDC base units.
+
+    Returns:
+        The balance in USDC as an exact finite Decimal.
+
+    Raises:
+        ExecutionError: If the balance is negative.
+    """
     if balance < 0:
         raise ExecutionError(f"negative COLLATERAL balance in balance-allowance: {balance}")
     return Decimal(balance).scaleb(-COLLATERAL_DECIMALS)
@@ -919,12 +936,14 @@ class PolymarketExecutionClient:
 
         One signed L2 ``GET /balance-allowance`` request for the ``COLLATERAL``
         asset type, reusing the L2 credentials derived on first authenticated
-        use. The wallet type matches the order path's own classification —
-        ``0`` when the configured wallet is the signing EOA, ``3`` for a
-        Deposit Wallet — because the CLOB resolves collateral per wallet type.
-        The balance is scaled from USDC base units into a USDC Decimal: the
-        number the balance gate spends against. The result is never cached;
-        each call re-reads the venue.
+        use. The request is built by
+        :func:`~src.venues.polymarket.auth.fetch_balance_allowance`, the single
+        description of that read. The wallet type matches the order path's own
+        classification — ``0`` when the configured wallet is the signing EOA,
+        ``3`` for a Deposit Wallet — because the CLOB resolves collateral per
+        wallet type. The balance is scaled from USDC base units into a USDC
+        Decimal: the number the balance gate spends against. The result is
+        never cached; each call re-reads the venue.
 
         Returns:
             The available USDC balance as an exact finite Decimal.
@@ -935,19 +954,15 @@ class PolymarketExecutionClient:
         """
         credentials = await self._ensure_credentials()
         auth = PolymarketAuth(self._account, credentials)
-        body = await authenticated_request(
+        allowance = await fetch_balance_allowance(
             self._transport(),
             auth,
-            "GET",
-            BALANCE_ALLOWANCE_PATH,
-            params={
-                "asset_type": COLLATERAL_ASSET_TYPE,
-                "signature_type": str(resolve_signature_type(self._account, self._wallet)),
-            },
+            asset_type=COLLATERAL_ASSET_TYPE,
+            signature_type=resolve_signature_type(self._account, self._wallet),
             base_url=self._config.base_url,
             timeout_s=self._config.timeout_s,
         )
-        return parse_collateral_balance(body)
+        return _usdc_from_base_units(allowance.balance)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
