@@ -258,6 +258,10 @@ def _iso_utc(value: datetime) -> str:
 def _kickoff(markets: list[GammaMarket], event: GammaEvent) -> datetime:
     """Read the fixture kickoff from a moneyline market, then the event.
 
+    ``gameStartTime`` is the actual kickoff. ``endDate`` is only a last-resort
+    fallback: it is normally identical but can lag or lead the kickoff in stale
+    data, so using it is logged rather than silent.
+
     Args:
         markets: The event's moneyline markets.
         event: The owning event, whose ``endDate`` is the fallback.
@@ -272,6 +276,11 @@ def _kickoff(markets: list[GammaMarket], event: GammaEvent) -> datetime:
         if market.game_start_time:
             return _parse_time(market.game_start_time, "gameStartTime")
     if event.end_date:
+        logger.warning(
+            "event {} has no gameStartTime; using endDate {} as kickoff",
+            event.slug,
+            event.end_date,
+        )
         return _parse_time(event.end_date, "endDate")
     raise DiscoveryError("event has no gameStartTime or endDate")
 
