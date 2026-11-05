@@ -3,8 +3,8 @@
 The execution command consumes a superset of the detector TOML.  Subscription
 sections, detector defaults and pair declarations use the same shape as
 ``script.arb``; execution adds a finite notional target, a signal-age limit, the
-balance-ledger refresh interval and one authoritative Polymarket metadata entry
-per configured asset.
+balance-ledger refresh interval, one authoritative Polymarket metadata entry per
+configured asset, and an optional ``[risk]`` section for exposure safety.
 
 Decoding intentionally permits an empty pair list and empty metadata list.  The
 operator-provided subscription seeds are therefore readable by the validator,
@@ -46,6 +46,9 @@ DEFAULT_MAX_SIGNAL_AGE_MS: Final[str] = "1000"
 DEFAULT_BALANCE_REFRESH_MS: Final[str] = "60000"
 """Default balance-ledger maintenance interval in milliseconds."""
 
+DEFAULT_MAX_UNMATCHED_USDC: Final[str] = "20"
+"""Default aggregate unmatched-exposure breaker threshold in USDC."""
+
 MIN_LEG_NOTIONAL_TARGET: Final[Decimal] = Decimal("1")
 """Operator-confirmed minimum cheapest-leg notional in USDC."""
 
@@ -70,6 +73,12 @@ class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
     edge: str = DEFAULT_EDGE
     cooldown_ms: str = DEFAULT_COOLDOWN_MS
+
+
+class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Strict fields from the optional ``[risk]`` section."""
+
+    max_unmatched_usdc: str = DEFAULT_MAX_UNMATCHED_USDC
 
 
 class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -120,6 +129,7 @@ class ArbExecConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pairs: list[PairConfig] = msgspec.field(default_factory=list)
     execution: ExecutionConfig = msgspec.field(default_factory=ExecutionConfig)
     arb: ArbDefaults = msgspec.field(default_factory=ArbDefaults)
+    risk: RiskConfig = msgspec.field(default_factory=RiskConfig)
     polymarket: PolymarketConfig | None = None
     hyperliquid: HyperliquidConfig | None = None
 
@@ -130,6 +140,12 @@ class ResolvedExecution(msgspec.Struct, frozen=True):
     leg_notional_target: Decimal
     max_signal_age_ms: int
     balance_refresh_ms: int
+
+
+class ResolvedRisk(msgspec.Struct, frozen=True):
+    """Validated exposure-safety limits."""
+
+    max_unmatched_usdc: Decimal
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -148,6 +164,7 @@ class ResolvedArbExec(msgspec.Struct, frozen=True):
     polymarket_metadata: dict[str, ResolvedPolymarketMarket]
     hyperliquid_coins: tuple[str, ...]
     pairs: tuple[ResolvedPair, ...]
+    risk: ResolvedRisk
 
     @property
     def polymarket_markets(self) -> tuple[ResolvedPolymarketMarket, ...]:
@@ -570,6 +587,22 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
     )
 
 
+def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
+    """Validate the risk section and convert its strings.
+
+    Args:
+        config: Decoded risk section.
+
+    Returns:
+        The resolved exposure-safety limits.
+
+    Raises:
+        ConfigError: If the breaker threshold is not strictly positive.
+    """
+    threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
+    return ResolvedRisk(max_unmatched_usdc=threshold)
+
+
 def _warn_limits(asset_count: int, coin_count: int) -> None:
     """Log non-fatal subscription sanity warnings.
 
@@ -632,6 +665,7 @@ def resolve(config: ArbExecConfig) -> ResolvedArbExec:
     coins = _validate_coins(config.hyperliquid.coins) if config.hyperliquid is not None else ()
     _warn_limits(len(assets), len(coins))
     execution = _resolve_execution(config.execution)
+    risk = _resolve_risk(config.risk)
 
     if not config.pairs:
         raise ConfigError(_incomplete_message(config))
@@ -654,4 +688,5 @@ def resolve(config: ArbExecConfig) -> ResolvedArbExec:
         polymarket_metadata=metadata,
         hyperliquid_coins=coins,
         pairs=pairs,
+        risk=risk,
     )

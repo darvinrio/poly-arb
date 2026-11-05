@@ -5,8 +5,8 @@ import importlib
 import io
 import time
 import unittest
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import ExitStack, contextmanager, redirect_stderr
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import ExitStack, asynccontextmanager, contextmanager, redirect_stderr
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,6 +18,7 @@ import polars as pl
 from eth_account import Account
 from loguru import logger
 
+from script.arb.config import ResolvedPair
 from script.arb_exec import __main__ as entry
 from script.arb_exec.__main__ import (
     _REPORT_FRAGMENT,
@@ -26,6 +27,7 @@ from script.arb_exec.__main__ import (
     PARQUET_MODELS,
     _self_test,
     _wire,
+    format_exposure,
     format_report,
     format_signal,
     main,
@@ -35,6 +37,7 @@ from script.arb_exec.config import (
     ResolvedArbExec,
     ResolvedExecution,
     ResolvedPolymarketMarket,
+    ResolvedRisk,
     load_config,
     resolve,
 )
@@ -52,7 +55,20 @@ from src.execution.models import (
 from src.sinks.parquet.service import DEFAULT_FLUSH_ROWS, ParquetSink
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
-from src.strategies.arb_exec.models import ExecutionLegReport, ExecutionReport
+from src.strategies.arb_exec.exposure import (
+    PositionKey,
+    aggregate_exposure,
+    apply_report,
+    pair_exposure,
+    pair_is_flat,
+    pair_residuals,
+)
+from src.strategies.arb_exec.models import (
+    ExecutionLegReport,
+    ExecutionLegStatus,
+    ExecutionReport,
+    ExposureReport,
+)
 from src.strategies.arb_exec.plan import ExecutionPlan, PreflightError, plan_signal
 from src.strategies.arb_exec.service import (
     ArbExecutionService,
@@ -153,8 +169,9 @@ _EXPECTED_MODELS: Final = {
     Book,
     ArbSignal,
     ExecutionReport,
+    ExposureReport,
 }
-"""The eight event models an observation run records."""
+"""The nine event models an observation run records."""
 
 
 def _config_text(
@@ -501,6 +518,15 @@ class _FakeExecutionClient(ExecutionClient):
         """
         self._seed_balance = balance
 
+    def script(self, asset_id: str, outcome: OrderResult | Exception) -> None:
+        """Replace one asset's answer for every later submission.
+
+        Args:
+            asset_id: The venue-native instrument to re-script.
+            outcome: The next and subsequent answer for that asset.
+        """
+        self._outcomes[asset_id] = outcome
+
     async def place_order(self, order: StandardOrder) -> OrderResult:
         """Record one order and answer with the venue result scripted for it.
 
@@ -667,6 +693,77 @@ async def _one_report(
         await service.shutdown()
 
 
+@asynccontextmanager
+async def _running_armed(
+    clients: Mapping[Venue, _FakeExecutionClient],
+    risk: ResolvedRisk | None = None,
+) -> AsyncIterator[
+    tuple[
+        ArbExecutionService,
+        asyncio.Queue[ExecutionReport],
+        asyncio.Queue[ExposureReport],
+    ]
+]:
+    """Run one armed service across several signals, with both report streams.
+
+    Args:
+        clients: Armed venue fakes; each is seeded with a generous USDC balance
+            before the service reads its ledger.
+        risk: Exposure-safety limits; ``None`` uses the service's default.
+
+    Yields:
+        The running service and the queues its ``ExecutionReport`` and
+        ``ExposureReport`` events land in.
+    """
+    for client in clients.values():
+        client.seed(Decimal("1000"))
+    bus = EventBus()
+    resolved = _resolve_text(_config_text())
+    service = ArbExecutionService(
+        bus,
+        resolved.pairs,
+        resolved.execution,
+        resolved.polymarket_metadata,
+        clients,
+        resolved.polymarket_assets,
+        resolved.hyperliquid_coins,
+        risk,
+    )
+    reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+    exposures: asyncio.Queue[ExposureReport] = bus.subscribe({ExposureReport})
+    task = asyncio.create_task(service.run(), name="ArbExecutionService")
+    try:
+        yield service, reports, exposures
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await service.shutdown()
+
+
+async def _next_report(queue: asyncio.Queue[ExecutionReport]) -> ExecutionReport:
+    """Wait for the next execution report, failing the test instead of hanging.
+
+    Args:
+        queue: The running service's execution-report queue.
+
+    Returns:
+        The next published execution report.
+    """
+    return await asyncio.wait_for(queue.get(), _EVENT_DRAIN_S)
+
+
+async def _next_exposure(queue: asyncio.Queue[ExposureReport]) -> ExposureReport:
+    """Wait for the next exposure report, failing the test instead of hanging.
+
+    Args:
+        queue: The running service's exposure-report queue.
+
+    Returns:
+        The next published exposure report.
+    """
+    return await asyncio.wait_for(queue.get(), _EVENT_DRAIN_S)
+
+
 @contextmanager
 def _captured_logs() -> Iterator[list[str]]:
     """Collect loguru output of a command run, with the command's log setup disabled.
@@ -778,6 +875,23 @@ class ArbExecConfigTests(unittest.TestCase):
         with self.assertRaisesRegex(ConfigError, "balance_refresh_ms must be a non-negative"):
             _resolve_text(_config_text(balance_refresh_ms="soon"))
 
+    def test_risk_defaults_are_resolved(self) -> None:
+        """Default the optional risk section to the operator-confirmed threshold."""
+        resolved = _resolve_text(_config_text())
+
+        self.assertEqual(resolved.risk.max_unmatched_usdc, Decimal("20"))
+
+    def test_risk_threshold_override_is_resolved(self) -> None:
+        """Carry an explicit unmatched-exposure threshold into the resolved risk limits."""
+        resolved = _resolve_text(_config_text(extra='\n[risk]\nmax_unmatched_usdc = "5"\n'))
+
+        self.assertEqual(resolved.risk.max_unmatched_usdc, Decimal("5"))
+
+    def test_non_positive_risk_threshold_is_rejected(self) -> None:
+        """Reject a breaker threshold that would never halt trading."""
+        with self.assertRaisesRegex(ConfigError, "max_unmatched_usdc must be > 0"):
+            _resolve_text(_config_text(extra='\n[risk]\nmax_unmatched_usdc = "0"\n'))
+
     def test_target_below_confirmed_minimum_is_rejected(self) -> None:
         """Reject a finite target below the confirmed one-USDC minimum."""
         with self.assertRaisesRegex(ConfigError, "leg_notional_target.*>= 1"):
@@ -851,6 +965,7 @@ class ArbExecObservationTests(unittest.IsolatedAsyncioTestCase):
                 "book",
                 "arb_signal",
                 "execution_report",
+                "exposure_report",
             },
         )
         self.assertEqual({model for model, _label in specs}, _EXPECTED_MODELS)
@@ -1247,6 +1362,303 @@ class ArbExecAttemptTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(report.status, "planned")
         self.assertEqual([leg.status for leg in report.legs], ["planned", "planned"])
+
+
+class ArbExecExposureMathTests(unittest.TestCase):
+    """Exercise the pure ledger, residual and deduplicated exposure helpers."""
+
+    def _pair(self, pair_id: int) -> ResolvedPair:
+        """Return one fixture pair by id.
+
+        Args:
+            pair_id: The fixture pair to select.
+
+        Returns:
+            The resolved pair.
+        """
+        return next(pair for pair in _resolve_text(_config_text()).pairs if pair.id == pair_id)
+
+    def _leg(
+        self,
+        venue: Venue,
+        asset_id: str,
+        status: ExecutionLegStatus,
+        *,
+        size: str = "2",
+        price: str = "0.10",
+        filled: str | None = None,
+    ) -> ExecutionLegReport:
+        """Build one leg report for a hand-rolled attempt.
+
+        Args:
+            venue: The leg's venue.
+            asset_id: The leg's venue-native instrument.
+            status: The venue's leg status.
+            size: The requested quantity.
+            price: The leg's top ask.
+            filled: The venue's filled quantity; defaults to the requested size
+                for a filled or partial leg.
+
+        Returns:
+            The leg report.
+        """
+        quantity = Decimal(size)
+        if filled is not None:
+            filled_size: Decimal | None = Decimal(filled)
+        elif status in {"filled", "partial"}:
+            filled_size = quantity
+        else:
+            filled_size = None
+        return ExecutionLegReport(
+            venue=venue,
+            asset_id=asset_id,
+            requested_size=quantity,
+            price=Decimal(price),
+            requested_notional=quantity * Decimal(price),
+            status=status,
+            filled_size=filled_size,
+            avg_price=Decimal(price) if filled_size is not None else None,
+        )
+
+    def _report(self, pair_id: int, legs: list[ExecutionLegReport]) -> ExecutionReport:
+        """Wrap hand-rolled legs in an execution report.
+
+        Args:
+            pair_id: The pair the legs belong to.
+            legs: The attempt's legs.
+
+        Returns:
+            The execution report.
+        """
+        return ExecutionReport(
+            pair_id=pair_id,
+            status="partial",
+            detected_ts_ms=_SIGNAL_TS_MS,
+            started_ts_ms=_SIGNAL_TS_MS,
+            completed_ts_ms=_SIGNAL_TS_MS,
+            requested_size=Decimal("2"),
+            cheapest_leg_notional=Decimal("0.20"),
+            total_notional=Decimal("0.20"),
+            legs=legs,
+        )
+
+    def test_buys_accumulate_and_a_residual_is_valued_at_entry(self) -> None:
+        """Keep a completed pair's position when a later attempt fills one more leg."""
+        held: dict[PositionKey, Decimal] = {}
+        cost_basis: dict[PositionKey, Decimal] = {}
+        pair = self._pair(2)
+        first = self._report(
+            2,
+            [
+                self._leg("polymarket", "1", "filled", size="2", price="0.10"),
+                self._leg("hyperliquid", "#44650", "filled", size="2", price="0.80"),
+            ],
+        )
+        second = self._report(
+            2,
+            [
+                self._leg("polymarket", "1", "filled", size="2", price="0.10"),
+                self._leg("hyperliquid", "#44650", "error", size="2", price="0.80"),
+            ],
+        )
+
+        apply_report(held, cost_basis, first)
+        apply_report(held, cost_basis, second)
+
+        self.assertEqual(held[(2, "1")], Decimal("4"))
+        self.assertEqual(held[(2, "#44650")], Decimal("2"))
+        self.assertEqual(cost_basis[(2, "1")], Decimal("0.40"))
+        self.assertEqual(cost_basis[(2, "#44650")], Decimal("1.60"))
+        self.assertEqual(pair_residuals(pair, held), [Decimal("2"), Decimal("0")])
+        self.assertFalse(pair_is_flat(pair, held))
+        self.assertEqual(pair_exposure(pair, held, cost_basis), Decimal("0.20"))
+
+    def test_equal_quantities_are_flat_and_an_unknown_leg_is_held_whole(self) -> None:
+        """Treat a balanced pair as flat and an ambiguous leg conservatively."""
+        held: dict[PositionKey, Decimal] = {}
+        cost_basis: dict[PositionKey, Decimal] = {}
+        pair = self._pair(2)
+
+        apply_report(
+            held,
+            cost_basis,
+            self._report(
+                2,
+                [
+                    self._leg("polymarket", "1", "filled", price="0.10"),
+                    self._leg("hyperliquid", "#44650", "filled", price="0.80"),
+                ],
+            ),
+        )
+        self.assertTrue(pair_is_flat(pair, held))
+        self.assertEqual(pair_exposure(pair, held, cost_basis), Decimal("0"))
+
+        apply_report(
+            held,
+            cost_basis,
+            self._report(
+                2,
+                [self._leg("hyperliquid", "#44650", "unknown", price="0.80")],
+            ),
+        )
+        self.assertEqual(held[(2, "#44650")], Decimal("4"))
+        self.assertFalse(pair_is_flat(pair, held))
+
+    def test_aggregate_counts_one_shared_instrument_once(self) -> None:
+        """Deduplicate a shared token across two pairs before summing exposure."""
+        held: dict[PositionKey, Decimal] = {}
+        cost_basis: dict[PositionKey, Decimal] = {}
+        pairs = {pair.id: pair for pair in _resolve_text(_config_text()).pairs}
+
+        apply_report(
+            held,
+            cost_basis,
+            self._report(
+                1,
+                [
+                    self._leg("polymarket", "1", "filled", price="0.10"),
+                    self._leg("polymarket", "2", "error", price="0.80"),
+                ],
+            ),
+        )
+        apply_report(
+            held,
+            cost_basis,
+            self._report(
+                2,
+                [
+                    self._leg("polymarket", "1", "filled", price="0.10"),
+                    self._leg("hyperliquid", "#44650", "error", price="0.80"),
+                ],
+            ),
+        )
+
+        self.assertEqual(pair_exposure(pairs[1], held, cost_basis), Decimal("0.20"))
+        self.assertEqual(pair_exposure(pairs[2], held, cost_basis), Decimal("0.20"))
+        self.assertEqual(aggregate_exposure(pairs.values(), held, cost_basis), Decimal("0.20"))
+
+
+class ArbExecExposureServiceTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise the ledger, pair latch and breaker on a running armed service."""
+
+    def _clients(
+        self,
+        *,
+        pm_outcomes: Mapping[str, OrderResult | Exception],
+        hl_outcomes: Mapping[str, OrderResult | Exception],
+    ) -> dict[Venue, _FakeExecutionClient]:
+        """Build one fake client per venue with scripted per-asset outcomes.
+
+        Args:
+            pm_outcomes: Polymarket outcomes keyed by asset id.
+            hl_outcomes: Hyperliquid outcomes keyed by coin.
+
+        Returns:
+            The armed client mapping.
+        """
+        return {
+            "polymarket": _FakeExecutionClient("polymarket", pm_outcomes),
+            "hyperliquid": _FakeExecutionClient("hyperliquid", hl_outcomes),
+        }
+
+    async def test_one_leg_fill_latches_the_pair_and_the_next_signal_is_skipped(self) -> None:
+        """Report the exposure, then skip every later signal for the same pair."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={
+                "#44650": _result("error", error="Insufficient margin"),
+            },
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            service.bus.publish(_signal())
+            report = await _next_report(reports)
+            detected = await _next_exposure(exposures)
+
+            self.assertEqual(report.status, "partial")
+            self.assertEqual(detected.action, "detected")
+            self.assertEqual(detected.exposure_after, Decimal("2.00"))
+            self.assertEqual(service._held[(2, "1")], Decimal("20"))
+
+            service.bus.publish(_signal())
+            skipped = await _next_report(reports)
+
+        self.assertEqual(skipped.status, "skipped")
+        assert skipped.error is not None
+        self.assertIn("pair 2 holds unmatched exposure 2.00 USDC on polymarket 1", skipped.error)
+        self.assertIn("attempt skipped until the pair is flat", skipped.error)
+        self.assertEqual(len(clients["polymarket"].orders), 1)
+        self.assertEqual(len(clients["hyperliquid"].orders), 1)
+
+    async def test_a_second_pair_still_trades_while_one_pair_is_latched(self) -> None:
+        """Keep the latch per pair: an unrelated pair still executes."""
+        clients = self._clients(
+            pm_outcomes={
+                "1": _filled("0xabc123", Decimal("0.10")),
+                "2": _filled("0xdef456", Decimal("0.80")),
+            },
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        async with _running_armed(clients) as (service, reports, _exposures):
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+
+            service.bus.publish(_signal(pair_id=1, legs=_PM_PAIR_LEGS))
+            second = await _next_report(reports)
+
+        self.assertEqual(second.status, "filled")
+        self.assertEqual(len(clients["polymarket"].orders), 3)
+
+    async def test_breaker_halts_every_pair_and_publishes_one_halted_report(self) -> None:
+        """Trip once on the threshold, then refuse every later armed attempt."""
+        clients = self._clients(
+            pm_outcomes={
+                "1": _filled("0xabc123", Decimal("0.10")),
+                "2": _filled("0xdef456", Decimal("0.80")),
+            },
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        risk = ResolvedRisk(max_unmatched_usdc=Decimal("1.50"))
+        async with _running_armed(clients, risk) as (service, reports, exposures):
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            self.assertEqual((await _next_exposure(exposures)).action, "detected")
+            halted = await _next_exposure(exposures)
+
+            service.bus.publish(_signal(pair_id=1, legs=_PM_PAIR_LEGS))
+            skipped = await _next_report(reports)
+
+        self.assertEqual(halted.action, "halted")
+        self.assertEqual(halted.exposure_after, Decimal("2.00"))
+        assert halted.error is not None
+        self.assertIn("circuit breaker", halted.error)
+        self.assertEqual(skipped.status, "skipped")
+        assert skipped.error is not None
+        self.assertIn("circuit breaker: unmatched exposure 2.00", skipped.error)
+        self.assertIn("trading halted until the venues confirm flat", skipped.error)
+        self.assertTrue(service._breaker_tripped)
+
+    async def test_shared_token_does_not_trip_the_breaker_twice(self) -> None:
+        """Count one naked token once, however many sibling pairs name it."""
+        clients = self._clients(
+            pm_outcomes={
+                "1": _filled("0xabc123", Decimal("0.10")),
+                "2": _result("error", error="not enough balance"),
+            },
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        risk = ResolvedRisk(max_unmatched_usdc=Decimal("2.50"))
+        async with _running_armed(clients, risk) as (service, reports, exposures):
+            service.bus.publish(_signal(pair_id=1, legs=_PM_PAIR_LEGS))
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            first = await _next_exposure(exposures)
+
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            second = await _next_exposure(exposures)
+
+        self.assertEqual(first.exposure_after, Decimal("2.00"))
+        self.assertEqual(second.exposure_after, Decimal("2.00"))
+        self.assertFalse(service._breaker_tripped)
 
 
 class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):
@@ -1745,15 +2157,16 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
     async def test_insufficient_balance_evidence_forces_a_venue_refresh(self) -> None:
         """Re-adopt a venue whose leg was rejected for insufficient funds.
 
-        Pair 2's Hyperliquid leg is rejected with ``Insufficient margin`` and
-        nothing was spent there, so only the evidence trigger re-reads it; the
-        venue answers 10.00 and the next signal for the pair is skipped on
-        that answer instead of trading against the stale 20.00 seed.
-        Polymarket, whose leg filled, is re-adopted by the settle trigger.
+        Neither leg fills, so the pair is not latched. Pair 2's Hyperliquid leg
+        is rejected with ``Insufficient margin`` and nothing was spent there, so
+        only the evidence trigger re-reads it; the venue answers 10.00 and the
+        next signal for the pair is skipped on that answer instead of trading
+        against the stale 20.00 seed. Polymarket, whose leg the venue also
+        rejected, is re-adopted by the same evidence trigger.
         """
         pm = _FakeExecutionClient(
             "polymarket",
-            {"1": _filled("0xabc123", Decimal("0.10"))},
+            {"1": _result("error", error="Insufficient margin")},
             balance_script=[Decimal("17.50")],
         )
         hl = _FakeExecutionClient(
@@ -1769,7 +2182,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         try:
             bus.publish(_signal())
             first = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
-            self.assertEqual(first.status, "partial")
+            self.assertEqual(first.status, "error")
             await _await_reads([pm, hl], 2)
 
             bus.publish(_signal())
@@ -1849,6 +2262,37 @@ class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
     def setUpClass(cls) -> None:
         """Make the production telegram sink importable without a real bot token."""
         _telegram_sink()
+
+    def test_exposure_formatter_carries_the_action_values_and_exit_leg(self) -> None:
+        """Render an exposure report with its values, error and self-describing leg."""
+        report = ExposureReport(
+            pair_id=2,
+            trigger_detected_ts_ms=_SIGNAL_TS_MS,
+            action="unwound",
+            status="flat",
+            exposure_before=Decimal("2.00"),
+            exposure_after=Decimal("0"),
+            started_ts_ms=_SIGNAL_TS_MS + 10,
+            completed_ts_ms=_SIGNAL_TS_MS + 20,
+            legs=[
+                ExecutionLegReport(
+                    venue="polymarket",
+                    asset_id="1",
+                    requested_size=Decimal("20"),
+                    price=Decimal("0.10"),
+                    requested_notional=Decimal("2.00"),
+                    status="filled",
+                    direction="sell",
+                    filled_size=Decimal("20"),
+                    avg_price=Decimal("0.10"),
+                )
+            ],
+        )
+
+        message = format_exposure(report)
+
+        self.assertIn("EXPOSURE pair 2 unwound/flat: before=2.00 after=0", message)
+        self.assertIn("polymarket 1: sell filled price=0.10 size=20 filled=20@0.10", message)
 
     async def test_attempt_report_lands_in_parquet_and_telegram_with_normalized_oid(self) -> None:
         """Record one partial attempt as a row and one message carrying its oid."""

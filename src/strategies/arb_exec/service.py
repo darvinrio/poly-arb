@@ -36,16 +36,28 @@ re-adopts every armed venue's balance on the configured TTL, so an operator
 top-up becomes visible without an attempt. Balance reads happen only on those
 triggers, never on the order path.
 
-Failures are reported, never managed: nothing is retried, cancelled, sold or
-compensated. A leg whose submission outcome could not be established is
-``unknown`` and keeps the client order id it was sent with, a leg that filled
-while another did not leaves the exposure visible as a ``partial`` pair, and a
-venue that answered ``resting`` or ``pending`` for an immediate-or-cancel order
-is surfaced rather than quietly resolved. One attempt per pair is in flight at a
-time: a signal arriving while its pair is still executing is reported as
-``skipped`` instead of stacked on top of it. The service owns the clients it was
-given and closes them during shutdown, after its in-flight attempts have
-published their reports.
+The armed path also keeps an exposure ledger from the venues' own confirmed
+fill numbers. A one-leg fill, a short fill or an unresolved submission leaves a
+pair with an unmatched residual; the ledger values it at the leg's average
+entry price, latches the pair, and reports it as an ``ExposureReport`` so the
+exposure reaches Telegram and parquet as well as the log. A pair's latch clears
+only when its residual returns to zero, never on a timer. Aggregate exposure is
+deduplicated per ``(venue, asset)`` and, once it crosses
+``risk.max_unmatched_usdc``, trips a run-wide breaker that skips every armed
+attempt until a restart whose arm read finds every venue flat. Adsorbing an
+existing position, repairing a leg and selling a residual are staged in later
+spec tasks; this stage detects and latches, and places no exit order.
+
+Failures are reported, never retried or cancelled. A leg whose submission
+outcome could not be established is ``unknown`` and keeps the client order id it
+was sent with, a leg that filled while another did not leaves the exposure
+visible as a ``partial`` pair and latched, and a venue that answered ``resting``
+or ``pending`` for an immediate-or-cancel order is surfaced rather than quietly
+resolved, with its whole request held conservatively. One attempt per pair is in
+flight at a time: a signal arriving while its pair is still executing is
+reported as ``skipped`` instead of stacked on top of it. The service owns the
+clients it was given and closes them during shutdown, after its in-flight
+attempts have published their reports.
 """
 
 import asyncio
@@ -58,18 +70,33 @@ from loguru import logger
 from msgspec import Struct
 
 from script.arb.config import ResolvedPair
-from script.arb_exec.config import ResolvedExecution, ResolvedPolymarketMarket
+from script.arb_exec.config import (
+    DEFAULT_MAX_UNMATCHED_USDC,
+    ResolvedExecution,
+    ResolvedPolymarketMarket,
+    ResolvedRisk,
+)
 from src.common.models import Venue
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages, Subscriber
 from src.execution.client import ExecutionClient, ExecutionError
 from src.execution.models import OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
+from src.strategies.arb_exec.exposure import (
+    PositionKey,
+    aggregate_exposure,
+    apply_report,
+    exposure_owner,
+    pair_exposure,
+    pair_is_flat,
+)
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
     ExecutionLegStatus,
     ExecutionReport,
     ExecutionReportStatus,
+    ExposureReport,
+    ExposureStatus,
 )
 from src.strategies.arb_exec.plan import ExecutionPlan, PlannedLeg, PreflightError, plan_signal
 
@@ -398,6 +425,46 @@ def _log_report(report: ExecutionReport, note: str = "") -> None:
     )
 
 
+def _exposure_status(report_status: ExecutionReportStatus) -> ExposureStatus:
+    """Map an attempt's outcome onto the exposure report's status.
+
+    Args:
+        report_status: The settled attempt's pair-level status.
+
+    Returns:
+        ``unknown`` when the exposure may include an unestablished fill,
+        otherwise ``partial`` because some leg is still unmatched.
+    """
+    return "unknown" if report_status == "unknown" else "partial"
+
+
+def _log_exposure(report: ExposureReport) -> None:
+    """Log one exposure report with its action, values and exit legs.
+
+    Args:
+        report: The exposure report being published.
+    """
+    legs_log = ", ".join(
+        f"{leg.venue}:{leg.asset_id[:_ID_PREVIEW_CHARS]} {leg.direction}"
+        f" size={_text(leg.requested_size)} filled={_text(leg.filled_size)}"
+        f"@{_text(leg.avg_price)} status={leg.status}"
+        for leg in report.legs
+    )
+    error_log = "" if report.error is None else f" error={report.error}"
+    logger.info(
+        "exposure_report pair_id={} action={} status={} before={} after={} detected_ts={}"
+        " legs=[{}]{}",
+        report.pair_id,
+        report.action,
+        report.status,
+        report.exposure_before,
+        report.exposure_after,
+        report.trigger_detected_ts_ms,
+        legs_log,
+        error_log,
+    )
+
+
 class ArbExecutionService(Publisher, Subscriber):
     """Consumes ``ArbSignal`` events and publishes one ``ExecutionReport`` per signal.
 
@@ -416,11 +483,16 @@ class ArbExecutionService(Publisher, Subscriber):
     planned orders; it closes the clients it owns when it shuts down. An armed
     run also reads every configured instrument's held quantity at start and
     refuses to trade unless every one of them is zero.
+
+    Settled attempts also update the exposure ledger and publish an
+    ``ExposureReport`` when a pair is left unmatched. A latched pair refuses
+    every later signal until its residual is zero, and the global breaker
+    refuses every pair once aggregate unmatched exposure crosses its threshold.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal,)
 
-    PUBLISHES: ServiceMessages = (ExecutionReport,)
+    PUBLISHES: ServiceMessages = (ExecutionReport, ExposureReport)
 
     def __init__(
         self,
@@ -431,6 +503,7 @@ class ArbExecutionService(Publisher, Subscriber):
         clients: Mapping[Venue, ExecutionClient] | None = None,
         polymarket_assets: Sequence[str] = (),
         hyperliquid_coins: Sequence[str] = (),
+        risk: ResolvedRisk | None = None,
     ) -> None:
         """Index the pairs by id and keep the execution limits and clients for planning.
 
@@ -452,9 +525,17 @@ class ArbExecutionService(Publisher, Subscriber):
                 trades. Empty falls back to the assets named by ``pairs``.
             hyperliquid_coins: Every configured Hyperliquid outcome coin, read
                 and required to be zero exactly like ``polymarket_assets``.
+            risk: Validated exposure-safety limits; ``None`` uses the default
+                breaker threshold, which keeps a directly constructed service
+                (tests, prototypes) conservative without changing the TOML.
         """
         self._pairs: dict[int, ResolvedPair] = {pair.id: pair for pair in pairs}
         self._execution = execution
+        self._risk = (
+            ResolvedRisk(max_unmatched_usdc=Decimal(DEFAULT_MAX_UNMATCHED_USDC))
+            if risk is None
+            else risk
+        )
         self._metadata = dict(polymarket_metadata)
         self._clients: dict[Venue, ExecutionClient] | None = (
             None if clients is None else dict(clients)
@@ -467,6 +548,10 @@ class ArbExecutionService(Publisher, Subscriber):
         self._ledger_lock: asyncio.Lock = asyncio.Lock()
         self._attempt_seq: int = 0
         self._reservations: dict[int, dict[Venue, Decimal]] = {}
+        self._held: dict[PositionKey, Decimal] = {}
+        self._cost_basis: dict[PositionKey, Decimal] = {}
+        self._pair_exposure: dict[int, Decimal] = {}
+        self._breaker_tripped: bool = False
         super().__init__(bus)
         self._queue: asyncio.Queue[ArbSignal] = self.subscribe({ArbSignal})
         self._inflight: dict[int, asyncio.Task[None]] = {}
@@ -642,12 +727,19 @@ class ArbExecutionService(Publisher, Subscriber):
         required notional reserved before any order is built; when the attempt
         settles, the reservation is released, each venue the attempt spent from
         is charged what actually left, and the venues the attempt touched are
-        re-adopted from the venue's own answer.
+        re-adopted from the venue's own answer. The settled attempt is applied
+        to the exposure ledger before the next ``await``, so a pair left
+        unmatched is latched as soon as its report is visible; a breaker trip
+        publishes its one ``halted`` exposure report after the detection.
 
         Args:
             signal: The fired arb signal to act on.
         """
         started_ms = _now_ms()
+        blocked = self._blocked_reason(signal.pair_id)
+        if blocked is not None:
+            self._publish(self._skipped(signal, started_ms, blocked))
+            return
         try:
             plan = self._plan(signal, started_ms)
         except PreflightError as exc:
@@ -666,10 +758,164 @@ class ArbExecutionService(Publisher, Subscriber):
         report: ExecutionReport | None = None
         try:
             report = await self._attempt(signal, plan, started_ms)
+            detected = self._detect_exposure(report)
             self._publish(report)
+            if detected is not None:
+                self._publish_exposure(detected)
+                halted = self._trip_breaker(signal, detected)
+                if halted is not None:
+                    self._publish_exposure(halted)
         finally:
             if reservation is not None:
                 await self._settle(ledger, report, reservation)
+
+    def _aggregate_exposure(self) -> Decimal:
+        """Value the run's unmatched exposure, one naked instrument at a time.
+
+        Returns:
+            The deduplicated aggregate across every configured pair.
+        """
+        return aggregate_exposure(self._pairs.values(), self._held, self._cost_basis)
+
+    def _breaker_reason(self, total: Decimal) -> str:
+        """Render the circuit breaker's refusal text.
+
+        Args:
+            total: Current deduplicated aggregate exposure in USDC.
+
+        Returns:
+            The reason carried by every halted or skipped attempt.
+        """
+        return (
+            f"circuit breaker: unmatched exposure {total} >= {self._risk.max_unmatched_usdc}"
+            " USDC across pairs: trading halted until the venues confirm flat"
+        )
+
+    def _pair_latch_reason(self, pair: ResolvedPair) -> str:
+        """Render the latch refusal text for one pair holding exposure.
+
+        Args:
+            pair: The latched pair.
+
+        Returns:
+            The reason naming the exposure, its venue and its asset.
+        """
+        exposure = pair_exposure(pair, self._held, self._cost_basis)
+        owner = exposure_owner(pair, self._held, self._cost_basis)
+        if owner is None:
+            return (
+                f"pair {pair.id} holds unmatched exposure {exposure} USDC:"
+                " attempt skipped until the pair is flat"
+            )
+        venue, asset, _ = owner
+        return (
+            f"pair {pair.id} holds unmatched exposure {exposure} USDC on {venue} {asset}:"
+            " attempt skipped until the pair is flat"
+        )
+
+    def _blocked_reason(self, pair_id: int) -> str | None:
+        """Return why an armed attempt must be skipped before any order.
+
+        The breaker outranks the pair latch: it halts every pair. Both are read
+        synchronously from the local ledger, so an attempt that has just left
+        exposure cannot be followed by a sibling signal that still trades.
+
+        Args:
+            pair_id: The pair the arriving signal names.
+
+        Returns:
+            The gate's reason, or None when the attempt may proceed.
+        """
+        if self._clients is None:
+            return None
+        if self._breaker_tripped:
+            return self._breaker_reason(self._aggregate_exposure())
+        pair = self._pairs.get(pair_id)
+        if pair is None or pair_is_flat(pair, self._held):
+            return None
+        return self._pair_latch_reason(pair)
+
+    def _detect_exposure(self, report: ExecutionReport) -> ExposureReport | None:
+        """Apply one settled attempt to the ledger and report any exposure left.
+
+        The ledger is updated synchronously as soon as the attempt resolves, so
+        the pair is latched before any later ``await`` can dispatch a sibling
+        signal. Buys accumulate; an error leg changes nothing; an unresolved leg
+        is held conservatively at its whole requested quantity.
+
+        Args:
+            report: The settled attempt.
+
+        Returns:
+            A ``detected`` exposure report when the pair is not flat, else None.
+        """
+        pair = self._pairs.get(report.pair_id)
+        if pair is None:
+            return None
+        before = self._pair_exposure.get(pair.id, Decimal(0))
+        apply_report(self._held, self._cost_basis, report)
+        after = pair_exposure(pair, self._held, self._cost_basis)
+        self._pair_exposure[pair.id] = after
+        if pair_is_flat(pair, self._held):
+            return None
+        now_ms = _now_ms()
+        return ExposureReport(
+            pair_id=report.pair_id,
+            trigger_detected_ts_ms=report.detected_ts_ms,
+            action="detected",
+            status=_exposure_status(report.status),
+            exposure_before=before,
+            exposure_after=after,
+            started_ts_ms=now_ms,
+            completed_ts_ms=now_ms,
+            legs=[],
+        )
+
+    def _trip_breaker(self, signal: ArbSignal, detected: ExposureReport) -> ExposureReport | None:
+        """Trip the global breaker once aggregate exposure crosses its threshold.
+
+        The trip is a latch, never a timer: it clears only on a restart whose
+        arm read proves every venue flat. One ``halted`` report is published on
+        the crossing, so the halt reaches Telegram and parquet rather than only
+        the log.
+
+        Args:
+            signal: The signal whose attempt created the exposure.
+            detected: The exposure report the same attempt just produced.
+
+        Returns:
+            The one ``halted`` report on the crossing, else None.
+        """
+        if self._breaker_tripped:
+            return None
+        total = self._aggregate_exposure()
+        if total < self._risk.max_unmatched_usdc:
+            return None
+        self._breaker_tripped = True
+        reason = self._breaker_reason(total)
+        logger.error(reason)
+        now_ms = _now_ms()
+        return ExposureReport(
+            pair_id=detected.pair_id,
+            trigger_detected_ts_ms=signal.detected_ts_ms,
+            action="halted",
+            status=detected.status,
+            exposure_before=total,
+            exposure_after=total,
+            started_ts_ms=now_ms,
+            completed_ts_ms=now_ms,
+            legs=[],
+            error=reason,
+        )
+
+    def _publish_exposure(self, report: ExposureReport) -> None:
+        """Publish one exposure report on the bus and log its summary.
+
+        Args:
+            report: The detected, repaired or halted exposure report.
+        """
+        self.publish(report)
+        _log_exposure(report)
 
     def _plan(self, signal: ArbSignal, now_ms: int) -> ExecutionPlan:
         """Run the equal-quantity planner and its preflight gates for one signal.

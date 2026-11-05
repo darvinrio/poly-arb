@@ -74,7 +74,7 @@ from src.execution.client import ExecutionClient, ExecutionError
 from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ModelSpec, ParquetSink
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
-from src.strategies.arb_exec.models import ExecutionReport
+from src.strategies.arb_exec.models import ExecutionReport, ExposureReport
 from src.strategies.arb_exec.service import (
     ArbExecutionService,
     BalanceSeedError,
@@ -176,6 +176,7 @@ PARQUET_MODELS: Final[tuple[ModelSpec, ...]] = (
     (Book, "book"),
     (ArbSignal, "arb_signal"),
     (ExecutionReport, "execution_report"),
+    (ExposureReport, "exposure_report"),
 )
 """Every dataset the observation run records, one folder per event model."""
 
@@ -338,6 +339,32 @@ def format_report(event: ExecutionReport) -> str:
     return "\n".join([header, *legs])
 
 
+def format_exposure(event: ExposureReport) -> str:
+    """Format an ``ExposureReport`` for Telegram: the action plus any exit legs.
+
+    Args:
+        event: The exposure report to render.
+
+    Returns:
+        The message text: pair id, action, status, exposure before/after and the
+        repair error on the header, then each exit leg's venue, asset preview,
+        direction, status and fill numbers.
+    """
+    header = (
+        f"EXPOSURE pair {event.pair_id} {event.action}/{event.status}:"
+        f" before={event.exposure_before} after={event.exposure_after}"
+    )
+    if event.error is not None:
+        header = f"{header}\n  {event.error}"
+    legs = [
+        f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.direction} {leg.status}"
+        f" price={_text(leg.price)} size={_text(leg.requested_size)}"
+        f" filled={_text(leg.filled_size)}@{_text(leg.avg_price)}"
+        for leg in event.legs
+    ]
+    return "\n".join([header, *legs])
+
+
 def _test_formatter(fragment: str, formatter: EventFormatter) -> EventFormatter:
     """Wrap a production formatter so its message identifies itself as a test.
 
@@ -465,7 +492,11 @@ def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
             ExecutionReport: _test_formatter(_REPORT_FRAGMENT, format_report),
         }
     else:
-        handlers = {ArbSignal: format_signal, ExecutionReport: format_report}
+        handlers = {
+            ArbSignal: format_signal,
+            ExecutionReport: format_report,
+            ExposureReport: format_exposure,
+        }
     return TelegramService(bus, handlers)
 
 
@@ -782,6 +813,7 @@ def _execution_service(
         clients,
         resolved.polymarket_assets,
         resolved.hyperliquid_coins,
+        resolved.risk,
     )
 
 
