@@ -25,10 +25,14 @@ seeds the per-asset cache from the operator's one fixed ``tick_size``/``neg_risk
 per configured asset, so an order is never signed against a cold-start
 ``GET /book`` read.
 
-The same transport serves the signed L2 ``/balance-allowance`` read, where
-:meth:`PolymarketExecutionClient.available_balance` returns the Deposit
-Wallet's USDC balance — the balance duty
-:class:`~src.execution.client.ExecutionClient` puts on every client.
+The same transport serves two account reads. The signed L2
+``/balance-allowance`` read backs
+:meth:`PolymarketExecutionClient.available_balance`, the Deposit Wallet's USDC
+balance — the balance duty
+:class:`~src.execution.client.ExecutionClient` puts on every client. Held
+inventory is the public profile Data API's keyset-paginated ``GET /v2/positions``
+read by :meth:`PolymarketExecutionClient.open_positions` through
+:mod:`src.venues.polymarket.positions`.
 """
 
 import asyncio
@@ -61,6 +65,7 @@ from src.venues.polymarket.auth import (
     fetch_balance_allowance,
     parse_balance_allowance,
 )
+from src.venues.polymarket.positions import DATA_API_BASE_URL, fetch_positions
 from src.venues.polymarket.signing import (
     BYTES32_ZERO,
     CHAIN_ID,
@@ -90,12 +95,6 @@ BOOK_PATH: Final = "/book"
 
 COLLATERAL_ASSET_TYPE: Final = "COLLATERAL"
 """``/balance-allowance`` asset type naming the account's USDC collateral."""
-
-CONDITIONAL_ASSET_TYPE: Final = "CONDITIONAL"
-"""``/balance-allowance`` asset type naming a conditional (outcome) token."""
-
-CONDITIONAL_DECIMALS: Final = 6
-"""Decimals carried by a Polymarket conditional-token balance, in base units."""
 
 NO_EXPIRATION: Final = 0
 """Expiration sent for every v1 order; the exchange treats ``0`` as no expiry.
@@ -150,10 +149,11 @@ class PmExecutionConfig(Struct):
     """Transport configuration for :class:`PolymarketExecutionClient`.
 
     Mainnet is the only environment in v1; the defaults are the fixed CLOB base
-    URL and the 10 second per-call timeout.
+    URL, the public profile Data API base URL and the 10 second per-call timeout.
     """
 
     base_url: str = CLOB_BASE_URL
+    data_api_base_url: str = DATA_API_BASE_URL
     timeout_s: float = DEFAULT_TIMEOUT_S
 
 
@@ -440,50 +440,6 @@ def parse_collateral_balance(body: object) -> Decimal:
     return _usdc_from_base_units(parse_balance_allowance(body).balance)
 
 
-def parse_conditional_balance(body: object) -> Decimal:
-    """Parse one conditional-token holding from a CONDITIONAL balance-allowance body.
-
-    The CLOB reports a conditional (outcome) token's balance in that token's own
-    base units, so the value is scaled down by :data:`CONDITIONAL_DECIMALS`.
-    Parsing fails closed — a body without a well-formed balance, or a negative
-    one, is rejected rather than defaulted, because a defaulted position would
-    let an armed run trade over inventory it cannot see.
-
-    Args:
-        body: Decoded ``GET /balance-allowance`` response body for
-            ``asset_type`` ``CONDITIONAL`` and one ``token_id``; allowances in
-            the body are ignored.
-
-    Returns:
-        The held token quantity as an exact finite Decimal.
-
-    Raises:
-        ExecutionError: If the body is not the expected balance/allowances
-            object or its balance is negative.
-    """
-    return _conditional_from_base_units(parse_balance_allowance(body).balance)
-
-
-def _conditional_from_base_units(balance: int) -> Decimal:
-    """Scale a CONDITIONAL balance from token base units into an exact Decimal.
-
-    A negative balance is rejected rather than treated as flat: the arm check
-    must fail closed on a venue answer it cannot interpret as inventory.
-
-    Args:
-        balance: Conditional-token balance in base units.
-
-    Returns:
-        The held quantity as an exact finite Decimal.
-
-    Raises:
-        ExecutionError: If the balance is negative.
-    """
-    if balance < 0:
-        raise ExecutionError(f"negative CONDITIONAL balance in balance-allowance: {balance}")
-    return Decimal(balance).scaleb(-CONDITIONAL_DECIMALS)
-
-
 def _usdc_from_base_units(balance: int) -> Decimal:
     """Scale a COLLATERAL balance from USDC base units into an exact Decimal.
 
@@ -680,7 +636,8 @@ class PolymarketExecutionClient:
     is only a cold-start fallback. It performs exactly one POST per call and
     never retries. It also answers :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — a
-    signed L2 read of the wallet's USDC balance.
+    signed L2 read of the wallet's USDC balance — and :meth:`open_positions`,
+    the inventory duty, answered by one public profile Data API positions walk.
     """
 
     def __init__(
@@ -1017,13 +974,16 @@ class PolymarketExecutionClient:
     async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
         """Fetch the account's held quantity for every requested conditional token.
 
-        One signed L2 ``GET /balance-allowance`` request per requested asset,
-        with ``asset_type`` ``CONDITIONAL`` and that asset's ``token_id``,
-        reusing the L2 credentials derived on first authenticated use. Each
-        token's base-unit balance is scaled by :data:`CONDITIONAL_DECIMALS`.
-        Every requested asset is present in the result with ``0`` when the
-        account holds none. The result is never cached; each call re-reads the
-        venue.
+        One public, unauthenticated, keyset-paginated ``GET /v2/positions`` read
+        for the Deposit Wallet, anchored on ``user`` and narrowed to
+        ``status=OPEN``. The endpoint answers every open holding in one call
+        with each row's ``current_size`` in shares, replacing one signed
+        ``/balance-allowance`` read per asset. The endpoint applies its own
+        defaults — a 0.1-share dust floor and exclusion of archived markets — so
+        a smaller or archived holding is reported here as ``0``, as is any
+        requested asset the endpoint does not list. Every requested asset is
+        present in the result with ``0`` when the account holds none. The result
+        is never cached; each call re-reads the venue.
 
         Args:
             asset_ids: Polymarket ERC-1155 token ids to report.
@@ -1033,26 +993,20 @@ class PolymarketExecutionClient:
             position.
 
         Raises:
-            ExecutionError: On an invalid token id, transport failure, an auth
-                rejection, a non-200 response or a malformed balance payload.
+            ExecutionError: On an invalid token id, transport failure, a non-200
+                response, a non-JSON body, contradictory pagination or a
+                malformed position payload.
         """
-        credentials = await self._ensure_credentials()
-        auth = PolymarketAuth(self._account, credentials)
-        signature_type = resolve_signature_type(self._account, self._wallet)
-        positions: dict[str, Decimal] = {}
-        for asset_id in asset_ids:
-            token_id = validate_asset_id(asset_id)
-            allowance = await fetch_balance_allowance(
-                self._transport(),
-                auth,
-                asset_type=CONDITIONAL_ASSET_TYPE,
-                token_id=token_id,
-                signature_type=signature_type,
-                base_url=self._config.base_url,
-                timeout_s=self._config.timeout_s,
-            )
-            positions[asset_id] = _conditional_from_base_units(allowance.balance)
-        return positions
+        resolved = [(asset_id, validate_asset_id(asset_id)) for asset_id in asset_ids]
+        if not resolved:
+            return {}
+        held = await fetch_positions(
+            self._transport(),
+            self._wallet.lower(),
+            base_url=self._config.data_api_base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return {asset_id: held.get(token_id, Decimal(0)) for asset_id, token_id in resolved}
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
