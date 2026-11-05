@@ -90,10 +90,15 @@ position is actually flat.
 - **Venue sources.** Hyperliquid reuses the existing unsigned
   `POST /info` `spotClearinghouseState` call and reads each `balances` entry's
   `total` for coins in the requested `#<encoding>` set — one call for all
-  assets. Polymarket issues one signed
+  assets. ~~Polymarket issues one signed
   `GET /balance-allowance?asset_type=CONDITIONAL&token_id=<asset>` per
   configured asset through the existing `fetch_balance_allowance`, scaled from
-  base units by the conditional-token decimals (6).
+  base units by the conditional-token decimals (6).~~ Polymarket reads the
+  wallet's open book through one public, unauthenticated, keyset-paginated
+  `GET https://data-api.polymarket.com/v2/positions?user=<deposit-wallet>&status=OPEN`
+  walk (`src/venues/polymarket/positions.py`), matching each requested token to
+  its `current_size` in shares. The endpoint's own defaults exclude archived
+  markets and holdings under 0.1 shares, so such a holding reads as `0`.
 - **Fail closed at arm.** A position read that fails for any reason raises
   `ExposureSeedError` from `run()`, before the pump consumes a signal, exactly
   like `BalanceSeedError`. An armed run that cannot see what it holds must not
@@ -135,9 +140,9 @@ position is actually flat.
   only and must return zero. A fill's own order result is exactly what the venue
   charged, so the ledger is exact for confirmed fills; the only inexact case
   (`unknown`) is deliberately never auto-cleared. This avoids the position-read
-  lag race where a balance-allowance read taken a moment after a fill would show
-  zero and falsely clear the exposure. The next arm is the next reconciliation,
-  and it only succeeds once the operator has flattened the venue.
+  lag race where a positions read taken a moment after a fill would show zero
+  and falsely clear the exposure. The next arm is the next reconciliation, and
+  it only succeeds once the operator has flattened the venue.
 - **Detection is synchronous with the report.** As soon as `_attempt` returns,
   the service updates held quantities and sets the pair's latch before any
   `await`, so no signal dispatched while the repair is awaiting can slip past
@@ -255,13 +260,16 @@ them. For the home outcome of `fen_v_liv.toml`:
   operator can confirm the mapping before it gates anything. If the forms
   differ, a nonzero outcome position would read as zero and arm would wrongly
   succeed; that is the single most important check in this spec.
-- **Polymarket conditional balances need the token's own decimals and
-  allowance.** The `/balance-allowance` body is base units; the token is read
-  with `asset_type=CONDITIONAL`. Selling also requires an exchange allowance,
-  which 013 explicitly kept out of scope. A missing allowance turns an unwind
-  into a venue rejection -> latch + alert, not a retry. Spec 016's same-venue
-  Polymarket pairs (3 of 12) make a PM unwind a routine path, not only a
-  cross-venue one.
+- **Polymarket positions are an indexed read, not the chain.** The profile Data
+  API reports `current_size` in shares, so no base-unit scaling is needed, but
+  its defaults hide archived markets and holdings under 0.1 shares, and its
+  index can lag a fresh fill. A hidden holding therefore reads as flat at arm;
+  the 0.1-share floor is below any configured order size, and the restart rule
+  still requires an operator flatten. Selling also requires an exchange
+  allowance, which 013 explicitly kept out of scope. A missing allowance turns
+  an unwind into a venue rejection -> latch + alert, not a retry. Spec 016's
+  same-venue Polymarket pairs (3 of 12) make a PM unwind a routine path, not only
+  a cross-venue one.
 - **Sibling pairs are systematic, not incidental.** Spec 016 puts every token in
   two of the four pairs per outcome, so pair 1's fill and pair 3's pair both
   reference the same Polymarket token. V1 keys `held` per pair, which keeps a
@@ -288,9 +296,9 @@ them. For the home outcome of `fen_v_liv.toml`:
   single small unsellable fill can stop the whole run. The halt notification
   must say why, including the offending pair and quantity.
 - **Restart is the reconciliation, so position reads must be cheap and
-  reliable.** Hyperliquid is one info call; Polymarket is one signed call per
-  configured asset at arm (6 for a generated single-fixture config, one per
-  configured asset). They are off the order path and happen once.
+  reliable.** Hyperliquid is one info call; Polymarket is one public,
+  keyset-paginated positions walk for the Deposit Wallet, not one signed call
+  per configured asset. They are off the order path and happen once.
 - **Arm-flat is a hard v1 restriction.** Every restart after an incident begins
   with an operator flatten, even when the existing position is fully hedged; the
   position read refuses to arm otherwise. Adopting or valuing existing inventory
@@ -303,7 +311,7 @@ them. For the home outcome of `fen_v_liv.toml`:
 |---|---|
 | New core duty | `ExecutionClient.open_positions(asset_ids: Sequence[str]) -> Mapping[str, Decimal]` in `src/execution/client.py`; every requested asset present, 0 when flat |
 | Hyperliquid position source | unsigned info `POST https://api.hyperliquid.xyz/info` `{"type": "spotClearinghouseState", "user": <eoa>}`; per `balances` entry whose `coin` is a requested `#<encoding>`, take `total` |
-| Polymarket position source | signed `GET https://clob.polymarket.com/balance-allowance?asset_type=CONDITIONAL&token_id=<asset>` with the existing L2 credentials; scale `balance` by the conditional-token decimals (6) |
+| Polymarket position source | public `GET https://data-api.polymarket.com/v2/positions?user=<deposit-wallet>&status=OPEN&limit=1000`, following `next_cursor`; take each row's `current_size` in shares; endpoint defaults hide archived markets and holdings under 0.1 shares |
 | Seed failure | `ExposureSeedError(f"{venue} position seed failed: {exc}")` from `ArbExecutionService.run()`; `_arm_run` catches it with `ArmError`/`BalanceSeedError` → exit 1, `--arm refused before any order: ...` |
 | Arm flatness | every configured asset must read `0`; nonzero -> `ExposureNotFlatError(f"{venue} holds {qty} of {asset}: flatten before arming")` -> exit 1 |
 | Held quantities | confirmed buy -> `held += filled_size` and `cost_basis += filled_size × avg_price`; `unknown` leg -> `held += requested_size`, `cost_basis += requested_size × price`; error leg unchanged; confirmed sell -> `held -= filled_size`, `cost_basis -= filled_size × entry_price` (pre-sell VWAP); buys accumulate, never overwrite |
@@ -325,7 +333,7 @@ them. For the home outcome of `fen_v_liv.toml`:
 |---|---|---|
 | `ArbExecutionService` | adds `held: dict[(pair_id, asset_id), Decimal]` and `cost_basis: dict[(pair_id, asset_id), Decimal]` (both empty after a flat arm), `pair_exposure: dict[pair_id, Decimal]`, `breaker_tripped: bool`, and `books: dict[(Venue, asset_id), Book]`; keeps the balance ledger, reservations, `attempt_seq` and the ledger lock unchanged; runs one extra book pump and keeps the existing TTL maintenance task | subscribes `(ArbSignal, Book)`; publishes `(ExecutionReport, ExposureReport)` |
 | `HyperliquidExecutionClient` | gains `open_positions()` on the existing unsigned info call | unchanged elsewhere |
-| `PolymarketExecutionClient` | gains `open_positions()` over the existing signed balance-allowance transport | unchanged elsewhere |
+| `PolymarketExecutionClient` | gains `open_positions()` over the public profile Data API positions walk | unchanged elsewhere |
 | `ParquetSink` | no code change; gains the `exposure_report` dataset from `PARQUET_MODELS` | unchanged |
 | Telegram sink | no code change; gains one formatter registration | unchanged |
 
@@ -338,7 +346,8 @@ No new services. One new event type and one new dataset.
 | `spec/015-single-leg-exposure-safety.md` | new — this design and staged TODO |
 | `src/execution/client.py` | add `open_positions` to `ExecutionClient` with its contract docstring |
 | `src/venues/hyperliquid/execution.py` | implement `open_positions()` and a `parse_spot_positions()` sibling of `parse_spot_available()` |
-| `src/venues/polymarket/execution.py` | implement `open_positions()` and a conditional-balance parser/scale constant |
+| `src/venues/polymarket/execution.py` | implement `open_positions()` delegating to the positions module; drop the conditional balance-allowance parser and scale constant |
+| `src/venues/polymarket/positions.py` | new — public Data API positions read: envelope structs, cursor walk and fail-closed parsing |
 | `src/strategies/arb_exec/models.py` | add `ExposureReport`, its status/action literals and `ExecutionLegReport.direction` |
 | `src/strategies/arb_exec/exposure.py` | new — pure helpers: held/cost-basis update from a report, residuals, per-pair and deduplicated aggregate exposure, completion profitability, latch/breaker decisions |
 | `src/strategies/arb_exec/service.py` | change — arm flatness check in `run()`, exposure ledger and latch, breaker, `Book` pump and staleness, repair/exit handler, signed cash flow, `ExposureReport` publishing, docstrings |
@@ -346,7 +355,7 @@ No new services. One new event type and one new dataset.
 | `script/arb_exec/__main__.py` | wire `risk` into the service, register `ExposureReport` in `PARQUET_MODELS`, add the Telegram formatter/handler, extend the arm-refusal catch |
 | `tests/test_arb_exec.py` | extend — exposure math, accumulated buys, latch skip text, deduplicated breaker halt + notify, completion-then-unwind, unwind floor/minimum/stale-book paths, one-exit-per-asset, unknown-leg no-action, arm refusal on nonzero positions, signed cash flow |
 | `tests/test_hyperliquid_execution.py` | extend — offline `spotClearinghouseState` position parsing and coin mapping |
-| `tests/test_polymarket_execution.py` | extend — offline CONDITIONAL balance-allowance parsing and scaling |
+| `tests/test_polymarket_execution.py` | extend — offline positions-page parsing, cursor walk, zero-fill and pagination/transport failure cases |
 | everything else | unchanged |
 
 ## Zero Code
@@ -360,7 +369,7 @@ human reviews this spec and explicitly authorizes the first implementation task.
 | # | Task | Verifiable end state (human criterion) | Commit |
 |---|---|---|---|
 | 0 | Review and approve this spec, including the flat-venue arm rule, per-pair residual math, the shared-leg worked example, complete-first/unwind-second repair, unknown-leg no-action, pair latch, manual (venue-confirmed) breaker reset, and the deferred outcome-equivalence work | Human confirms the exposure formula, the breaker dedupe and one-exit-per-asset rules as acceptable v1 conservatism, the exact repair bounds, and that no pair is ever latched by time or by the service's own estimate | — |
-| 1 | Add `open_positions()` to both clients with offline parse tests, and make `ArbExecutionService.run()` read every configured asset and refuse to arm on any nonzero quantity (`ExposureSeedError` for a failed read, `ExposureNotFlatError` for held inventory); log every position read and every nonzero non-USDC Hyperliquid balance | Suite, `ruff format`, `ruff check` and `ty` pass; an armed short read on a flat account prints one line per configured asset with `0`, so the operator can confirm the Hyperliquid outcome-coin form and Polymarket conditional scaling; any nonzero testnet position exits 1 with `--arm refused before any order`; a failed position read also exits 1; trading behavior is unchanged (no latch, no exit orders yet) | |
+| 1 | Add `open_positions()` to both clients with offline parse tests, and make `ArbExecutionService.run()` read every configured asset and refuse to arm on any nonzero quantity (`ExposureSeedError` for a failed read, `ExposureNotFlatError` for held inventory); log every position read and every nonzero non-USDC Hyperliquid balance | Suite, `ruff format`, `ruff check` and `ty` pass; an armed short read on a flat account prints one line per configured asset with `0`, so the operator can confirm the Hyperliquid outcome-coin form and the Polymarket positions read; any nonzero testnet position exits 1 with `--arm refused before any order`; a failed position read also exits 1; trading behavior is unchanged (no latch, no exit orders yet) | |
 | 2 | Add accumulated ledger updates (held + cost basis), per-pair latch, deduplicated global breaker, `ExposureReport` (with Telegram + parquet registration) and the halt notification; no exit orders yet | A scripted one-leg attempt latches its pair and the next signal for it is `skipped` with the exposure numbers; a second pair still trades; a pair that completes `2 + 2` and then fills 2 more on one leg with an errored partner reports `held = 4 / 2` and latches; crossing `max_unmatched_usdc` halts every pair and publishes one `halted` exposure report, counting one shared token once; an arm with any held position is refused before any order; no pair is ever unlatched by elapsed time | |
 | 3 | Unwind only: `Book` pump, staleness gate, IOC sell at the bid with the price floor, `reduce_only` on Hyperliquid, venue-minimum handling, signed balance credit, and latch release on a confirmed flat exit | Offline tests prove one sell is submitted for exactly the confirmed residual, nothing is sold on a missing/stale book, below the floor or below 1 USDC, a partial sell keeps the latch, and the pair becomes tradable only after a confirmed flat exit; `exit_mode="unwind"` is the only mode | |
 | 4 | Complete-first: add `max_exit_slippage`/`exit_mode` config, the live profitability test, the balance-gated completion buy, and unwind fallback; report both legs in `ExposureReport` | Offline tests prove a still-profitable pair is completed and never sold, an unprofitable pair unwinds, an unfunded completion falls back to unwind, and a partial completion leaves the residual latched; `--dry-run` remains unchanged | |
@@ -393,3 +402,12 @@ after the human commits.
   refuse or warn before a sell can be rejected.
 - **Fee and slippage accounting** in the exposure report so the realised repair
   cost is measured, not inferred from prices.
+
+## Amendment log
+
+- 2026-11-05 — Polymarket inventory source changed from one signed
+  `GET /balance-allowance?asset_type=CONDITIONAL` per asset to one public,
+  keyset-paginated `GET /v2/positions` walk (`src/venues/polymarket/positions.py`).
+  The core duty, flat-arm rule, fail-closed seed and exposure ledger are
+  unchanged; the endpoint's 0.1-share dust floor, archived-market exclusion and
+  index lag are recorded in the risks above.
