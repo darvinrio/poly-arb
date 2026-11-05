@@ -59,6 +59,10 @@
 - Use `f`-string
 - After completing any task, run the full checklist below.
 
+### No tests
+
+- Do not implement any testing. Saving tokens is paramount
+
 #### Verification checklist
 
 Run before finishing any change:
