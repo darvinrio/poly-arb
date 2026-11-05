@@ -11,6 +11,15 @@
 
 ## Requirements
 
+### Transaction guardrail
+
+- A transaction is any signed, state-changing venue call: placing or cancelling an order, transfer, withdrawal, approval, or relayer submission. Read-only calls, `--dry-run` and local signing are not transactions.
+- Never place a transaction as a side effect of verifying docs, specs or snippets. Run only the command you intend, one command at a time, and prefer `--dry-run` where it exists.
+- State the intent first: venue, asset/coin, direction, size, price and cloid, in the message before the call.
+- After submitting, report tx hash (or "unconfirmed"), oid/cloid and fill status.
+- The last line of any message that made a transaction must be exactly `tx made`, on its own line, with nothing after it.
+- If an execution attempt may have reached the venue but the result is unknown (timeout, transport failure), say so explicitly and end with `tx status unknown` instead of `tx made`.
+
 ### Long Horizon Task
 
 - Decide whether the task can be one off or a long horizon task, unless explicitly stated otherwise
@@ -58,6 +67,10 @@
 - Follow ruff lint and format rules; the project is formatted with `ruff format`.
 - Use `f`-string
 - After completing any task, run the full checklist below.
+
+### No tests
+
+- Do not implement any testing. Saving tokens is paramount
 
 #### Verification checklist
 

@@ -258,3 +258,19 @@ after the human commits.
   not until settlement.
 - **Hyperliquid ambiguity.** If two triplets match the same home/away pair, the
   human picks; no automatic tie-break is defined.
+
+## Extension (post-015): explicit `[risk]` block
+
+Spec 015 adds a `[risk]` section to `script.arb_exec.config`
+(`max_unmatched_usdc`, `exit_mode`, `max_exit_slippage`,
+`exit_book_max_age_ms`). It is optional and defaulted, so every config generated
+today keeps resolving unchanged. That compatibility is a hard condition, not a
+nicety: `arb-config build` validates the written file through the real
+`load_config`/`resolve` path, so a required `[risk]` field would break the
+generator's acceptance criterion.
+
+Once 015 lands, extend `script/arb_config/render.py` to emit an explicit,
+commented `[risk]` block with the 015 defaults, and extend
+`tests/test_arb_config.py` to assert a generated file resolves both with and
+without the block. Generated files then document the exposure brake instead of
+silently inheriting it. No other generator change.

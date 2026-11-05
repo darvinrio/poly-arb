@@ -26,6 +26,11 @@ from src.venues.polymarket.execution import (
     parse_collateral_balance,
     resolve_tif,
 )
+from src.venues.polymarket.positions import (
+    DATA_API_BASE_URL,
+    POSITIONS_PAGE_LIMIT,
+    parse_positions_page,
+)
 from src.venues.polymarket.signing import (
     NEG_RISK_EXCHANGE,
     STANDARD_EXCHANGE,
@@ -42,6 +47,34 @@ _BALANCE_BODY: Final[dict[str, object]] = {
     "allowances": {STANDARD_EXCHANGE: "37821069030"},
 }
 """Crafted ``/balance-allowance`` COLLATERAL response, base-unit strings."""
+
+
+def _positions_page(
+    rows: Sequence[tuple[str, object]], *, next_cursor: str | None = None
+) -> dict[str, object]:
+    """Build a crafted ``/v2/positions`` page for the offline transport tests.
+
+    Args:
+        rows: ``(token_id, current_size)`` pairs for the page's ``data`` array.
+        next_cursor: Cursor for the next page; ``None`` marks the last page.
+
+    Returns:
+        A decoded-shape positions page.
+    """
+    return {
+        "data": [
+            {"token_id": token_id, "current_size": current_size, "title": "ignored"}
+            for token_id, current_size in rows
+        ],
+        "pagination": {
+            "limit": POSITIONS_PAGE_LIMIT,
+            "offset": 0,
+            "has_more": next_cursor is not None,
+            "next_cursor": next_cursor,
+        },
+    }
+
+
 _PINNED_SALT: Final = 12_345
 _PINNED_TS_MS: Final = 1_757_000_000_000
 
@@ -617,6 +650,47 @@ class ParseCollateralBalanceTests(unittest.TestCase):
             parse_collateral_balance(body)
 
 
+class ParsePositionsPageTests(unittest.TestCase):
+    """Exercise offline ``/v2/positions`` page parsing, no network."""
+
+    def test_reads_only_token_id_and_current_size(self) -> None:
+        """Ignore the endpoint's many enrichment fields."""
+        page = parse_positions_page(
+            {
+                "data": [
+                    {"token_id": _ASSET_ID, "current_size": 2.5, "title": "ignored"},
+                ],
+                "pagination": {"limit": 1, "offset": 0, "has_more": False, "next_cursor": None},
+            }
+        )
+
+        self.assertEqual(page.data[0].token_id, _ASSET_ID)
+        self.assertEqual(page.data[0].current_size, Decimal("2.5"))
+        self.assertFalse(page.pagination.has_more)
+        self.assertIsNone(page.pagination.next_cursor)
+
+    def test_non_mapping_body_raises(self) -> None:
+        """Reject a decoded body that is not a positions page."""
+        for body in (None, [], "/v2/positions", 20_000_000):
+            with self.assertRaisesRegex(ExecutionError, "unexpected positions response shape"):
+                parse_positions_page(body)
+
+    def test_missing_pagination_raises(self) -> None:
+        """Reject a page without its cursor envelope."""
+        with self.assertRaisesRegex(ExecutionError, "unexpected positions response shape"):
+            parse_positions_page({"data": []})
+
+    def test_negative_size_raises(self) -> None:
+        """Fail closed on a negative position instead of treating it as flat."""
+        body = {
+            "data": [{"token_id": _ASSET_ID, "current_size": -1}],
+            "pagination": {"has_more": False, "next_cursor": None},
+        }
+
+        with self.assertRaisesRegex(ExecutionError, "negative position size"):
+            parse_positions_page(body)
+
+
 class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
     """Exercise the offline signed collateral balance read, no network."""
 
@@ -668,6 +742,171 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("token_id", query)
         self.assertEqual(requests[0].headers["POLY_API_KEY"], "test-key")
         self.assertIn("POLY_SIGNATURE", requests[0].headers)
+
+    async def test_reads_open_positions_from_data_api(self) -> None:
+        """One public positions read covers every requested token."""
+        requests: list[httpx.Request] = []
+        unrequested = str((1 << 64) + 3)
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Record the request and answer with one held token."""
+            requests.append(request)
+            return httpx.Response(200, json=_positions_page([(_ASSET_ID, 2.0), (unrequested, 9)]))
+
+        client = self._new_client(handler)
+        try:
+            positions = await client.open_positions([_ASSET_ID, _SECOND_ASSET_ID])
+        finally:
+            await client.aclose()
+
+        self.assertEqual(positions, {_ASSET_ID: Decimal("2"), _SECOND_ASSET_ID: Decimal("0")})
+        self.assertEqual(len(requests), 1)
+        self.assertTrue(str(requests[0].url).startswith(DATA_API_BASE_URL + "/v2/positions"))
+        query = requests[0].url.params
+        self.assertEqual(query["user"], _TEST_WALLET.lower())
+        self.assertEqual(query["status"], "OPEN")
+        self.assertEqual(query["limit"], str(POSITIONS_PAGE_LIMIT))
+        self.assertNotIn("cursor", query)
+        self.assertNotIn("POLY_API_KEY", requests[0].headers)
+        self.assertNotIn("POLY_SIGNATURE", requests[0].headers)
+
+    async def test_follows_next_cursor_to_the_last_page(self) -> None:
+        """Walk every page with the user anchor and the previous cursor."""
+        requests: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Answer page one with a cursor, page two without."""
+            requests.append(request)
+            if "cursor" not in request.url.params:
+                return httpx.Response(
+                    200, json=_positions_page([(_ASSET_ID, 2.0)], next_cursor="page-2")
+                )
+            return httpx.Response(200, json=_positions_page([(_SECOND_ASSET_ID, 3.0)]))
+
+        client = self._new_client(handler)
+        try:
+            positions = await client.open_positions([_ASSET_ID, _SECOND_ASSET_ID])
+        finally:
+            await client.aclose()
+
+        self.assertEqual(positions, {_ASSET_ID: Decimal("2"), _SECOND_ASSET_ID: Decimal("3")})
+        self.assertEqual(len(requests), 2)
+        second = requests[1].url.params
+        self.assertEqual(second["cursor"], "page-2")
+        self.assertEqual(second["user"], _TEST_WALLET.lower())
+        self.assertNotIn("status", second)
+
+    async def test_preserves_the_requested_asset_key(self) -> None:
+        """Report the caller's id form while matching the canonical token."""
+        padded = "0" + _ASSET_ID
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Answer with the canonical token id."""
+            return httpx.Response(200, json=_positions_page([(_ASSET_ID, 2.0)]))
+
+        client = self._new_client(handler)
+        try:
+            positions = await client.open_positions([padded])
+        finally:
+            await client.aclose()
+
+        self.assertEqual(positions, {padded: Decimal("2")})
+
+    async def test_empty_asset_list_makes_no_request(self) -> None:
+        """Answer an empty request without touching the venue."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Fail the test if any request is issued."""
+            raise AssertionError("no request expected")
+
+        client = self._new_client(handler)
+        try:
+            positions = await client.open_positions([])
+        finally:
+            await client.aclose()
+
+        self.assertEqual(positions, {})
+
+    async def test_malformed_page_raises(self) -> None:
+        """Surface a malformed positions payload as an ExecutionError."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Answer with a body the parser must reject."""
+            return httpx.Response(200, json={"data": "nope", "pagination": {}})
+
+        client = self._new_client(handler)
+        try:
+            with self.assertRaisesRegex(ExecutionError, "unexpected positions response shape"):
+                await client.open_positions([_ASSET_ID])
+        finally:
+            await client.aclose()
+
+    async def test_positions_http_error_raises(self) -> None:
+        """Surface a non-200 as an ExecutionError naming the endpoint."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Reject the read with a plain server error."""
+            return httpx.Response(500, json={"error": "internal", "code": "internal"})
+
+        client = self._new_client(handler)
+        try:
+            with self.assertRaisesRegex(ExecutionError, "HTTP 500 for /v2/positions"):
+                await client.open_positions([_ASSET_ID])
+        finally:
+            await client.aclose()
+
+    async def test_positions_transport_failure_raises(self) -> None:
+        """Surface a connection failure as an ExecutionError."""
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Simulate the transport failing before any response exists."""
+            raise httpx.ConnectError("connection refused", request=request)
+
+        client = self._new_client(handler)
+        try:
+            with self.assertRaisesRegex(ExecutionError, "Data API transport failure"):
+                await client.open_positions([_ASSET_ID])
+        finally:
+            await client.aclose()
+
+    async def test_contradictory_pagination_raises(self) -> None:
+        """Refuse a page that claims more data without a cursor."""
+        body = {
+            "data": [{"token_id": _ASSET_ID, "current_size": 2.0}],
+            "pagination": {"has_more": True, "next_cursor": None},
+        }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Answer with contradictory pagination."""
+            return httpx.Response(200, json=body)
+
+        client = self._new_client(handler)
+        try:
+            with self.assertRaisesRegex(ExecutionError, "has_more without a next_cursor"):
+                await client.open_positions([_ASSET_ID])
+        finally:
+            await client.aclose()
+
+    async def test_repeated_cursor_raises(self) -> None:
+        """Refuse a cursor walk that never advances."""
+        calls = 0
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Answer every page with the same cursor."""
+            nonlocal calls
+            calls += 1
+            return httpx.Response(
+                200, json=_positions_page([(_ASSET_ID, 2.0)], next_cursor="same-cursor")
+            )
+
+        client = self._new_client(handler)
+        try:
+            with self.assertRaisesRegex(ExecutionError, "repeated a cursor"):
+                await client.open_positions([_ASSET_ID])
+        finally:
+            await client.aclose()
+
+        self.assertEqual(calls, 2)
 
     async def test_resolves_eoa_wallet_signature_type(self) -> None:
         """A wallet equal to the signing EOA queries as wallet type 0."""

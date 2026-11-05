@@ -1,6 +1,7 @@
 """Tests for the interactive soccer fixture to ``arb_exec`` TOML generator."""
 
 import unittest
+from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -56,6 +57,11 @@ from script.arb_config.render import (
     write_toml,
 )
 from script.arb_config.review import MetadataError, build_card, card_path, write_card
+from script.arb_exec.config import (
+    DEFAULT_EXIT_MODE,
+    DEFAULT_MAX_EXIT_SLIPPAGE,
+    DEFAULT_MAX_UNMATCHED_USDC,
+)
 
 _KICKOFF: str = "2026-11-04T17:45:00Z"
 """Kickoff shared by the synthetic fixture and its Hyperliquid triplet."""
@@ -271,6 +277,29 @@ def _card(*, hyperliquid: bool = True) -> MatchCard:
             token: CardMarket(tick_size="0.01", neg_risk=True) for token in _CARD_TOKENS
         },
     )
+
+
+def _without_risk_block(text: str) -> str:
+    """Remove the explicit ``[risk]`` table from rendered TOML.
+
+    Args:
+        text: Rendered config.
+
+    Returns:
+        The same config without its ``[risk]`` section, mimicking a config
+        generated before spec 015 added the block.
+    """
+    kept: list[str] = []
+    skipping = False
+    for line in text.splitlines():
+        if line == "[risk]":
+            skipping = True
+            continue
+        if skipping and line.startswith("["):
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    return "\n".join(kept) + "\n"
 
 
 class TeamNormalizationTests(unittest.TestCase):
@@ -777,6 +806,40 @@ class CombinationTests(unittest.TestCase):
         self.assertEqual(len(resolved.polymarket_assets), 6)
         self.assertEqual(len(resolved.hyperliquid_coins), 6)
         self.assertEqual([pair.id for pair in resolved.pairs], list(range(1, 13)))
+        self.assertEqual(
+            resolved.risk.max_unmatched_usdc,
+            Decimal(DEFAULT_MAX_UNMATCHED_USDC),
+        )
+        self.assertEqual(resolved.risk.exit_mode, DEFAULT_EXIT_MODE)
+        self.assertEqual(
+            resolved.risk.max_exit_slippage,
+            Decimal(DEFAULT_MAX_EXIT_SLIPPAGE),
+        )
+
+    def test_rendered_toml_documents_the_risk_defaults(self) -> None:
+        """State the exposure brake explicitly with the spec 015 defaults."""
+        text = render_toml((_card(),))
+
+        self.assertIn("[risk]", text)
+        self.assertIn(f'max_unmatched_usdc = "{DEFAULT_MAX_UNMATCHED_USDC}"', text)
+        self.assertIn(f'exit_mode = "{DEFAULT_EXIT_MODE}"', text)
+        self.assertIn(f'max_exit_slippage = "{DEFAULT_MAX_EXIT_SLIPPAGE}"', text)
+        self.assertIn("exit_book_max_age_ms", text)
+
+    def test_rendered_toml_resolves_without_the_risk_block(self) -> None:
+        """Keep configs generated before spec 015 loadable through the loader."""
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.toml"
+            write_toml(_without_risk_block(render_toml((_card(),))), path)
+            self.assertNotIn("[risk]", path.read_text())
+
+            resolved = validate_file(path)
+
+        self.assertEqual(len(resolved.pairs), 12)
+        self.assertEqual(
+            resolved.risk.max_unmatched_usdc,
+            Decimal(DEFAULT_MAX_UNMATCHED_USDC),
+        )
 
     def test_invalid_card_file_is_reported(self) -> None:
         """Name the failing check instead of raising a decoder error."""

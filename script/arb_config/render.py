@@ -6,7 +6,9 @@ complete, commented ``arb_exec`` TOML. Every complete fixture produces twelve
 pairs — for each of ``home_win``/``draw``/``away_win`` a cross-venue
 Polymarket-YES/Hyperliquid-NO, a cross-venue Hyperliquid-YES/Polymarket-NO and
 both same-venue YES/NO pairs. A Polymarket-only card produces the three
-same-venue Polymarket pairs.
+same-venue Polymarket pairs. The ``[risk]`` block states the spec 015 exposure
+brake defaults explicitly instead of leaving the generated file to inherit
+them.
 
 Pair ids are assigned sequentially in card order and then outcome order, and the
 output contains no timestamps or other run state, so rebuilding the same cards
@@ -30,6 +32,10 @@ from script.arb_config.models import (
     decode_card,
 )
 from script.arb_exec.config import (
+    DEFAULT_EXIT_BOOK_MAX_AGE_MS,
+    DEFAULT_EXIT_MODE,
+    DEFAULT_MAX_EXIT_SLIPPAGE,
+    DEFAULT_MAX_UNMATCHED_USDC,
     ConfigError,
     ResolvedArbExec,
     load_config,
@@ -330,6 +336,18 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             f'leg_notional_target = "{resolved_options.leg_notional_target}"',
             f'max_signal_age_ms = "{resolved_options.max_signal_age_ms}"',
             f'balance_refresh_ms = "{resolved_options.balance_refresh_ms}"',
+            "",
+            "# Exposure safety. A pair holding unmatched inventory latches until an",
+            "# exit leaves the venue flat; the run halts when aggregate unmatched",
+            "# notional reaches max_unmatched_usdc.",
+            "[risk]",
+            f'max_unmatched_usdc = "{DEFAULT_MAX_UNMATCHED_USDC}"'
+            "   # aggregate unmatched-exposure breaker",
+            f'exit_mode = "{DEFAULT_EXIT_MODE}"  # complete the missing leg first, else unwind',
+            f'max_exit_slippage = "{DEFAULT_MAX_EXIT_SLIPPAGE}"'
+            "   # bid may sit this far below the entry price",
+            f'exit_book_max_age_ms = "{DEFAULT_EXIT_BOOK_MAX_AGE_MS}"'
+            "   # older book means no exit is priced",
             "",
             "[polymarket]",
             "assets = [",

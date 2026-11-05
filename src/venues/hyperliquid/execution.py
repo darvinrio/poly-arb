@@ -23,6 +23,7 @@ puts on every client.
 
 import secrets
 import time
+from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final, Literal
 
@@ -485,6 +486,72 @@ def parse_spot_available(body: Any) -> Decimal:
     return fields["total"] - fields["hold"]
 
 
+def parse_spot_positions(body: Any, coins: Sequence[str]) -> dict[str, Decimal]:
+    """Parse held quantities for the requested outcome coins from a spot body.
+
+    The spot wallet is one ``balances`` list mixing USDC with every outcome
+    token the account holds, so one ``spotClearinghouseState`` read answers all
+    requested coins. Every requested coin is present in the result with ``0``
+    when the body has no entry for it; a nonzero entry the caller did not ask
+    about is logged with its coin and total, because the outcome-coin form has
+    not been verified against a real position and the operator needs to see it
+    before it gates anything. Parsing fails closed: a malformed entry, or a
+    requested coin whose ``total`` cannot be established, is an error rather
+    than a defaulted zero, because a defaulted position would let an armed run
+    trade over inventory it cannot see.
+
+    Args:
+        body: Decoded ``POST /info`` JSON body for ``type``
+            ``spotClearinghouseState``. The numeric fields arrive as decimal
+            strings per the exchange's convention.
+        coins: Requested outcome coins in their normalized ``#<encoding>`` form.
+
+    Returns:
+        Held quantity per requested coin, with ``0`` for a flat position.
+
+    Raises:
+        ExecutionError: If the body is not a mapping, is an error response,
+            lacks a ``balances`` list, or any entry's ``total`` is missing,
+            malformed, non-finite or negative.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected spotClearinghouseState body shape: {body!r}")
+    if "error" in body:
+        raise ExecutionError(f"spotClearinghouseState rejected the request: {body['error']!r}")
+    balances = body.get("balances")
+    if not isinstance(balances, list):
+        raise ExecutionError(f"missing balances list in spotClearinghouseState: {balances!r}")
+    requested = set(coins)
+    held: dict[str, Decimal] = {coin: Decimal(0) for coin in coins}
+    for entry in balances:
+        if not isinstance(entry, dict):
+            continue
+        coin = entry.get("coin")
+        if not isinstance(coin, str) or coin == "USDC":
+            continue
+        raw = entry.get("total")
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise ExecutionError(f"missing numeric total in spot balance for {coin!r}: {raw!r}")
+        try:
+            total = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ExecutionError(f"malformed total in spot balance for {coin!r}: {raw!r}") from exc
+        if not total.is_finite():
+            raise ExecutionError(f"non-finite total in spot balance for {coin!r}: {raw!r}")
+        if total < 0:
+            raise ExecutionError(f"negative total in spot balance for {coin!r}: {raw!r}")
+        if total != 0:
+            logger.info(
+                "hyperliquid spot balance coin={} total={} (configured={})",
+                coin,
+                total,
+                coin in requested,
+            )
+        if coin in requested:
+            held[coin] = total
+    return held
+
+
 class HlExecutionConfig(Struct):
     """Transport configuration for :class:`HyperliquidExecutionClient`.
 
@@ -712,6 +779,33 @@ class HyperliquidExecutionClient:
             INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
         )
         return parse_spot_available(body)
+
+    async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
+        """Fetch the account's held quantity for every requested outcome coin.
+
+        One unsigned ``POST /info`` request with ``type``
+        ``spotClearinghouseState`` answers every requested coin at once: the
+        spot wallet's ``balances`` list mixes USDC with the outcome tokens the
+        account holds. Each requested coin is reported with its ``total``, or
+        ``0`` when the body has no entry for it. Nonzero balances are logged with
+        their coin and total so the operator can confirm the exchange's
+        outcome-coin form against the ``#<encoding>`` the book feed uses. The
+        result is never cached; each call re-reads the venue.
+
+        Args:
+            asset_ids: Outcome coins in their normalized ``#<encoding>`` form.
+
+        Returns:
+            Held quantity per requested coin, with ``0`` for a flat position.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed spotClearinghouseState payload.
+        """
+        body = await self._post(
+            INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
+        )
+        return parse_spot_positions(body, asset_ids)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

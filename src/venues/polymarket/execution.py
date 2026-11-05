@@ -25,10 +25,14 @@ seeds the per-asset cache from the operator's one fixed ``tick_size``/``neg_risk
 per configured asset, so an order is never signed against a cold-start
 ``GET /book`` read.
 
-The same transport serves the signed L2 ``/balance-allowance`` read, where
-:meth:`PolymarketExecutionClient.available_balance` returns the Deposit
-Wallet's USDC balance — the balance duty
-:class:`~src.execution.client.ExecutionClient` puts on every client.
+The same transport serves two account reads. The signed L2
+``/balance-allowance`` read backs
+:meth:`PolymarketExecutionClient.available_balance`, the Deposit Wallet's USDC
+balance — the balance duty
+:class:`~src.execution.client.ExecutionClient` puts on every client. Held
+inventory is the public profile Data API's keyset-paginated ``GET /v2/positions``
+read by :meth:`PolymarketExecutionClient.open_positions` through
+:mod:`src.venues.polymarket.positions`.
 """
 
 import asyncio
@@ -61,6 +65,7 @@ from src.venues.polymarket.auth import (
     fetch_balance_allowance,
     parse_balance_allowance,
 )
+from src.venues.polymarket.positions import DATA_API_BASE_URL, fetch_positions
 from src.venues.polymarket.signing import (
     BYTES32_ZERO,
     CHAIN_ID,
@@ -144,10 +149,11 @@ class PmExecutionConfig(Struct):
     """Transport configuration for :class:`PolymarketExecutionClient`.
 
     Mainnet is the only environment in v1; the defaults are the fixed CLOB base
-    URL and the 10 second per-call timeout.
+    URL, the public profile Data API base URL and the 10 second per-call timeout.
     """
 
     base_url: str = CLOB_BASE_URL
+    data_api_base_url: str = DATA_API_BASE_URL
     timeout_s: float = DEFAULT_TIMEOUT_S
 
 
@@ -630,7 +636,8 @@ class PolymarketExecutionClient:
     is only a cold-start fallback. It performs exactly one POST per call and
     never retries. It also answers :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — a
-    signed L2 read of the wallet's USDC balance.
+    signed L2 read of the wallet's USDC balance — and :meth:`open_positions`,
+    the inventory duty, answered by one public profile Data API positions walk.
     """
 
     def __init__(
@@ -963,6 +970,43 @@ class PolymarketExecutionClient:
             timeout_s=self._config.timeout_s,
         )
         return _usdc_from_base_units(allowance.balance)
+
+    async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
+        """Fetch the account's held quantity for every requested conditional token.
+
+        One public, unauthenticated, keyset-paginated ``GET /v2/positions`` read
+        for the Deposit Wallet, anchored on ``user`` and narrowed to
+        ``status=OPEN``. The endpoint answers every open holding in one call
+        with each row's ``current_size`` in shares, replacing one signed
+        ``/balance-allowance`` read per asset. The endpoint applies its own
+        defaults — a 0.1-share dust floor and exclusion of archived markets — so
+        a smaller or archived holding is reported here as ``0``, as is any
+        requested asset the endpoint does not list. Every requested asset is
+        present in the result with ``0`` when the account holds none. The result
+        is never cached; each call re-reads the venue.
+
+        Args:
+            asset_ids: Polymarket ERC-1155 token ids to report.
+
+        Returns:
+            Held token quantity per requested asset, with ``0`` for a flat
+            position.
+
+        Raises:
+            ExecutionError: On an invalid token id, transport failure, a non-200
+                response, a non-JSON body, contradictory pagination or a
+                malformed position payload.
+        """
+        resolved = [(asset_id, validate_asset_id(asset_id)) for asset_id in asset_ids]
+        if not resolved:
+            return {}
+        held = await fetch_positions(
+            self._transport(),
+            self._wallet.lower(),
+            base_url=self._config.data_api_base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return {asset_id: held.get(token_id, Decimal(0)) for asset_id, token_id in resolved}
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

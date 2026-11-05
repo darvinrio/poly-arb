@@ -74,8 +74,13 @@ from src.execution.client import ExecutionClient, ExecutionError
 from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ModelSpec, ParquetSink
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
-from src.strategies.arb_exec.models import ExecutionReport
-from src.strategies.arb_exec.service import ArbExecutionService, BalanceSeedError
+from src.strategies.arb_exec.models import ExecutionReport, ExposureReport
+from src.strategies.arb_exec.service import (
+    ArbExecutionService,
+    BalanceSeedError,
+    ExposureNotFlatError,
+    ExposureSeedError,
+)
 from src.venues.hyperliquid.book import OutcomeBookService
 from src.venues.hyperliquid.execution import HyperliquidExecutionClient
 from src.venues.hyperliquid.feed import L2Feed
@@ -171,6 +176,7 @@ PARQUET_MODELS: Final[tuple[ModelSpec, ...]] = (
     (Book, "book"),
     (ArbSignal, "arb_signal"),
     (ExecutionReport, "execution_report"),
+    (ExposureReport, "exposure_report"),
 )
 """Every dataset the observation run records, one folder per event model."""
 
@@ -181,7 +187,8 @@ class ArmError(Exception):
     Covers the whole pre-arm preflight: an unknown ``--pair`` id, an
     unconfigured telegram sink, a missing or malformed secret, a partially
     configured L2 credential triple, an incomplete or unsupported fixed
-    metadata map, and a venue whose USDC balance could not be seeded.
+    metadata map, and a venue whose USDC balance or held positions could not be
+    seeded.
     """
 
 
@@ -332,6 +339,32 @@ def format_report(event: ExecutionReport) -> str:
     return "\n".join([header, *legs])
 
 
+def format_exposure(event: ExposureReport) -> str:
+    """Format an ``ExposureReport`` for Telegram: the action plus any exit legs.
+
+    Args:
+        event: The exposure report to render.
+
+    Returns:
+        The message text: pair id, action, status, exposure before/after and the
+        repair error on the header, then each exit leg's venue, asset preview,
+        direction, status and fill numbers.
+    """
+    header = (
+        f"EXPOSURE pair {event.pair_id} {event.action}/{event.status}:"
+        f" before={event.exposure_before} after={event.exposure_after}"
+    )
+    if event.error is not None:
+        header = f"{header}\n  {event.error}"
+    legs = [
+        f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.direction} {leg.status}"
+        f" price={_text(leg.price)} size={_text(leg.requested_size)}"
+        f" filled={_text(leg.filled_size)}@{_text(leg.avg_price)}"
+        for leg in event.legs
+    ]
+    return "\n".join([header, *legs])
+
+
 def _test_formatter(fragment: str, formatter: EventFormatter) -> EventFormatter:
     """Wrap a production formatter so its message identifies itself as a test.
 
@@ -459,7 +492,11 @@ def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
             ExecutionReport: _test_formatter(_REPORT_FRAGMENT, format_report),
         }
     else:
-        handlers = {ArbSignal: format_signal, ExecutionReport: format_report}
+        handlers = {
+            ArbSignal: format_signal,
+            ExecutionReport: format_report,
+            ExposureReport: format_exposure,
+        }
     return TelegramService(bus, handlers)
 
 
@@ -635,7 +672,7 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
     Polymarket metadata have all been accepted; the first failure exits 1 with
     the reason. The execution service then seeds its own ledger from those
     clients at the start of the run and refuses the run, with the same exit,
-    when a venue's balance cannot be read.
+    when a venue's balance cannot be read or a configured instrument is not flat.
 
     Args:
         resolved: Validated arb-execution configuration.
@@ -654,7 +691,7 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
         _log_arm(resolved, pairs, clients)
         ensure_sigint()
         asyncio.run(run_all(_wire(resolved, flush_rows, pairs=pairs, clients=clients)))
-    except (ArmError, BalanceSeedError) as exc:
+    except (ArmError, BalanceSeedError, ExposureSeedError, ExposureNotFlatError) as exc:
         logger.error("--arm refused before any order: {}", exc)
         raise SystemExit(1) from None
     except KeyboardInterrupt:
@@ -774,6 +811,9 @@ def _execution_service(
         resolved.execution,
         resolved.polymarket_metadata,
         clients,
+        resolved.polymarket_assets,
+        resolved.hyperliquid_coins,
+        resolved.risk,
     )
 
 
