@@ -100,6 +100,18 @@ class BalanceSeedError(RuntimeError):
     """Raised when an armed run cannot seed its ledger from a venue's balance."""
 
 
+class ExposureSeedError(RuntimeError):
+    """Raised when an armed run cannot read a venue's held positions."""
+
+
+class ExposureNotFlatError(RuntimeError):
+    """Raised when an armed run finds a venue already holding inventory.
+
+    An armed run starts only from a flat account: adopting or valuing an
+    existing position is deferred, so the operator flattens at the venue first.
+    """
+
+
 class _LedgerBalance(Struct, frozen=True):
     """One venue's known account-level USDC balance in the execution ledger.
 
@@ -401,7 +413,9 @@ class ArbExecutionService(Publisher, Subscriber):
     on a periodic maintenance loop at ``balance_refresh_ms``. It is constructed
     without clients for observation mode, or with one
     :class:`~src.execution.client.ExecutionClient` per leg venue to place the
-    planned orders; it closes the clients it owns when it shuts down.
+    planned orders; it closes the clients it owns when it shuts down. An armed
+    run also reads every configured instrument's held quantity at start and
+    refuses to trade unless every one of them is zero.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal,)
@@ -415,6 +429,8 @@ class ArbExecutionService(Publisher, Subscriber):
         execution: ResolvedExecution,
         polymarket_metadata: Mapping[str, ResolvedPolymarketMarket],
         clients: Mapping[Venue, ExecutionClient] | None = None,
+        polymarket_assets: Sequence[str] = (),
+        hyperliquid_coins: Sequence[str] = (),
     ) -> None:
         """Index the pairs by id and keep the execution limits and clients for planning.
 
@@ -431,6 +447,11 @@ class ArbExecutionService(Publisher, Subscriber):
                 and no order is built. The service owns and closes whatever it
                 is given, and seeds the armed ledger from these clients when
                 :meth:`run` starts.
+            polymarket_assets: Every configured Polymarket asset, whose held
+                quantity an armed run reads and requires to be zero before it
+                trades. Empty falls back to the assets named by ``pairs``.
+            hyperliquid_coins: Every configured Hyperliquid outcome coin, read
+                and required to be zero exactly like ``polymarket_assets``.
         """
         self._pairs: dict[int, ResolvedPair] = {pair.id: pair for pair in pairs}
         self._execution = execution
@@ -438,6 +459,10 @@ class ArbExecutionService(Publisher, Subscriber):
         self._clients: dict[Venue, ExecutionClient] | None = (
             None if clients is None else dict(clients)
         )
+        self._configured_assets: dict[Venue, tuple[str, ...]] = {
+            "polymarket": tuple(polymarket_assets),
+            "hyperliquid": tuple(hyperliquid_coins),
+        }
         self._ledger: dict[Venue, _LedgerBalance] = {}
         self._ledger_lock: asyncio.Lock = asyncio.Lock()
         self._attempt_seq: int = 0
@@ -447,11 +472,14 @@ class ArbExecutionService(Publisher, Subscriber):
         self._inflight: dict[int, asyncio.Task[None]] = {}
 
     async def run(self) -> None:
-        """Seed the armed ledger, then pump fired signals into one attempt each.
+        """Seed the armed ledger, require a flat account, then pump fired signals.
 
-        An armed run reads every client's account-level balance once before any
-        signal is consumed, so the gate can never judge an unseeded venue; a
-        failed read refuses the run with :class:`BalanceSeedError`. The queue is
+        An armed run reads every client's account-level balance and every
+        configured instrument's held quantity once before any signal is
+        consumed, so the gate can never judge an unseeded venue and no attempt
+        can trade over inventory. A failed read refuses the run with
+        :class:`BalanceSeedError` or :class:`ExposureSeedError`; a nonzero
+        position refuses it with :class:`ExposureNotFlatError`. The queue is
         type-filtered to ``ArbSignal``, so no other bus traffic reaches the
         execution service. Each signal is dispatched to its own task, so a pair
         waiting on a venue round trip never delays another pair's signal — and
@@ -461,8 +489,11 @@ class ArbExecutionService(Publisher, Subscriber):
 
         Raises:
             BalanceSeedError: If any armed venue's balance read fails.
+            ExposureSeedError: If any armed venue's position read fails.
+            ExposureNotFlatError: If any configured instrument is not flat.
         """
         await self._seed_ledger()
+        await self._seed_positions()
         maintenance = self._start_maintenance()
         try:
             while True:
@@ -494,6 +525,71 @@ class ArbExecutionService(Publisher, Subscriber):
             ledger[venue] = _LedgerBalance(balance=balance)
             logger.info("armed {}: seeded USDC balance {}", venue, balance)
         self._ledger = ledger
+
+    def _venue_assets(self, venue: Venue) -> tuple[str, ...]:
+        """Return every instrument of one venue this run must see flat.
+
+        The configured subscription lists are authoritative; when a caller did
+        not supply them, the union of the eligible pairs' own legs stands in, so
+        an armed service still reads every instrument it could trade.
+
+        Args:
+            venue: The venue whose configured instruments are returned.
+
+        Returns:
+            Venue-native asset ids in first-appearance order, without duplicates.
+        """
+        configured = self._configured_assets.get(venue, ())
+        if configured:
+            return configured
+        seen: dict[str, None] = {}
+        for pair in self._pairs.values():
+            for leg in pair.legs:
+                if leg.venue == venue:
+                    seen[leg.asset_id] = None
+        return tuple(seen)
+
+    async def _seed_positions(self) -> None:
+        """Read every configured instrument and require the account to be flat.
+
+        One read per armed venue, off the order path, before the pump consumes a
+        signal. Every requested asset's quantity is logged, so the operator can
+        confirm the venue's position form and scaling against the configured
+        asset ids. A read that fails for any reason refuses the whole run — an
+        armed run that cannot see what it holds must not trade — and any nonzero
+        quantity refuses it until the operator flattens at the venue. Adopting
+        an existing position is deferred, so v1 has no seed valuation.
+
+        Raises:
+            ExposureSeedError: If any venue's position read fails or omits a
+                requested asset.
+            ExposureNotFlatError: If any configured instrument is nonzero.
+        """
+        if self._clients is None:
+            return
+        for venue, client in self._clients.items():
+            assets = self._venue_assets(venue)
+            if not assets:
+                continue
+            try:
+                positions = await client.open_positions(assets)
+            except Exception as exc:
+                raise ExposureSeedError(f"{venue} position seed failed: {exc}") from None
+            held: tuple[str, Decimal] | None = None
+            for asset in assets:
+                quantity = positions.get(asset)
+                if quantity is None:
+                    raise ExposureSeedError(
+                        f"{venue} position seed failed: no quantity returned for {asset}"
+                    )
+                logger.info("armed {}: position {} = {}", venue, asset, quantity)
+                if quantity != 0 and held is None:
+                    held = (asset, quantity)
+            if held is not None:
+                asset, quantity = held
+                raise ExposureNotFlatError(
+                    f"{venue} holds {quantity} of {asset}: flatten before arming"
+                )
 
     async def shutdown(self) -> None:
         """Await every in-flight attempt, then close the clients this service owns.

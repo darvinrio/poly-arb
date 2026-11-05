@@ -91,6 +91,12 @@ BOOK_PATH: Final = "/book"
 COLLATERAL_ASSET_TYPE: Final = "COLLATERAL"
 """``/balance-allowance`` asset type naming the account's USDC collateral."""
 
+CONDITIONAL_ASSET_TYPE: Final = "CONDITIONAL"
+"""``/balance-allowance`` asset type naming a conditional (outcome) token."""
+
+CONDITIONAL_DECIMALS: Final = 6
+"""Decimals carried by a Polymarket conditional-token balance, in base units."""
+
 NO_EXPIRATION: Final = 0
 """Expiration sent for every v1 order; the exchange treats ``0`` as no expiry.
 
@@ -432,6 +438,50 @@ def parse_collateral_balance(body: object) -> Decimal:
             object or its balance is negative.
     """
     return _usdc_from_base_units(parse_balance_allowance(body).balance)
+
+
+def parse_conditional_balance(body: object) -> Decimal:
+    """Parse one conditional-token holding from a CONDITIONAL balance-allowance body.
+
+    The CLOB reports a conditional (outcome) token's balance in that token's own
+    base units, so the value is scaled down by :data:`CONDITIONAL_DECIMALS`.
+    Parsing fails closed — a body without a well-formed balance, or a negative
+    one, is rejected rather than defaulted, because a defaulted position would
+    let an armed run trade over inventory it cannot see.
+
+    Args:
+        body: Decoded ``GET /balance-allowance`` response body for
+            ``asset_type`` ``CONDITIONAL`` and one ``token_id``; allowances in
+            the body are ignored.
+
+    Returns:
+        The held token quantity as an exact finite Decimal.
+
+    Raises:
+        ExecutionError: If the body is not the expected balance/allowances
+            object or its balance is negative.
+    """
+    return _conditional_from_base_units(parse_balance_allowance(body).balance)
+
+
+def _conditional_from_base_units(balance: int) -> Decimal:
+    """Scale a CONDITIONAL balance from token base units into an exact Decimal.
+
+    A negative balance is rejected rather than treated as flat: the arm check
+    must fail closed on a venue answer it cannot interpret as inventory.
+
+    Args:
+        balance: Conditional-token balance in base units.
+
+    Returns:
+        The held quantity as an exact finite Decimal.
+
+    Raises:
+        ExecutionError: If the balance is negative.
+    """
+    if balance < 0:
+        raise ExecutionError(f"negative CONDITIONAL balance in balance-allowance: {balance}")
+    return Decimal(balance).scaleb(-CONDITIONAL_DECIMALS)
 
 
 def _usdc_from_base_units(balance: int) -> Decimal:
@@ -963,6 +1013,46 @@ class PolymarketExecutionClient:
             timeout_s=self._config.timeout_s,
         )
         return _usdc_from_base_units(allowance.balance)
+
+    async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
+        """Fetch the account's held quantity for every requested conditional token.
+
+        One signed L2 ``GET /balance-allowance`` request per requested asset,
+        with ``asset_type`` ``CONDITIONAL`` and that asset's ``token_id``,
+        reusing the L2 credentials derived on first authenticated use. Each
+        token's base-unit balance is scaled by :data:`CONDITIONAL_DECIMALS`.
+        Every requested asset is present in the result with ``0`` when the
+        account holds none. The result is never cached; each call re-reads the
+        venue.
+
+        Args:
+            asset_ids: Polymarket ERC-1155 token ids to report.
+
+        Returns:
+            Held token quantity per requested asset, with ``0`` for a flat
+            position.
+
+        Raises:
+            ExecutionError: On an invalid token id, transport failure, an auth
+                rejection, a non-200 response or a malformed balance payload.
+        """
+        credentials = await self._ensure_credentials()
+        auth = PolymarketAuth(self._account, credentials)
+        signature_type = resolve_signature_type(self._account, self._wallet)
+        positions: dict[str, Decimal] = {}
+        for asset_id in asset_ids:
+            token_id = validate_asset_id(asset_id)
+            allowance = await fetch_balance_allowance(
+                self._transport(),
+                auth,
+                asset_type=CONDITIONAL_ASSET_TYPE,
+                token_id=token_id,
+                signature_type=signature_type,
+                base_url=self._config.base_url,
+                timeout_s=self._config.timeout_s,
+            )
+            positions[asset_id] = _conditional_from_base_units(allowance.balance)
+        return positions
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

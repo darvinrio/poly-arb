@@ -7,11 +7,13 @@ when one exists, because an ambiguous timed-out place is only recoverable via
 ``cancel_by_cloid``; the protocol itself never retries. Client-order-id cancels
 are an optional capability, declared separately by :class:`CloidCancellable`,
 since only venues that let the caller choose a cloid can support them.
-Account-level USDC balances are not that kind of capability: every execution
-client must answer :meth:`ExecutionClient.available_balance`, because an armed
-run refuses to trade a venue whose balance it cannot read.
+Account-level USDC balances and held positions are not that kind of capability:
+every execution client must answer :meth:`ExecutionClient.available_balance` and
+:meth:`ExecutionClient.open_positions`, because an armed run refuses to trade a
+venue whose balance or inventory it cannot read.
 """
 
+from collections.abc import Mapping, Sequence
 from decimal import Decimal
 from typing import Protocol
 
@@ -47,6 +49,8 @@ class ExecutionClient(Protocol):
     implementation reports its venue's account-level trading balance as well:
     an armed run refuses to trade a venue whose balance it cannot read, so
     :meth:`available_balance` is a duty of this seam, not an optional capability.
+    The same holds for held inventory: :meth:`open_positions` is how an armed run
+    proves every configured instrument is flat before it starts.
     """
 
     async def place_order(self, order: StandardOrder) -> OrderResult:
@@ -95,6 +99,30 @@ class ExecutionClient(Protocol):
         Raises:
             ExecutionError: On transport failure, a non-200 response, a
                 non-JSON body or a malformed balance payload.
+        """
+        ...
+
+    async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
+        """Return the account's held quantity for every requested instrument.
+
+        The answer covers exactly the requested venue-native assets — every key
+        is present, with ``0`` when the account holds none — so an armed run can
+        require a flat account before it trades and can refuse a venue whose
+        inventory it cannot see. The value is the venue's own held quantity, read
+        fresh on every call and never cached inside the client.
+
+        Args:
+            asset_ids: Venue-native instrument ids (Polymarket ERC-1155 token id
+                or Hyperliquid outcome coin) to report.
+
+        Returns:
+            Held quantity per requested asset, with ``0`` for a flat position.
+            Every requested asset is present exactly once.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body, a malformed payload or any requested asset the
+                venue's answer cannot establish.
         """
         ...
 

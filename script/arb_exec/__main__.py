@@ -75,7 +75,12 @@ from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ModelSpec, P
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
 from src.strategies.arb_exec.models import ExecutionReport
-from src.strategies.arb_exec.service import ArbExecutionService, BalanceSeedError
+from src.strategies.arb_exec.service import (
+    ArbExecutionService,
+    BalanceSeedError,
+    ExposureNotFlatError,
+    ExposureSeedError,
+)
 from src.venues.hyperliquid.book import OutcomeBookService
 from src.venues.hyperliquid.execution import HyperliquidExecutionClient
 from src.venues.hyperliquid.feed import L2Feed
@@ -181,7 +186,8 @@ class ArmError(Exception):
     Covers the whole pre-arm preflight: an unknown ``--pair`` id, an
     unconfigured telegram sink, a missing or malformed secret, a partially
     configured L2 credential triple, an incomplete or unsupported fixed
-    metadata map, and a venue whose USDC balance could not be seeded.
+    metadata map, and a venue whose USDC balance or held positions could not be
+    seeded.
     """
 
 
@@ -635,7 +641,7 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
     Polymarket metadata have all been accepted; the first failure exits 1 with
     the reason. The execution service then seeds its own ledger from those
     clients at the start of the run and refuses the run, with the same exit,
-    when a venue's balance cannot be read.
+    when a venue's balance cannot be read or a configured instrument is not flat.
 
     Args:
         resolved: Validated arb-execution configuration.
@@ -654,7 +660,7 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
         _log_arm(resolved, pairs, clients)
         ensure_sigint()
         asyncio.run(run_all(_wire(resolved, flush_rows, pairs=pairs, clients=clients)))
-    except (ArmError, BalanceSeedError) as exc:
+    except (ArmError, BalanceSeedError, ExposureSeedError, ExposureNotFlatError) as exc:
         logger.error("--arm refused before any order: {}", exc)
         raise SystemExit(1) from None
     except KeyboardInterrupt:
@@ -774,6 +780,8 @@ def _execution_service(
         resolved.execution,
         resolved.polymarket_metadata,
         clients,
+        resolved.polymarket_assets,
+        resolved.hyperliquid_coins,
     )
 
 

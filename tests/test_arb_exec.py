@@ -54,7 +54,12 @@ from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
 from src.strategies.arb_exec.models import ExecutionLegReport, ExecutionReport
 from src.strategies.arb_exec.plan import ExecutionPlan, PreflightError, plan_signal
-from src.strategies.arb_exec.service import ArbExecutionService, BalanceSeedError
+from src.strategies.arb_exec.service import (
+    ArbExecutionService,
+    BalanceSeedError,
+    ExposureNotFlatError,
+    ExposureSeedError,
+)
 from src.venues.hyperliquid.models import (
     StampedL2BookSnapshot,
     StampedL2Snapshot,
@@ -442,7 +447,9 @@ class _FakeExecutionClient(ExecutionClient):
     also answers ``available_balance`` reads: an optional arm-time seed answers
     exactly one read, then a scripted balance list replies in order (the last
     value repeats), and neither makes the read fail the way an unreadable venue
-    does.
+    does. ``open_positions`` answers from a scripted holding map, defaulting
+    every requested asset to zero, and can be made to fail like a venue whose
+    position read is unavailable.
     """
 
     def __init__(
@@ -451,6 +458,8 @@ class _FakeExecutionClient(ExecutionClient):
         outcomes: Mapping[str, OrderResult | Exception],
         gate: asyncio.Event | None = None,
         balance_script: Sequence[Decimal] | None = None,
+        positions: Mapping[str, Decimal] | None = None,
+        position_error: Exception | None = None,
     ) -> None:
         """Record every order and answer each one from the scripted outcome map.
 
@@ -465,14 +474,22 @@ class _FakeExecutionClient(ExecutionClient):
                 read until the script is exhausted, then the last repeats;
                 ``None`` makes every balance read raise, as an unreadable
                 venue would.
+            positions: Held quantity per asset ``open_positions`` reports; an
+                unlisted requested asset reads zero.
+            position_error: When set, every ``open_positions`` read raises it,
+                as a venue whose position read cannot be established would.
         """
         self._venue = venue
         self._outcomes = dict(outcomes)
         self._gate = gate
         self._balance_script = list(balance_script) if balance_script is not None else []
         self._seed_balance: Decimal | None = None
+        self._positions = dict(positions) if positions is not None else {}
+        self._position_error = position_error
         self.orders: list[StandardOrder] = []
         self.balance_reads = 0
+        self.position_reads = 0
+        self.position_read_assets: list[tuple[str, ...]] = []
         self.closed = False
 
     def seed(self, balance: Decimal) -> None:
@@ -530,6 +547,24 @@ class _FakeExecutionClient(ExecutionClient):
         if len(self._balance_script) > 1:
             return self._balance_script.pop(0)
         return self._balance_script[0]
+
+    async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
+        """Answer one position read from the scripted holding map.
+
+        Args:
+            asset_ids: The venue-native instruments the service asked about.
+
+        Returns:
+            The scripted holding per asset, defaulting to zero.
+
+        Raises:
+            Exception: The scripted position-read failure, when one was set.
+        """
+        self.position_reads += 1
+        self.position_read_assets.append(tuple(asset_ids))
+        if self._position_error is not None:
+            raise self._position_error
+        return {asset: self._positions.get(asset, Decimal(0)) for asset in asset_ids}
 
     async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
         """Fail the test: the strategy must never cancel an order itself.
@@ -1317,6 +1352,104 @@ class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hl.orders, [])
         await service.shutdown()
 
+    async def test_flat_positions_seed_every_asset_then_trade(self) -> None:
+        """Read every configured instrument at arm, log each zero, then trade."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        pm.seed(Decimal("1000"))
+        hl.seed(Decimal("1000"))
+        resolved = _resolve_text(_config_text())
+        bus = EventBus()
+        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            {"polymarket": pm, "hyperliquid": hl},
+            resolved.polymarket_assets,
+            resolved.hyperliquid_coins,
+        )
+        with _captured_logs() as lines:
+            task = asyncio.create_task(service.run(), name="ArbExecutionService")
+            try:
+                bus.publish(_signal())
+                report = await asyncio.wait_for(reports.get(), _EVENT_DRAIN_S)
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await service.shutdown()
+
+        self.assertEqual(report.status, "filled")
+        self.assertEqual(pm.position_read_assets, [("1", "2")])
+        self.assertEqual(hl.position_read_assets, [("#44650", "#44651")])
+        self.assertTrue(any("armed polymarket: position 1 = 0" in line for line in lines))
+        self.assertTrue(any("armed polymarket: position 2 = 0" in line for line in lines))
+        self.assertTrue(any("armed hyperliquid: position #44650 = 0" in line for line in lines))
+        self.assertTrue(any("armed hyperliquid: position #44651 = 0" in line for line in lines))
+
+    async def test_held_position_refuses_the_run_before_any_order(self) -> None:
+        """Refuse an armed run that finds inventory, naming the venue and asset."""
+        pm = _FakeExecutionClient(
+            "polymarket",
+            {"1": _filled("0xabc123", Decimal("0.10"))},
+            positions={"1": Decimal("2")},
+        )
+        hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
+        pm.seed(Decimal("20"))
+        hl.seed(Decimal("20"))
+        resolved = _resolve_text(_config_text())
+        bus = EventBus()
+        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            {"polymarket": pm, "hyperliquid": hl},
+            resolved.polymarket_assets,
+            resolved.hyperliquid_coins,
+        )
+
+        with self.assertRaisesRegex(ExposureNotFlatError, "polymarket holds 2 of 1"):
+            await service.run()
+
+        self.assertTrue(reports.empty())
+        self.assertEqual(pm.orders, [])
+        self.assertEqual(hl.orders, [])
+        await service.shutdown()
+
+    async def test_unreadable_positions_refuse_the_run_before_any_report(self) -> None:
+        """Refuse an armed run whose venue cannot report what it holds."""
+        pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
+        hl = _FakeExecutionClient(
+            "hyperliquid",
+            {"#44650": _filled(44651, Decimal("0.80"))},
+            position_error=ExecutionError("position read refused"),
+        )
+        pm.seed(Decimal("20"))
+        hl.seed(Decimal("20"))
+        resolved = _resolve_text(_config_text())
+        bus = EventBus()
+        reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
+        service = ArbExecutionService(
+            bus,
+            resolved.pairs,
+            resolved.execution,
+            resolved.polymarket_metadata,
+            {"polymarket": pm, "hyperliquid": hl},
+            resolved.polymarket_assets,
+            resolved.hyperliquid_coins,
+        )
+
+        with self.assertRaisesRegex(ExposureSeedError, "hyperliquid position seed failed"):
+            await service.run()
+
+        self.assertTrue(reports.empty())
+        self.assertEqual(pm.orders, [])
+        self.assertEqual(hl.orders, [])
+        await service.shutdown()
+
     async def test_skipped_attempt_latches_nothing(self) -> None:
         """Re-judge every signal: two short-balance signals each get their own skip."""
         pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
@@ -2036,12 +2169,16 @@ def _client_mock(assets: Sequence[str] = ()) -> MagicMock:
 
     Returns:
         A mock client: ``preload_metadata`` returns a cache of that size,
-        ``available_balance`` answers a 20 USDC seed, and ``aclose`` is
-        awaitable, so the execution service can own and close it.
+        ``available_balance`` answers a 20 USDC seed, ``open_positions`` reports
+        every requested asset flat, and ``aclose`` is awaitable, so the execution
+        service can own and close it.
     """
     client = MagicMock()
     client.preload_metadata.return_value = dict.fromkeys(assets)
     client.available_balance = AsyncMock(return_value=Decimal("20"))
+    client.open_positions = AsyncMock(
+        side_effect=lambda asset_ids: dict.fromkeys(asset_ids, Decimal(0))
+    )
     client.aclose = AsyncMock()
     return client
 

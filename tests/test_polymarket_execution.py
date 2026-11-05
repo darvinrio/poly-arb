@@ -17,6 +17,7 @@ from src.execution.models import StandardOrder, TimeInForce
 from src.venues.polymarket.auth import ApiKeyCreds
 from src.venues.polymarket.execution import (
     COLLATERAL_ASSET_TYPE,
+    CONDITIONAL_ASSET_TYPE,
     FixedMetadata,
     MarketMetadata,
     PolymarketExecutionClient,
@@ -24,6 +25,7 @@ from src.venues.polymarket.execution import (
     build_order_payload,
     build_signed_order,
     parse_collateral_balance,
+    parse_conditional_balance,
     resolve_tif,
 )
 from src.venues.polymarket.signing import (
@@ -617,6 +619,44 @@ class ParseCollateralBalanceTests(unittest.TestCase):
             parse_collateral_balance(body)
 
 
+class ParseConditionalBalanceTests(unittest.TestCase):
+    """Exercise offline ``/balance-allowance`` CONDITIONAL parsing, no network."""
+
+    def test_scales_by_conditional_decimals(self) -> None:
+        """Scale the base-unit token balance down by six decimals."""
+        self.assertEqual(
+            parse_conditional_balance({"balance": "2000000", "allowances": {}}), Decimal("2")
+        )
+
+    def test_parses_differing_precision_values(self) -> None:
+        """Keep every significant unit the venue sends."""
+        self.assertEqual(
+            parse_conditional_balance({"balance": "1", "allowances": {}}), Decimal("0.000001")
+        )
+        self.assertEqual(parse_conditional_balance({"balance": 0, "allowances": {}}), Decimal("0"))
+        self.assertEqual(
+            parse_conditional_balance({"balance": "19999999", "allowances": {}}),
+            Decimal("19.999999"),
+        )
+
+    def test_ignores_allowances(self) -> None:
+        """Read only the balance; allowance keys and values do not matter."""
+        body = {"balance": "5000000", "allowances": {"any-spender": "0"}}
+
+        self.assertEqual(parse_conditional_balance(body), Decimal("5"))
+
+    def test_non_mapping_body_raises(self) -> None:
+        """Reject a decoded body that is not an object."""
+        for body in (None, [], "/balance-allowance", 20_000_000):
+            with self.assertRaises(ExecutionError):
+                parse_conditional_balance(body)
+
+    def test_negative_balance_raises(self) -> None:
+        """Fail closed on a negative position instead of treating it as flat."""
+        with self.assertRaisesRegex(ExecutionError, "negative CONDITIONAL balance"):
+            parse_conditional_balance({"balance": "-25", "allowances": {}})
+
+
 class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
     """Exercise the offline signed collateral balance read, no network."""
 
@@ -668,6 +708,38 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("token_id", query)
         self.assertEqual(requests[0].headers["POLY_API_KEY"], "test-key")
         self.assertIn("POLY_SIGNATURE", requests[0].headers)
+
+    async def test_reads_each_conditional_token_position(self) -> None:
+        """Signed-GET one CONDITIONAL balance per token and scale it by six."""
+        requests: list[httpx.Request] = []
+        balances = {_ASSET_ID: "2000000", _SECOND_ASSET_ID: "0"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            """Record the request and answer with that token's balance."""
+            requests.append(request)
+            token_id = request.url.params["token_id"]
+            return httpx.Response(200, json={"balance": balances[token_id], "allowances": {}})
+
+        client = self._new_client(handler)
+        try:
+            positions = await client.open_positions([_ASSET_ID, _SECOND_ASSET_ID])
+        finally:
+            await client.aclose()
+
+        self.assertEqual(positions, {_ASSET_ID: Decimal("2"), _SECOND_ASSET_ID: Decimal("0")})
+        self.assertEqual(
+            [request.url.path for request in requests],
+            ["/balance-allowance", "/balance-allowance"],
+        )
+        self.assertEqual(
+            [request.url.params["asset_type"] for request in requests],
+            [CONDITIONAL_ASSET_TYPE, CONDITIONAL_ASSET_TYPE],
+        )
+        self.assertEqual(
+            [request.url.params["token_id"] for request in requests],
+            [_ASSET_ID, _SECOND_ASSET_ID],
+        )
+        self.assertEqual(requests[0].url.params["signature_type"], "3")
 
     async def test_resolves_eoa_wallet_signature_type(self) -> None:
         """A wallet equal to the signing EOA queries as wallet type 0."""

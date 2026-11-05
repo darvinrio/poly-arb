@@ -22,6 +22,7 @@ from src.venues.hyperliquid.execution import (
     convert_order,
     order_action,
     parse_spot_available,
+    parse_spot_positions,
 )
 from src.venues.hyperliquid.signing import recover_l1_signer, sign_l1_action
 
@@ -121,6 +122,76 @@ class ParseSpotAvailableTests(unittest.TestCase):
 
             with self.assertRaisesRegex(ExecutionError, "non-finite hold"):
                 parse_spot_available(body)
+
+
+class ParseSpotPositionsTests(unittest.TestCase):
+    """Exercise offline held-position parsing from a spot body, no network."""
+
+    _BODY: Final[dict[str, Any]] = {
+        "balances": [
+            {"coin": "USDC", "token": 0, "total": "10", "hold": "0"},
+            {"coin": "#44650", "token": 1, "total": "20", "hold": "0"},
+            {"coin": "HYPE", "token": 2, "total": "5", "hold": "0"},
+        ]
+    }
+    """Crafted spot body mixing collateral, one outcome coin and another token."""
+
+    def test_reports_each_requested_coin_and_zero_when_absent(self) -> None:
+        """Cover every requested coin, defaulting an unheld one to zero."""
+        found = parse_spot_positions(self._BODY, ["#44650", "#44651"])
+
+        self.assertEqual(found, {"#44650": Decimal("20"), "#44651": Decimal("0")})
+
+    def test_ignores_usdc_and_unrequested_tokens(self) -> None:
+        """Read outcome coins only; collateral and other tokens do not leak in."""
+        found = parse_spot_positions(self._BODY, ["#44651"])
+
+        self.assertEqual(found, {"#44651": Decimal("0")})
+
+    def test_accepts_json_number_values(self) -> None:
+        """Accept numeric (non-string) totals per JSON coercion."""
+        body = {"balances": [{"coin": "#44650", "total": 12.5, "hold": "0"}]}
+
+        self.assertEqual(parse_spot_positions(body, ["#44650"]), {"#44650": Decimal("12.5")})
+
+    def test_non_mapping_body_raises(self) -> None:
+        """Reject a decoded body that is not an object."""
+        for body in (None, [], "spotClearinghouseState", 20.0):
+            with self.assertRaises(ExecutionError):
+                parse_spot_positions(body, ["#44650"])
+
+    def test_error_body_raises(self) -> None:
+        """Surface a top-level info error as an ExecutionError."""
+        with self.assertRaisesRegex(ExecutionError, "does not exist"):
+            parse_spot_positions({"error": "User 0xabc does not exist."}, ["#44650"])
+
+    def test_missing_balances_raises(self) -> None:
+        """Reject a shape without a balances list."""
+        with self.assertRaisesRegex(ExecutionError, "missing balances list"):
+            parse_spot_positions({}, ["#44650"])
+
+    def test_malformed_total_raises(self) -> None:
+        """Fail closed when an entry's total is not a JSON number."""
+        for raw in ("free", None, True, ["20"], {"usd": 20}):
+            body = {"balances": [{"coin": "#44650", "total": raw}]}
+
+            with self.assertRaisesRegex(ExecutionError, "missing numeric total|malformed total"):
+                parse_spot_positions(body, ["#44650"])
+
+    def test_non_finite_total_raises(self) -> None:
+        """Reject a total that coerces to a non-finite Decimal."""
+        for raw in ("NaN", "Infinity", "-Infinity", "sNaN"):
+            body = {"balances": [{"coin": "#44650", "total": raw}]}
+
+            with self.assertRaisesRegex(ExecutionError, "non-finite total"):
+                parse_spot_positions(body, ["#44650"])
+
+    def test_negative_total_raises(self) -> None:
+        """Fail closed on a negative position instead of treating it as flat."""
+        body = {"balances": [{"coin": "#44650", "total": "-1"}]}
+
+        with self.assertRaisesRegex(ExecutionError, "negative total"):
+            parse_spot_positions(body, ["#44650"])
 
 
 _COIN: Final = "#44650"
