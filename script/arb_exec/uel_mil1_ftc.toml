@@ -18,6 +18,15 @@ leg_notional_target = "2"
 max_signal_age_ms = "1000"
 balance_refresh_ms = "60000"
 
+# Exposure safety. A pair holding unmatched inventory latches until an
+# exit leaves the venue flat; the run halts when aggregate unmatched
+# notional reaches max_unmatched_usdc.
+[risk]
+max_unmatched_usdc = "20"   # aggregate unmatched-exposure breaker
+exit_mode = "complete_else_unwind"  # complete the missing leg first, else unwind
+max_exit_slippage = "0.05"   # bid may sit this far below the entry price
+exit_book_max_age_ms = "1000"   # older book means no exit is priced
+
 [polymarket]
 assets = [
     "10895116200695097624681804852036219887143348090246436243492328423530112552455", # HOME WIN YES  https://clob.polymarket.com/book?token_id=10895116200695097624681804852036219887143348090246436243492328423530112552455
