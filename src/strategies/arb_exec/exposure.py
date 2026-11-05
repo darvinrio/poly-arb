@@ -19,7 +19,7 @@ from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Final
 
-from script.arb.config import ResolvedPair
+from script.arb.config import ResolvedLeg, ResolvedPair
 from src.common.models import Venue
 from src.strategies.arb_exec.models import ExecutionLegReport, ExecutionReport
 
@@ -228,6 +228,76 @@ def pair_is_flat(pair: ResolvedPair, held: Mapping[PositionKey, Decimal]) -> boo
         True when every residual is zero, including the all-zero case.
     """
     return all(residual == 0 for residual in pair_residuals(pair, held))
+
+
+def missing_quantities(
+    pair: ResolvedPair, held: Mapping[PositionKey, Decimal]
+) -> list[tuple[ResolvedLeg, Decimal]]:
+    """Return each under-held leg and the quantity that would level the pair.
+
+    The most-held leg is the pair's matched size: every leg below it is missing
+    the difference. With two legs this is exactly the residual of the over-held
+    leg, so a completion buy and an unwind sell describe the same quantity.
+
+    Args:
+        pair: The resolved pair whose missing legs are derived.
+        held: Held quantity per ledger key.
+
+    Returns:
+        One ``(leg, quantity)`` per leg below the pair's most-held leg, in
+        configured leg order; empty when the pair is already level.
+    """
+    quantities = pair_quantities(pair, held)
+    if not quantities:
+        return []
+    largest = max(quantities)
+    return [
+        (leg, largest - quantity)
+        for leg, quantity in zip(pair.legs, quantities, strict=True)
+        if largest - quantity > 0
+    ]
+
+
+def completion_cost(
+    pair: ResolvedPair,
+    held: Mapping[PositionKey, Decimal],
+    cost_basis: Mapping[PositionKey, Decimal],
+    asks: Mapping[str, Decimal],
+    fallback_prices: Mapping[str, Decimal] | None = None,
+) -> Decimal | None:
+    """Return the per-contract cost of levelling the pair at the live asks.
+
+    A held quantity keeps the price the venue actually filled it at; the missing
+    quantity is bought at the leg's live ask. The blended per-contract cost is
+    what the service compares with ``pair.target - pair.edge`` before it decides
+    whether completing the pair is still profitable.
+
+    Args:
+        pair: The resolved pair being levelled.
+        held: Held quantity per ledger key.
+        cost_basis: Cash paid per ledger key.
+        asks: Live top ask per asset, in the pair's price scale.
+        fallback_prices: Optional price per asset for a leg without a basis.
+
+    Returns:
+        The per-contract completion cost, or None when a missing leg has no ask.
+    """
+    quantities = pair_quantities(pair, held)
+    largest = max(quantities) if quantities else ZERO
+    if largest <= 0:
+        return None
+    total = ZERO
+    for leg, quantity in zip(pair.legs, quantities, strict=True):
+        if quantity > 0:
+            fallback = None if fallback_prices is None else fallback_prices.get(leg.asset_id)
+            total += quantity * entry_price(pair.id, leg.asset_id, held, cost_basis, fallback)
+        missing = largest - quantity
+        if missing > 0:
+            ask = asks.get(leg.asset_id)
+            if ask is None:
+                return None
+            total += missing * ask
+    return total / largest
 
 
 def entry_price(

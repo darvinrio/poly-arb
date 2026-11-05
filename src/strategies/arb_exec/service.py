@@ -46,15 +46,18 @@ deduplicated per ``(venue, asset)`` and, once it crosses
 ``risk.max_unmatched_usdc``, trips a run-wide breaker that refuses every armed
 attempt until a restart whose arm read finds every venue flat.
 
-The service also repairs a latched pair once, from the cached books: it sells
-the residual of a leg whose fill the venue confirmed at the live best bid with
-an IOC order, subject to a price floor and the venue's minimum notional, and
-never sells an ``unknown`` leg it cannot prove it owns. There is one exit
-submission per ``(venue, asset)`` per run and no retry beyond that; a partial
-sell reduces the residual and keeps the pair latched for the operator. The exit
-legs get their own ``ExposureReport`` and credit the balance ledger when the
-venue confirms them. Adopting an existing position and completing a missing leg
-are staged in later spec tasks.
+The service also repairs a latched pair once, from the cached books. Its default
+mode completes the missing side first: when every missing leg has a fresh book
+and the pair is still cheaper than ``target - edge``, one IOC buy per missing leg
+goes through the same balance gate as an entry. Otherwise — or when the
+completion is refused or fills short — it sells the residual of a leg whose fill
+the venue confirmed at the live best bid, subject to a price floor and the
+venue's minimum notional, and never sells an ``unknown`` leg it cannot prove it
+owns. There is one repair submission per side and ``(venue, asset)`` per run and
+no retry; a partial completion or sell reduces the residual and keeps the pair
+latched for the operator. The repair legs get their own ``ExposureReport`` and
+credit or charge the balance ledger when the venue confirms them. Adopting an
+existing position remains deferred.
 
 Failures are reported, never retried or cancelled. A leg whose submission
 outcome could not be established is ``unknown`` and keeps the client order id it
@@ -95,8 +98,10 @@ from src.strategies.arb_exec.exposure import (
     aggregate_exposure,
     apply_legs,
     apply_report,
+    completion_cost,
     entry_price,
     exposure_owner,
+    missing_quantities,
     pair_exposure,
     pair_is_flat,
     pair_residuals,
@@ -106,6 +111,7 @@ from src.strategies.arb_exec.models import (
     ExecutionLegStatus,
     ExecutionReport,
     ExecutionReportStatus,
+    ExposureAction,
     ExposureReport,
     ExposureStatus,
 )
@@ -521,9 +527,10 @@ class ArbExecutionService(Publisher, Subscriber):
     ``ExposureReport`` when a pair is left unmatched. A latched pair refuses
     every later signal until its residual is zero, and the global breaker
     refuses every pair once aggregate unmatched exposure crosses its threshold.
-    A latched pair's over-held leg is sold once at the live bid when the venue
-    confirmed the fill, which either clears the latch or leaves it for the
-    operator.
+    A latched pair is repaired once from the cached books: by default the missing
+    leg is completed when the pair is still profitable, otherwise the confirmed
+    over-held leg is sold at the live bid, which either clears the latch or
+    leaves it for the operator.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal, Book)
@@ -1014,18 +1021,24 @@ class ArbExecutionService(Publisher, Subscriber):
         return "partial"
 
     async def _repair(self, trigger: ExecutionReport, detected: ExposureReport) -> None:
-        """Sell a confirmed over-held residual once, then report the result.
+        """Complete or unwind a pair's confirmed residual once, then report the result.
 
-        Only a leg whose fill the venue confirmed in the triggering attempt is
-        sold: an ``unknown`` leg is held conservatively but never traded, because
-        the service cannot prove it owns the position. Each sell is one IOC
-        limit at the live best bid, floored at the leg's entry price minus
-        ``risk.max_exit_slippage`` and skipped when the venue's minimum notional
-        cannot be met. There is at most one exit submission per
-        ``(venue, asset)`` per run and no retry; a partial sell reduces the
-        residual and keeps the pair latched. Confirmed sells are applied to the
-        ledger synchronously, so the pair becomes tradable again only after the
-        venue's fill makes it flat.
+        The default ``complete_else_unwind`` mode tries to level the pair first:
+        every missing leg needs a fresh book and the blended per-contract cost
+        must stay below ``target - edge``. The completion buys pass the same
+        balance gate as an entry and reserve their own notional, so a repair is
+        never exempt from funding. When completion is impossible, unaffordable,
+        rejected or short, the over-held side is sold instead.
+
+        Only a leg whose fill the venue confirmed is sold: an ``unknown`` leg is
+        held conservatively but never traded, because the service cannot prove
+        it owns the position. Each sell is one IOC limit at the live best bid,
+        floored at the leg's entry price minus ``risk.max_exit_slippage`` and
+        skipped when the venue's minimum notional cannot be met. There is at
+        most one exit submission per ``(venue, asset)`` per run and no retry; a
+        partial completion or sell reduces the residual and keeps the pair
+        latched. Confirmed repairs are applied to the ledger synchronously, so
+        the pair becomes tradable again only after the venue's fill makes it flat.
 
         Args:
             trigger: The settled attempt that created the live exposure.
@@ -1038,6 +1051,187 @@ class ArbExecutionService(Publisher, Subscriber):
         before = pair_exposure(pair, self._held, self._cost_basis)
         trigger_legs = {leg.asset_id: leg for leg in trigger.legs}
         reasons: list[str] = []
+        repairs: list[ExecutionLegReport] = []
+        completed = False
+        if self._risk.exit_mode == "complete_else_unwind":
+            requests, refusals = self._completion_candidates(pair, trigger_legs)
+            reasons.extend(refusals)
+            if requests:
+                legs, refusal = await self._complete(pair, requests)
+                repairs.extend(legs)
+                apply_legs(self._held, self._cost_basis, pair.id, legs)
+                completed = bool(legs)
+                if refusal is not None:
+                    reasons.append(refusal)
+                elif not pair_is_flat(pair, self._held):
+                    reasons.append(
+                        f"pair {pair.id} completion left residual"
+                        f" {pair_exposure(pair, self._held, self._cost_basis)} USDC latched"
+                    )
+        exits: list[ExecutionLegReport] = []
+        if not pair_is_flat(pair, self._held):
+            exits = await self._unwind(pair, trigger_legs, reasons)
+            repairs.extend(exits)
+            apply_legs(self._held, self._cost_basis, pair.id, exits)
+        after = pair_exposure(pair, self._held, self._cost_basis)
+        self._pair_exposure[pair.id] = after
+        flat = pair_is_flat(pair, self._held)
+        if not flat and not reasons:
+            reasons.append(f"residual {after} USDC left latched")
+        action: ExposureAction = (
+            ("completed" if completed and not exits else "unwound") if flat else "failed"
+        )
+        self._publish_exposure(
+            ExposureReport(
+                pair_id=pair.id,
+                trigger_detected_ts_ms=detected.trigger_detected_ts_ms,
+                action=action,
+                status="flat" if flat else self._exit_status(trigger, repairs),
+                exposure_before=before,
+                exposure_after=after,
+                started_ts_ms=started_ms,
+                completed_ts_ms=_now_ms(),
+                legs=repairs,
+                error=None if flat else "; ".join(reasons) or None,
+            )
+        )
+        if exits:
+            await self._apply_cash(self._ledger, pair.id, exits)
+
+    def _completion_candidates(
+        self,
+        pair: ResolvedPair,
+        trigger_legs: Mapping[str, ExecutionLegReport],
+    ) -> tuple[list[PlannedLeg], list[str]]:
+        """Return the buy requests that would level a pair, or why none are built.
+
+        Completion is a buy, never a sell, and only for a leg whose outcome the
+        trigger established: an ``unknown`` or unresolved missing leg is held
+        conservatively and never traded. Every missing leg needs a fresh top ask;
+        the blended per-contract cost of held quantity at entry and missing
+        quantity at the live ask must stay strictly below ``target - edge``.
+
+        Args:
+            pair: The latched pair being completed.
+            trigger_legs: The triggering attempt's leg reports by asset id.
+
+        Returns:
+            The IOC buy requests for the missing legs and the refusal reasons;
+            exactly one of the two is non-empty unless the pair is already flat.
+        """
+        missing = missing_quantities(pair, self._held)
+        if not missing:
+            return [], []
+        asks: dict[str, Decimal] = {}
+        fallbacks: dict[str, Decimal] = {}
+        reasons: list[str] = []
+        for leg, quantity in missing:
+            source = trigger_legs.get(leg.asset_id)
+            if (
+                source is None
+                or source.status in _UNRESOLVED_LEG_STATUSES
+                or source.status == "unknown"
+            ):
+                reasons.append(
+                    f"{pair.id} {leg.venue} {leg.asset_id}: missing leg has no established"
+                    f" outcome, {quantity} left uncompleted"
+                )
+                return [], reasons
+            book = self._fresh_book(leg.venue, leg.asset_id)
+            if book is None or not book.asks:
+                reasons.append(
+                    f"{pair.id} {leg.venue} {leg.asset_id}: no fresh ask to complete"
+                    f" against, {quantity} left latched"
+                )
+                return [], reasons
+            asks[leg.asset_id] = book.asks[0].price
+            fallback = source.avg_price if source.avg_price is not None else source.price
+            if fallback is not None:
+                fallbacks[leg.asset_id] = fallback
+        cost = completion_cost(pair, self._held, self._cost_basis, asks, fallbacks)
+        limit = pair.target - pair.edge
+        if cost is None or cost >= limit:
+            reasons.append(
+                f"pair {pair.id} completion cost {_text(cost)} is not below"
+                f" target {limit}: unwinding the over-held leg instead"
+            )
+            return [], reasons
+        return [
+            PlannedLeg(
+                venue=leg.venue,
+                asset_id=leg.asset_id,
+                price=asks[leg.asset_id],
+                size=quantity,
+                notional=quantity * asks[leg.asset_id],
+            )
+            for leg, quantity in missing
+        ], []
+
+    async def _complete(
+        self, pair: ResolvedPair, requests: Sequence[PlannedLeg]
+    ) -> tuple[list[ExecutionLegReport], str | None]:
+        """Submit one IOC buy per missing leg through the balance gate.
+
+        The completion set reserves its notional like any entry attempt and is
+        released as soon as the venue answers. Every leg is placed once; the
+        caller applies whatever the venues confirmed and falls back to unwinding
+        the over-held side if the pair is still not flat.
+
+        Args:
+            pair: The latched pair being completed.
+            requests: The IOC buy requests, one per missing leg.
+
+        Returns:
+            The placed legs and a refusal reason when the gate or the armed
+            clients refuse the completion, else an empty reason.
+        """
+        notionals = [request.notional for request in requests]
+        plan = ExecutionPlan(
+            pair_id=pair.id,
+            size=max((request.size for request in requests), default=Decimal(0)),
+            cheapest_leg_notional=min(notionals, default=Decimal(0)),
+            total_notional=sum(notionals, Decimal(0)),
+            legs=list(requests),
+        )
+        try:
+            reservation = await self._balance_gate(self._ledger, plan)
+        except PreflightError as exc:
+            return [], f"pair {pair.id} completion unfunded: {exc}"
+        try:
+            placed = [(request, self._client(request.venue)) for request in requests]
+        except PreflightError as exc:
+            self._release_reservation(reservation)
+            return [], f"pair {pair.id} completion refused: {exc}"
+        try:
+            legs = list(
+                await asyncio.gather(
+                    *(
+                        self._place(request, client, direction="buy", reduce_only=False)
+                        for request, client in placed
+                    )
+                )
+            )
+        finally:
+            self._release_reservation(reservation)
+        await self._apply_cash(self._ledger, pair.id, legs)
+        return legs, None
+
+    async def _unwind(
+        self,
+        pair: ResolvedPair,
+        trigger_legs: Mapping[str, ExecutionLegReport],
+        reasons: list[str],
+    ) -> list[ExecutionLegReport]:
+        """Sell every over-held leg whose fill the venue confirmed, once each.
+
+        Args:
+            pair: The latched pair being unwound.
+            trigger_legs: The triggering attempt's leg reports by asset id.
+            reasons: Refusal reasons collected for the exposure report.
+
+        Returns:
+            The sell legs that were submitted, in configured leg order.
+        """
         exits: list[ExecutionLegReport] = []
         for leg, residual in zip(pair.legs, pair_residuals(pair, self._held), strict=True):
             if residual <= 0:
@@ -1088,28 +1282,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     reduce_only=leg.venue == "hyperliquid",
                 )
             )
-        apply_legs(self._held, self._cost_basis, pair.id, exits)
-        after = pair_exposure(pair, self._held, self._cost_basis)
-        self._pair_exposure[pair.id] = after
-        flat = pair_is_flat(pair, self._held)
-        if not flat and not any(leg.error for leg in exits):
-            reasons.append(f"residual {after} USDC left latched")
-        self._publish_exposure(
-            ExposureReport(
-                pair_id=pair.id,
-                trigger_detected_ts_ms=detected.trigger_detected_ts_ms,
-                action="unwound" if flat else "failed",
-                status="flat" if flat else self._exit_status(trigger, exits),
-                exposure_before=before,
-                exposure_after=after,
-                started_ts_ms=started_ms,
-                completed_ts_ms=_now_ms(),
-                legs=exits,
-                error="; ".join(reasons) or None,
-            )
-        )
-        if exits:
-            await self._apply_cash(self._ledger, pair.id, exits)
+        return exits
 
     def _exit_refusal(
         self,

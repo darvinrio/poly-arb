@@ -507,6 +507,7 @@ class _FakeExecutionClient(ExecutionClient):
         self._seed_balance: Decimal | None = None
         self._positions = dict(positions) if positions is not None else {}
         self._position_error = position_error
+        self._queued: dict[str, list[OrderResult | Exception]] = {}
         self.orders: list[StandardOrder] = []
         self.balance_reads = 0
         self.position_reads = 0
@@ -531,6 +532,16 @@ class _FakeExecutionClient(ExecutionClient):
         """
         self._outcomes[asset_id] = outcome
 
+    def queue(self, asset_id: str, *outcomes: OrderResult | Exception) -> None:
+        """Answer an asset's next submissions in order before the standing outcome.
+
+        Args:
+            asset_id: The venue-native instrument to script a sequence for.
+            outcomes: One answer per submission, consumed in order; the standing
+                outcome answers again once the sequence runs out.
+        """
+        self._queued[asset_id] = list(outcomes)
+
     async def place_order(self, order: StandardOrder) -> OrderResult:
         """Record one order and answer with the venue result scripted for it.
 
@@ -549,8 +560,12 @@ class _FakeExecutionClient(ExecutionClient):
         self.orders.append(order)
         if self._gate is not None:
             await self._gate.wait()
-        scripts = self._sells if order.direction == "sell" else self._outcomes
-        outcome = scripts.get(order.asset_id, self._outcomes.get(order.asset_id))
+        queued = self._queued.get(order.asset_id, [])
+        if queued:
+            outcome = queued.pop(0)
+        else:
+            scripts = self._sells if order.direction == "sell" else self._outcomes
+            outcome = scripts.get(order.asset_id, self._outcomes.get(order.asset_id))
         if outcome is None:
             raise AssertionError(f"no scripted outcome for {order.venue} {order.asset_id}")
         if isinstance(outcome, Exception):
@@ -940,10 +955,10 @@ class ArbExecConfigTests(unittest.TestCase):
             _resolve_text(_config_text(extra='\n[risk]\nmax_unmatched_usdc = "0"\n'))
 
     def test_risk_exit_defaults_are_resolved(self) -> None:
-        """Default the exit knobs to unwind-only with a five-cent floor and 1s book age."""
+        """Default to complete-first repair with a five-cent floor and 1s book age."""
         resolved = _resolve_text(_config_text())
 
-        self.assertEqual(resolved.risk.exit_mode, "unwind")
+        self.assertEqual(resolved.risk.exit_mode, "complete_else_unwind")
         self.assertEqual(resolved.risk.max_exit_slippage, Decimal("0.05"))
         self.assertEqual(resolved.risk.exit_book_max_age_ms, 1000)
 
@@ -955,12 +970,13 @@ class ArbExecConfigTests(unittest.TestCase):
         )
         resolved = _resolve_text(_config_text(extra=extra))
 
+        self.assertEqual(resolved.risk.exit_mode, "unwind")
         self.assertEqual(resolved.risk.max_exit_slippage, Decimal("0.02"))
         self.assertEqual(resolved.risk.exit_book_max_age_ms, 2500)
 
     def test_unknown_exit_mode_is_rejected(self) -> None:
         """Reject a repair mode this stage does not implement."""
-        with self.assertRaisesRegex(ConfigError, "exit_mode must be 'unwind'"):
+        with self.assertRaisesRegex(ConfigError, "exit_mode must be"):
             _resolve_text(_config_text(extra='\n[risk]\nexit_mode = "hold"\n'))
 
     def test_negative_exit_slippage_is_rejected(self) -> None:
@@ -1973,6 +1989,201 @@ class ArbExecExposureServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("already submitted", second.error)
         sells = [order for order in clients["polymarket"].orders if order.direction == "sell"]
         self.assertEqual(len(sells), 1)
+
+    async def test_a_still_profitable_pair_is_completed_and_never_sold(self) -> None:
+        """Buy the missing leg at its live ask and leave the confirmed side untouched."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        clients["hyperliquid"].queue(
+            "#44650",
+            _result("error", error="Insufficient margin"),
+            _filled(44652, Decimal("0.80")),
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.80"),
+                    Decimal("100"),
+                    bid=Decimal("0.79"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            self.assertEqual((await _next_exposure(exposures)).action, "detected")
+            repair = await _next_exposure(exposures)
+            held = dict(service._held)
+            self.assertIsNone(service._blocked_reason(2))
+
+        self.assertEqual(repair.action, "completed")
+        self.assertEqual(repair.status, "flat")
+        self.assertEqual(repair.exposure_before, Decimal("2.00"))
+        self.assertEqual(repair.exposure_after, Decimal("0"))
+        self.assertIsNone(repair.error)
+        self.assertEqual(len(repair.legs), 1)
+        completion = repair.legs[0]
+        self.assertEqual(completion.direction, "buy")
+        self.assertEqual(completion.requested_size, Decimal("20"))
+        self.assertEqual(completion.price, Decimal("0.80"))
+        self.assertEqual(completion.status, "filled")
+        self.assertEqual(
+            [order.direction for order in clients["hyperliquid"].orders], ["buy", "buy"]
+        )
+        self.assertEqual(len(clients["polymarket"].orders), 1)
+        self.assertEqual(held[(2, "1")], Decimal("20"))
+        self.assertEqual(held[(2, "#44650")], Decimal("20"))
+
+    async def test_an_unprofitable_completion_unwinds_instead(self) -> None:
+        """Refuse to complete above ``target - edge`` and sell the confirmed side."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+            pm_sells={"1": _filled("0xsell01", Decimal("0.09"))},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.09")),
+            )
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.95"),
+                    Decimal("100"),
+                    bid=Decimal("0.94"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "unwound")
+        self.assertEqual(repair.status, "flat")
+        self.assertEqual([leg.direction for leg in repair.legs], ["sell"])
+        self.assertEqual([order.direction for order in clients["hyperliquid"].orders], ["buy"])
+        self.assertEqual(
+            [order.direction for order in clients["polymarket"].orders], ["buy", "sell"]
+        )
+
+    async def test_an_unfunded_completion_falls_back_to_unwinding(self) -> None:
+        """Keep the repair inside the balance gate and sell when it cannot be funded."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+            pm_sells={"1": _filled("0xsell01", Decimal("0.09"))},
+        )
+        clients["hyperliquid"]._balance_script = [Decimal("1")]
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.09")),
+            )
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.80"),
+                    Decimal("100"),
+                    bid=Decimal("0.79"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "unwound")
+        self.assertEqual(repair.status, "flat")
+        self.assertEqual([order.direction for order in clients["hyperliquid"].orders], ["buy"])
+        sells = [order for order in clients["polymarket"].orders if order.direction == "sell"]
+        self.assertEqual(len(sells), 1)
+
+    async def test_a_partial_completion_reduces_the_residual_and_keeps_the_latch(self) -> None:
+        """Apply the completed quantity, leave the rest latched when no exit can price it."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        clients["hyperliquid"].queue(
+            "#44650",
+            _result("error", error="Insufficient margin"),
+            _filled(44652, Decimal("0.80"), size=Decimal("5")),
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.80"),
+                    Decimal("100"),
+                    bid=Decimal("0.79"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+            held = dict(service._held)
+            blocked = service._blocked_reason(2)
+
+        self.assertEqual(repair.action, "failed")
+        self.assertEqual(repair.status, "partial")
+        self.assertEqual(repair.exposure_after, Decimal("1.50"))
+        assert repair.error is not None
+        self.assertIn("completion left residual 1.50 USDC latched", repair.error)
+        self.assertEqual(held[(2, "1")], Decimal("20"))
+        self.assertEqual(held[(2, "#44650")], Decimal("5"))
+        assert blocked is not None
+        self.assertIn("pair 2 holds unmatched exposure 1.50 USDC", blocked)
+
+    async def test_a_short_completion_then_unwind_reports_both_legs(self) -> None:
+        """Report the completion buy and the unwind sell that together level the pair."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+            pm_sells={"1": _filled("0xsell01", Decimal("0.09"), size=Decimal("10"))},
+        )
+        clients["hyperliquid"].queue(
+            "#44650",
+            _result("error", error="Insufficient margin"),
+            _filled(44652, Decimal("0.80"), size=Decimal("10")),
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.09")),
+            )
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.80"),
+                    Decimal("100"),
+                    bid=Decimal("0.79"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "unwound")
+        self.assertEqual(repair.status, "flat")
+        self.assertEqual(repair.exposure_after, Decimal("0"))
+        self.assertEqual(
+            [(leg.direction, leg.requested_size, leg.filled_size) for leg in repair.legs],
+            [("buy", Decimal("20"), Decimal("10")), ("sell", Decimal("10"), Decimal("10"))],
+        )
 
 
 class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):

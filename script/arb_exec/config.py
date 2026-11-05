@@ -49,8 +49,8 @@ DEFAULT_BALANCE_REFRESH_MS: Final[str] = "60000"
 DEFAULT_MAX_UNMATCHED_USDC: Final[str] = "20"
 """Default aggregate unmatched-exposure breaker threshold in USDC."""
 
-DEFAULT_EXIT_MODE: Final[str] = "unwind"
-"""Default repair mode: sell the over-held residual at the live bid."""
+DEFAULT_EXIT_MODE: Final[str] = "complete_else_unwind"
+"""Default repair mode: complete the missing leg first, else sell the over-held one."""
 
 DEFAULT_MAX_EXIT_SLIPPAGE: Final[str] = "0.05"
 """Default discount below the entry price an exit bid may accept."""
@@ -58,7 +58,7 @@ DEFAULT_MAX_EXIT_SLIPPAGE: Final[str] = "0.05"
 DEFAULT_EXIT_BOOK_MAX_AGE_MS: Final[str] = "1000"
 """Default age after which a cached book is too old to price an exit."""
 
-ExitMode = Literal["unwind"]
+ExitMode = Literal["complete_else_unwind", "unwind"]
 """How an unmatched residual is repaired; v1 only sells the over-held leg."""
 
 MIN_LEG_NOTIONAL_TARGET: Final[Decimal] = Decimal("1")
@@ -624,15 +624,18 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
             not a positive integer.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
-    if config.exit_mode != "unwind":
-        raise ConfigError(f"risk.exit_mode must be 'unwind': {config.exit_mode!r}")
+    if config.exit_mode not in ("complete_else_unwind", "unwind"):
+        raise ConfigError(
+            f"risk.exit_mode must be 'complete_else_unwind' or 'unwind': {config.exit_mode!r}"
+        )
     slippage = _parse_non_negative(config.max_exit_slippage, "risk.max_exit_slippage")
     age = _parse_integer(config.exit_book_max_age_ms, "risk.exit_book_max_age_ms")
     if age <= 0:
         raise ConfigError(f"risk.exit_book_max_age_ms must be > 0: {config.exit_book_max_age_ms!r}")
+    exit_mode: ExitMode = "unwind" if config.exit_mode == "unwind" else "complete_else_unwind"
     return ResolvedRisk(
         max_unmatched_usdc=threshold,
-        exit_mode="unwind",
+        exit_mode=exit_mode,
         max_exit_slippage=slippage,
         exit_book_max_age_ms=age,
     )
