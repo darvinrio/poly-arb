@@ -477,14 +477,15 @@ class _FakeExecutionClient(ExecutionClient):
         balance_script: Sequence[Decimal] | None = None,
         positions: Mapping[str, Decimal] | None = None,
         position_error: Exception | None = None,
+        sells: Mapping[str, OrderResult | Exception] | None = None,
     ) -> None:
         """Record every order and answer each one from the scripted outcome map.
 
         Args:
             venue: The venue this fake trades; every order it receives must
                 belong to it.
-            outcomes: Per-asset scripted answer; an exception is raised instead
-                of returned, and an unscripted asset fails the test.
+            outcomes: Per-asset scripted answer for a buy; an exception is raised
+                instead of returned, and an unscripted asset fails the test.
             gate: When set, ``place_order`` waits for it, holding the attempt in
                 flight until the test releases it.
             balance_script: Balances ``available_balance`` answers with, one per
@@ -495,9 +496,12 @@ class _FakeExecutionClient(ExecutionClient):
                 unlisted requested asset reads zero.
             position_error: When set, every ``open_positions`` read raises it,
                 as a venue whose position read cannot be established would.
+            sells: Per-asset scripted answer for a sell, falling back to
+                ``outcomes`` when absent.
         """
         self._venue = venue
         self._outcomes = dict(outcomes)
+        self._sells = dict(sells) if sells is not None else {}
         self._gate = gate
         self._balance_script = list(balance_script) if balance_script is not None else []
         self._seed_balance: Decimal | None = None
@@ -545,7 +549,8 @@ class _FakeExecutionClient(ExecutionClient):
         self.orders.append(order)
         if self._gate is not None:
             await self._gate.wait()
-        outcome = self._outcomes.get(order.asset_id)
+        scripts = self._sells if order.direction == "sell" else self._outcomes
+        outcome = scripts.get(order.asset_id, self._outcomes.get(order.asset_id))
         if outcome is None:
             raise AssertionError(f"no scripted outcome for {order.venue} {order.asset_id}")
         if isinstance(outcome, Exception):
@@ -764,6 +769,48 @@ async def _next_exposure(queue: asyncio.Queue[ExposureReport]) -> ExposureReport
     return await asyncio.wait_for(queue.get(), _EVENT_DRAIN_S)
 
 
+async def _next_exposure_action(
+    queue: asyncio.Queue[ExposureReport], action: str
+) -> ExposureReport:
+    """Wait for the next exposure report with one action, skipping the rest.
+
+    A latched attempt publishes a ``detected`` report and then, once the repair
+    runs, an ``unwound`` or ``failed`` report. Some tests only care about the
+    detection that follows a later attempt, so they filter on the action.
+
+    Args:
+        queue: The running service's exposure-report queue.
+        action: The action the test is waiting for.
+
+    Returns:
+        The next exposure report carrying that action.
+    """
+    while True:
+        report = await _next_exposure(queue)
+        if report.action == action:
+            return report
+
+
+async def _publish_book(service: ArbExecutionService, book: Book) -> None:
+    """Publish one book and wait until the service's exit cache holds it.
+
+    Args:
+        service: The running armed service.
+        book: The book to publish. Its own ``received_ts_ms`` decides freshness.
+
+    Raises:
+        AssertionError: If the book has not reached the cache within a bounded
+            wait, which would make an exit test nondeterministic.
+    """
+    service.bus.publish(book)
+    key = (book.venue, book.asset_id)
+    for _ in range(200):
+        if key in service._books:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"book {key} did not reach the service cache")
+
+
 @contextmanager
 def _captured_logs() -> Iterator[list[str]]:
     """Collect loguru output of a command run, with the command's log setup disabled.
@@ -891,6 +938,40 @@ class ArbExecConfigTests(unittest.TestCase):
         """Reject a breaker threshold that would never halt trading."""
         with self.assertRaisesRegex(ConfigError, "max_unmatched_usdc must be > 0"):
             _resolve_text(_config_text(extra='\n[risk]\nmax_unmatched_usdc = "0"\n'))
+
+    def test_risk_exit_defaults_are_resolved(self) -> None:
+        """Default the exit knobs to unwind-only with a five-cent floor and 1s book age."""
+        resolved = _resolve_text(_config_text())
+
+        self.assertEqual(resolved.risk.exit_mode, "unwind")
+        self.assertEqual(resolved.risk.max_exit_slippage, Decimal("0.05"))
+        self.assertEqual(resolved.risk.exit_book_max_age_ms, 1000)
+
+    def test_risk_exit_overrides_are_resolved(self) -> None:
+        """Carry explicit exit-safety limits into the resolved risk settings."""
+        extra = (
+            '\n[risk]\nexit_mode = "unwind"\nmax_exit_slippage = "0.02"'
+            '\nexit_book_max_age_ms = "2500"\n'
+        )
+        resolved = _resolve_text(_config_text(extra=extra))
+
+        self.assertEqual(resolved.risk.max_exit_slippage, Decimal("0.02"))
+        self.assertEqual(resolved.risk.exit_book_max_age_ms, 2500)
+
+    def test_unknown_exit_mode_is_rejected(self) -> None:
+        """Reject a repair mode this stage does not implement."""
+        with self.assertRaisesRegex(ConfigError, "exit_mode must be 'unwind'"):
+            _resolve_text(_config_text(extra='\n[risk]\nexit_mode = "hold"\n'))
+
+    def test_negative_exit_slippage_is_rejected(self) -> None:
+        """Reject a slippage bound that would demand a price above entry."""
+        with self.assertRaisesRegex(ConfigError, "max_exit_slippage must be >= 0"):
+            _resolve_text(_config_text(extra='\n[risk]\nmax_exit_slippage = "-0.01"\n'))
+
+    def test_non_positive_book_age_is_rejected(self) -> None:
+        """Reject a book age that would make every book stale immediately."""
+        with self.assertRaisesRegex(ConfigError, "exit_book_max_age_ms must be > 0"):
+            _resolve_text(_config_text(extra='\n[risk]\nexit_book_max_age_ms = "0"\n'))
 
     def test_target_below_confirmed_minimum_is_rejected(self) -> None:
         """Reject a finite target below the confirmed one-USDC minimum."""
@@ -1546,19 +1627,25 @@ class ArbExecExposureServiceTests(unittest.IsolatedAsyncioTestCase):
         *,
         pm_outcomes: Mapping[str, OrderResult | Exception],
         hl_outcomes: Mapping[str, OrderResult | Exception],
+        pm_sells: Mapping[str, OrderResult | Exception] | None = None,
+        hl_sells: Mapping[str, OrderResult | Exception] | None = None,
     ) -> dict[Venue, _FakeExecutionClient]:
         """Build one fake client per venue with scripted per-asset outcomes.
 
         Args:
-            pm_outcomes: Polymarket outcomes keyed by asset id.
-            hl_outcomes: Hyperliquid outcomes keyed by coin.
+            pm_outcomes: Polymarket buy outcomes keyed by asset id.
+            hl_outcomes: Hyperliquid buy outcomes keyed by coin.
+            pm_sells: Polymarket sell outcomes keyed by asset id; buys stand in
+                when absent.
+            hl_sells: Hyperliquid sell outcomes keyed by coin; buys stand in
+                when absent.
 
         Returns:
             The armed client mapping.
         """
         return {
-            "polymarket": _FakeExecutionClient("polymarket", pm_outcomes),
-            "hyperliquid": _FakeExecutionClient("hyperliquid", hl_outcomes),
+            "polymarket": _FakeExecutionClient("polymarket", pm_outcomes, sells=pm_sells),
+            "hyperliquid": _FakeExecutionClient("hyperliquid", hl_outcomes, sells=hl_sells),
         }
 
     async def test_one_leg_fill_latches_the_pair_and_the_next_signal_is_skipped(self) -> None:
@@ -1650,15 +1737,242 @@ class ArbExecExposureServiceTests(unittest.IsolatedAsyncioTestCase):
         async with _running_armed(clients, risk) as (service, reports, exposures):
             service.bus.publish(_signal(pair_id=1, legs=_PM_PAIR_LEGS))
             self.assertEqual((await _next_report(reports)).status, "partial")
-            first = await _next_exposure(exposures)
+            first = await _next_exposure_action(exposures, "detected")
 
             service.bus.publish(_signal())
             self.assertEqual((await _next_report(reports)).status, "partial")
-            second = await _next_exposure(exposures)
+            second = await _next_exposure_action(exposures, "detected")
 
         self.assertEqual(first.exposure_after, Decimal("2.00"))
         self.assertEqual(second.exposure_after, Decimal("2.00"))
         self.assertFalse(service._breaker_tripped)
+
+    async def test_a_confirmed_one_leg_fill_is_unwound_at_the_live_bid(self) -> None:
+        """Sell exactly the confirmed residual once, at the bid, and credit the balance."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+            pm_sells={"1": _filled("0xsell01", Decimal("0.09"))},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.09")),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            self.assertEqual((await _next_exposure(exposures)).action, "detected")
+            repair = await _next_exposure(exposures)
+
+            self.assertIsNone(service._blocked_reason(2))
+            balance = service._ledger["polymarket"].balance
+
+        self.assertEqual(repair.action, "unwound")
+        self.assertEqual(repair.status, "flat")
+        self.assertEqual(repair.exposure_before, Decimal("2.00"))
+        self.assertEqual(repair.exposure_after, Decimal("0"))
+        self.assertIsNone(repair.error)
+        self.assertEqual(len(repair.legs), 1)
+        exit_leg = repair.legs[0]
+        self.assertEqual(exit_leg.direction, "sell")
+        self.assertEqual(exit_leg.requested_size, Decimal("20"))
+        self.assertEqual(exit_leg.price, Decimal("0.09"))
+        self.assertEqual(exit_leg.status, "filled")
+        sell = clients["polymarket"].orders[-1]
+        self.assertEqual(sell.direction, "sell")
+        self.assertEqual(sell.size, Decimal("20"))
+        self.assertEqual(sell.price, Decimal("0.09"))
+        self.assertEqual(sell.tif, "ioc")
+        self.assertFalse(sell.reduce_only)
+        self.assertEqual(balance, Decimal("999.80"))
+
+    async def test_no_exit_is_submitted_on_a_missing_book(self) -> None:
+        """Leave the residual latched when no book can price the exit."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "failed")
+        self.assertEqual(repair.status, "partial")
+        self.assertEqual(repair.exposure_after, Decimal("2.00"))
+        assert repair.error is not None
+        self.assertIn("no fresh book", repair.error)
+        self.assertEqual(len(clients["polymarket"].orders), 1)
+        self.assertEqual(len(clients["hyperliquid"].orders), 1)
+
+    async def test_no_exit_is_submitted_on_a_stale_book(self) -> None:
+        """Treat a book older than the configured age as missing rather than pricing it."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book(
+                    "polymarket",
+                    "1",
+                    Decimal("0.10"),
+                    Decimal("100"),
+                    bid=Decimal("0.09"),
+                    received_ts_ms=_now_ms() - 5000,
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "failed")
+        assert repair.error is not None
+        self.assertIn("no fresh book", repair.error)
+        self.assertEqual(len(clients["polymarket"].orders), 1)
+
+    async def test_no_exit_is_submitted_below_the_price_floor(self) -> None:
+        """Refuse to sell below entry minus the slippage bound."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.04")),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "failed")
+        self.assertEqual(repair.exposure_after, Decimal("2.00"))
+        assert repair.error is not None
+        self.assertIn("below exit floor 0.05", repair.error)
+        self.assertEqual(len(clients["polymarket"].orders), 1)
+
+    async def test_no_exit_below_the_hyperliquid_minimum_notional(self) -> None:
+        """Leave a sub-one-USDC Hyperliquid residual for the operator."""
+        clients = self._clients(
+            pm_outcomes={"1": _result("error", error="not enough balance")},
+            hl_outcomes={"#44650": _filled(44651, Decimal("0.80"), size=Decimal("1"))},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.80"),
+                    Decimal("100"),
+                    bid=Decimal("0.80"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "failed")
+        self.assertEqual(repair.exposure_after, Decimal("0.80"))
+        assert repair.error is not None
+        self.assertIn("USDC minimum", repair.error)
+        self.assertEqual(len(clients["hyperliquid"].orders), 1)
+
+    async def test_a_partial_exit_reduces_the_residual_and_keeps_the_latch(self) -> None:
+        """Apply the confirmed sell quantity, keep the remainder latched, and skip the pair."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"))},
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+            pm_sells={"1": _filled("0xsell01", Decimal("0.09"), size=Decimal("10"))},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.09")),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+            held = service._held[(2, "1")]
+
+            service.bus.publish(_signal())
+            skipped = await _next_report(reports)
+
+        self.assertEqual(repair.action, "failed")
+        self.assertEqual(repair.status, "partial")
+        self.assertEqual(repair.exposure_after, Decimal("1.00"))
+        self.assertEqual(held, Decimal("10"))
+        self.assertIn("left latched", repair.error or "")
+        self.assertEqual(skipped.status, "skipped")
+        self.assertIn("pair 2 holds unmatched exposure 1.00 USDC", skipped.error or "")
+
+    async def test_an_unknown_leg_is_never_sold(self) -> None:
+        """Hold an ambiguous leg conservatively but never build an exit for it."""
+        clients = self._clients(
+            pm_outcomes={"1": _filled("0xabc123", Decimal("0.10"), size=Decimal("10"))},
+            hl_outcomes={"#44650": ExecutionError("transport timeout")},
+        )
+        async with _running_armed(clients) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book(
+                    "hyperliquid",
+                    "#44650",
+                    Decimal("0.80"),
+                    Decimal("100"),
+                    bid=Decimal("0.80"),
+                ),
+            )
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            repair = await _next_exposure(exposures)
+
+        self.assertEqual(repair.action, "failed")
+        self.assertEqual(repair.status, "unknown")
+        self.assertEqual(repair.legs, [])
+        assert repair.error is not None
+        self.assertIn("no confirmed fill", repair.error)
+        self.assertEqual(len(clients["hyperliquid"].orders), 1)
+
+    async def test_only_one_exit_is_submitted_per_instrument_per_run(self) -> None:
+        """Let the first pair's confirmed exit consume a shared token; leave the second latched."""
+        clients = self._clients(
+            pm_outcomes={
+                "1": _filled("0xabc123", Decimal("0.10")),
+                "2": _result("error", error="not enough balance"),
+            },
+            hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
+            pm_sells={"1": _filled("0xsell01", Decimal("0.09"))},
+        )
+        risk = ResolvedRisk(max_unmatched_usdc=Decimal("100"))
+        async with _running_armed(clients, risk) as (service, reports, exposures):
+            await _publish_book(
+                service,
+                _book("polymarket", "1", Decimal("0.10"), Decimal("100"), bid=Decimal("0.09")),
+            )
+            service.bus.publish(_signal(pair_id=1, legs=_PM_PAIR_LEGS))
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            self.assertEqual((await _next_exposure(exposures)).action, "unwound")
+
+            service.bus.publish(_signal())
+            self.assertEqual((await _next_report(reports)).status, "partial")
+            await _next_exposure(exposures)
+            second = await _next_exposure(exposures)
+
+        self.assertEqual(second.action, "failed")
+        assert second.error is not None
+        self.assertIn("already submitted", second.error)
+        sells = [order for order in clients["polymarket"].orders if order.direction == "sell"]
+        self.assertEqual(len(sells), 1)
 
 
 class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):
@@ -2627,7 +2941,15 @@ def _client_mock(assets: Sequence[str] = ()) -> MagicMock:
     return client
 
 
-def _book(venue: Venue, asset_id: str, ask: Decimal, size: Decimal) -> Book:
+def _book(
+    venue: Venue,
+    asset_id: str,
+    ask: Decimal,
+    size: Decimal,
+    *,
+    bid: Decimal | None = None,
+    received_ts_ms: int | None = None,
+) -> Book:
     """Build a standardized top-of-book snapshot for one instrument.
 
     Args:
@@ -2635,15 +2957,18 @@ def _book(venue: Venue, asset_id: str, ask: Decimal, size: Decimal) -> Book:
         asset_id: Venue-native instrument id.
         ask: Price of the top ask level.
         size: Size offered at that level.
+        bid: Price of the top bid level; absent makes the book bidless.
+        received_ts_ms: Local arrival stamp; defaults to now, and an older stamp
+            makes the book stale for exit pricing.
 
     Returns:
-        A book with one ask level and no bids, stamped now.
+        A book with one ask level and, when given, one bid level.
     """
-    stamp_ms = _now_ms()
+    stamp_ms = _now_ms() if received_ts_ms is None else received_ts_ms
     return Book(
         venue=venue,
         asset_id=asset_id,
-        bids=[],
+        bids=[] if bid is None else [BookLevel(price=bid, size=size)],
         asks=[BookLevel(price=ask, size=size)],
         timestamp_ms=stamp_ms,
         conn_id="test",

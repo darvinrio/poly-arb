@@ -49,6 +49,18 @@ DEFAULT_BALANCE_REFRESH_MS: Final[str] = "60000"
 DEFAULT_MAX_UNMATCHED_USDC: Final[str] = "20"
 """Default aggregate unmatched-exposure breaker threshold in USDC."""
 
+DEFAULT_EXIT_MODE: Final[str] = "unwind"
+"""Default repair mode: sell the over-held residual at the live bid."""
+
+DEFAULT_MAX_EXIT_SLIPPAGE: Final[str] = "0.05"
+"""Default discount below the entry price an exit bid may accept."""
+
+DEFAULT_EXIT_BOOK_MAX_AGE_MS: Final[str] = "1000"
+"""Default age after which a cached book is too old to price an exit."""
+
+ExitMode = Literal["unwind"]
+"""How an unmatched residual is repaired; v1 only sells the over-held leg."""
+
 MIN_LEG_NOTIONAL_TARGET: Final[Decimal] = Decimal("1")
 """Operator-confirmed minimum cheapest-leg notional in USDC."""
 
@@ -79,6 +91,9 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Strict fields from the optional ``[risk]`` section."""
 
     max_unmatched_usdc: str = DEFAULT_MAX_UNMATCHED_USDC
+    exit_mode: str = DEFAULT_EXIT_MODE
+    max_exit_slippage: str = DEFAULT_MAX_EXIT_SLIPPAGE
+    exit_book_max_age_ms: str = DEFAULT_EXIT_BOOK_MAX_AGE_MS
 
 
 class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -143,9 +158,16 @@ class ResolvedExecution(msgspec.Struct, frozen=True):
 
 
 class ResolvedRisk(msgspec.Struct, frozen=True):
-    """Validated exposure-safety limits."""
+    """Validated exposure-safety limits.
 
-    max_unmatched_usdc: Decimal
+    The defaults match the TOML defaults so a directly constructed service or a
+    test can override one limit without repeating the rest.
+    """
+
+    max_unmatched_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_USDC)
+    exit_mode: ExitMode = DEFAULT_EXIT_MODE
+    max_exit_slippage: Decimal = Decimal(DEFAULT_MAX_EXIT_SLIPPAGE)
+    exit_book_max_age_ms: int = int(DEFAULT_EXIT_BOOK_MAX_AGE_MS)
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -597,10 +619,23 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         The resolved exposure-safety limits.
 
     Raises:
-        ConfigError: If the breaker threshold is not strictly positive.
+        ConfigError: If the breaker threshold is not strictly positive, the exit
+            mode is unknown, the slippage is negative, or the book age limit is
+            not a positive integer.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
-    return ResolvedRisk(max_unmatched_usdc=threshold)
+    if config.exit_mode != "unwind":
+        raise ConfigError(f"risk.exit_mode must be 'unwind': {config.exit_mode!r}")
+    slippage = _parse_non_negative(config.max_exit_slippage, "risk.max_exit_slippage")
+    age = _parse_integer(config.exit_book_max_age_ms, "risk.exit_book_max_age_ms")
+    if age <= 0:
+        raise ConfigError(f"risk.exit_book_max_age_ms must be > 0: {config.exit_book_max_age_ms!r}")
+    return ResolvedRisk(
+        max_unmatched_usdc=threshold,
+        exit_mode="unwind",
+        max_exit_slippage=slippage,
+        exit_book_max_age_ms=age,
+    )
 
 
 def _warn_limits(asset_count: int, coin_count: int) -> None:

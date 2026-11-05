@@ -136,6 +136,33 @@ def _apply_sell(
     cost_basis[key] = basis - sold * entry
 
 
+def apply_legs(
+    held: dict[PositionKey, Decimal],
+    cost_basis: dict[PositionKey, Decimal],
+    pair_id: int,
+    legs: Iterable[ExecutionLegReport],
+) -> None:
+    """Apply a set of leg reports to one pair's exposure ledger.
+
+    A confirmed buy adds its fill — or its whole request while unresolved — and
+    an error leg changes nothing. A confirmed sell reduces the position at the
+    pre-sell average, so an unwind leaves the pair flat without rewriting the
+    remaining cost basis.
+
+    Args:
+        held: Held quantity per ledger key, updated in place.
+        cost_basis: Cash paid per ledger key, updated in place.
+        pair_id: The pair that owns every leg.
+        legs: The settled or exit leg reports to apply.
+    """
+    for leg in legs:
+        key = (pair_id, leg.asset_id)
+        if leg.direction == "sell":
+            _apply_sell(held, cost_basis, key, leg)
+        else:
+            _apply_buy(held, cost_basis, key, leg)
+
+
 def apply_report(
     held: dict[PositionKey, Decimal],
     cost_basis: dict[PositionKey, Decimal],
@@ -155,12 +182,7 @@ def apply_report(
     """
     if report is None:
         return
-    for leg in report.legs:
-        key = (report.pair_id, leg.asset_id)
-        if leg.direction == "sell":
-            _apply_sell(held, cost_basis, key, leg)
-        else:
-            _apply_buy(held, cost_basis, key, leg)
+    apply_legs(held, cost_basis, report.pair_id, report.legs)
 
 
 def pair_quantities(pair: ResolvedPair, held: Mapping[PositionKey, Decimal]) -> list[Decimal]:
