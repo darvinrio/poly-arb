@@ -61,8 +61,12 @@ Root cause chain:
   → epoch bucket.
 - `ParquetSink.__init__` gains `bucket_s: int = DEFAULT_PARTITION_S`.
 - Directory becomes `{out}/{folder}/[venue={v}/]bucket={label}/asset_id={a}`.
-- Existing `hour=` directories stay on disk; `pl.scan_parquet(..., hive_partitioning=True)` reads
-  both layouts and analytics never selects the time folder, so no migration is required.
+- Existing `hour=` directories stay on disk and are still read, but **not by one scan**: polars
+  1.44.1 rejects a single `pl.scan_parquet(..., hive_partitioning=True)` whose matched paths mix the
+  `hour` and `bucket` key names (`SchemaFieldNotFoundError`, and an explicit `hive_schema` does not
+  help). Analytics therefore scans each time key separately and joins them with
+  `pl.concat(..., how="diagonal_relaxed")`; it never selects the time folder, so no migration is
+  required.
 - Late/out-of-order events with an old exchange stamp re-open that bucket's directory as a new
   `part-NNNNNN.parquet`; nothing is lost.
 
@@ -116,6 +120,12 @@ however small.
 - Bounded bus queue / backpressure if a write stalls — deferred; the 10k cap shrinks the risk
 - Per-game process restart as the flush mechanism — rejected; the service stays long-lived
 - Migrating old `hour=` directories to `bucket=` — not needed; hive scanning reads both
+- Double SIGINT defeats the shutdown flush — found in the task-5 soak: `run_all`'s
+  `finally` awaits `service.shutdown()`, so a second `KeyboardInterrupt` cancels the
+  sink's final write (reproduced: single SIGINT → 37 flush lines and the current
+  bucket on disk, two SIGINTs 100 ms apart → 0 flush lines, bucket dropped). Fix is
+  to ignore SIGINT for the duration of the cleanup block in `src/core/service.py` and
+  restore the handler afterwards — deferred, recorded rather than changed
 
 ## Key constants
 
@@ -137,13 +147,14 @@ however small.
 | `src/sinks/parquet/service.py` | bucket label + `bucket=` path; `bucket_s`/`flush_interval_s` constructor params; `_buffered_rows` cap; `TaskGroup` timer sweep; event-driven bucket rollover; write semaphore |
 | `script/arb_exec/__main__.py` | pass `bucket_s`/`flush_interval_s`; add `--bucket-s`, `--flush-interval-s`; `--flush-rows` help text → sink-wide budget, default 10 000 |
 | `script/ingest/__main__.py` | same two new flags; `--flush-rows` help text corrected |
+| `analytics/__main__.py` | `_scan_layouts` scans `hour=` and `bucket=` separately and diagonal-concats them, because one hive scan rejects mixed time keys |
 
 ## TODO
 
 | # | Task | Human reviewer criterion | Commit |
 |---|---|---|---|
-| 1 | 5-minute bucket partitioning: `bucket_s` param, `_bucket_label`, `bucket=` path segment; hour fallback chain preserved. | `uv run python -m script.ingest <config> --bucket-s 60 --flush-interval-s 30` for a few minutes → new `data/<model>/.../bucket=YYYY-MM-DDTHH-MM/asset_id=.../part-*.parquet` directories appear each minute while the run is live; `uv run python -m analytics` still scans the tree (old `hour=` and new `bucket=` data together) with no schema error. | _pending_ |
-| 2 | Sink-wide row cap at 10 000: `_buffered_rows` counter, flush-all at cap, decrement in `_flush`; per-partition threshold removed. | Run with `--flush-rows 2000` during moderate traffic → `grep flushed` shows multi-partition bursts whose row counts sum to ≈ 2000 without any single partition holding 2000; Activity Monitor RSS stays flat over 30+ min. | _pending_ |
-| 3 | Closed-bucket flush: `TaskGroup` with drain + timer tasks; sweep flushes every partition older than the current wall-clock bucket (any size); an event in a newer bucket flushes older buffers for the same `(model, venue, asset)`. | Live run with `--bucket-s 60 --flush-interval-s 30`: a closed minute's partitions land on disk within ≤ 30 s without shutdown; after stopping the feed, the last closed bucket lands on the next tick and RSS drops toward baseline during the gap. | _pending_ |
-| 4 | Bounded write concurrency: `asyncio.Semaphore(4)` around buffer→frame conversion and write. | During a cap-triggered flush-all, at most 4 `parquet-write` tasks run at once (log/thread count), and RSS peak during the burst stays under ~1.5 GB. | _pending_ |
+| 1 | 5-minute bucket partitioning: `bucket_s` param, `_bucket_label`, `bucket=` path segment; hour fallback chain preserved. | `uv run python -m script.ingest <config> --bucket-s 60 --flush-interval-s 30` for a few minutes → new `data/<model>/.../bucket=YYYY-MM-DDTHH-MM/asset_id=.../part-*.parquet` directories appear each minute while the run is live; `uv run python -m analytics` still scans the tree (old `hour=` and new `bucket=` data together) with no schema error. | `8cb02fe` |
+| 2 | Sink-wide row cap at 10 000: `_buffered_rows` counter, flush-all at cap, decrement in `_flush`; per-partition threshold removed. | Run with `--flush-rows 2000` during moderate traffic → `grep flushed` shows multi-partition bursts whose row counts sum to ≈ 2000 without any single partition holding 2000; Activity Monitor RSS stays flat over 30+ min. | `ed6f6b0` |
+| 3 | Closed-bucket flush: `TaskGroup` with drain + timer tasks; sweep flushes every partition older than the current wall-clock bucket (any size); an event in a newer bucket flushes older buffers for the same `(model, venue, asset)`. | Live run with `--bucket-s 60 --flush-interval-s 30`: a closed minute's partitions land on disk within ≤ 30 s without shutdown; after stopping the feed, the last closed bucket lands on the next tick and RSS drops toward baseline during the gap. | `4de41bb` |
+| 4 | Bounded write concurrency: `asyncio.Semaphore(4)` around buffer→frame conversion and write. | During a cap-triggered flush-all, at most 4 `parquet-write` tasks run at once (log/thread count), and RSS peak during the burst stays under ~1.5 GB. | `13571d5` |
 | 5 | Soak verification: defaults, ≥ 2 h run covering both venues and multiple 5-minute boundaries, then stop. | Mid-run: data accumulates continuously, RSS ≤ ~1 GB worst case (typically ≤ ~0.5 GB). Intergame gap: RSS falls to the current-bucket baseline within 5 min of the game's last update. Shutdown adds only small partials; full verification checklist clean. | _pending_ |
