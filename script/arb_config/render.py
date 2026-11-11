@@ -36,6 +36,8 @@ from script.arb_exec.config import (
     DEFAULT_EXIT_MODE,
     DEFAULT_MAX_EXIT_SLIPPAGE,
     DEFAULT_MAX_UNMATCHED_USDC,
+    DEFAULT_PENDING_RESOLVE_ATTEMPTS,
+    DEFAULT_PENDING_RESOLVE_INTERVAL_MS,
     ConfigError,
     ResolvedArbExec,
     load_config,
@@ -348,6 +350,10 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             "   # bid may sit this far below the entry price",
             f'exit_book_max_age_ms = "{DEFAULT_EXIT_BOOK_MAX_AGE_MS}"'
             "   # older book means no exit is priced",
+            f'pending_resolve_attempts = "{DEFAULT_PENDING_RESOLVE_ATTEMPTS}"'
+            "   # order-status reads per unresolved leg",
+            f'pending_resolve_interval_ms = "{DEFAULT_PENDING_RESOLVE_INTERVAL_MS}"'
+            "   # spacing between those reads",
             "",
             "[polymarket]",
             "assets = [",
