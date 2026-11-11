@@ -120,6 +120,12 @@ however small.
 - Bounded bus queue / backpressure if a write stalls — deferred; the 10k cap shrinks the risk
 - Per-game process restart as the flush mechanism — rejected; the service stays long-lived
 - Migrating old `hour=` directories to `bucket=` — not needed; hive scanning reads both
+- Double SIGINT defeats the shutdown flush — found in the task-5 soak: `run_all`'s
+  `finally` awaits `service.shutdown()`, so a second `KeyboardInterrupt` cancels the
+  sink's final write (reproduced: single SIGINT → 37 flush lines and the current
+  bucket on disk, two SIGINTs 100 ms apart → 0 flush lines, bucket dropped). Fix is
+  to ignore SIGINT for the duration of the cleanup block in `src/core/service.py` and
+  restore the handler afterwards — deferred, recorded rather than changed
 
 ## Key constants
 
