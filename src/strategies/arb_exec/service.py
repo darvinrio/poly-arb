@@ -46,25 +46,35 @@ deduplicated per ``(venue, asset)`` and, once it crosses
 ``risk.max_unmatched_usdc``, trips a run-wide breaker that refuses every armed
 attempt until a restart whose arm read finds every venue flat.
 
-The service also repairs a latched pair once, from the cached books. Its default
-mode completes the missing side first: when every missing leg has a fresh book
-and the pair is still cheaper than ``target - edge``, one IOC buy per missing leg
-goes through the same balance gate as an entry. Otherwise — or when the
-completion is refused or fills short — it sells the residual of a leg whose fill
-the venue confirmed at the live best bid, subject to a price floor and the
-venue's minimum notional, and never sells an ``unknown`` leg it cannot prove it
-owns. There is one repair submission per side and ``(venue, asset)`` per run and
-no retry; a partial completion or sell reduces the residual and keeps the pair
-latched for the operator. The repair legs get their own ``ExposureReport`` and
-credit or charge the balance ledger when the venue confirms them. Adopting an
-existing position remains deferred.
+The service also repairs a latched pair from the cached books, persistently and
+graded. Its default mode completes the missing side first: when every missing leg
+has a fresh book and the blended cost is strictly below this attempt's rung of
+``risk.repair_costs``, one IOC buy per missing leg goes through the same balance
+gate as an entry. Otherwise — or when the completion is refused or fills short —
+it sells the residual of a leg whose fill the venue confirmed at the live best
+bid, subject to a price floor and the venue's minimum notional, and never sells
+an ``unknown`` leg it cannot prove it owns. The first rung is the immediate pass
+after the attempt settles; a repair loop re-resolves and re-prices every latched
+pair once per ``repair_interval_ms``, so a bounced completion is retried at a
+refreshed touch under a slightly worse ceiling. The ladder's length is the
+attempt budget, and when it is spent the pair is left to the operator with one
+``failed`` report naming the exhausted budget. There is one exit submission per
+``(venue, asset)`` per run and no retry of a sell; a partial completion or sell
+reduces the residual and consumes its rung. The repair legs get their own
+``ExposureReport`` — only when a pass leaves the pair flat or is the terminal
+rung — and credit or charge the balance ledger when the venue confirms them.
+Adopting an existing position remains deferred.
 
 Failures are reported, never retried or cancelled. A leg whose submission
 outcome could not be established is ``unknown`` and keeps the client order id it
-was sent with, a leg that filled while another did not leaves the exposure
-visible as a ``partial`` pair and latched, and a venue that answered ``resting``
-or ``pending`` for an immediate-or-cancel order is surfaced rather than quietly
-resolved, with its whole request held conservatively. One attempt per pair is in
+was sent with, and a leg that filled while another did not leaves the exposure
+visible as a ``partial`` pair and latched. A venue that answered ``pending`` or
+``resting`` is re-read from that venue's own order-status endpoint before the
+attempt is published and again at the top of every repair pass, so a delayed leg
+becomes a real holding or a proven non-fill before any repair decides; while it
+stays unresolved its whole request is held, and the exact provisional
+contribution is recorded so a terminal answer replaces it with the venue's own
+numbers. One attempt per pair is in
 flight at a time: a signal arriving while its pair is still executing is
 reported as ``skipped`` instead of stacked on top of it. The service owns the
 clients it was given and closes them during shutdown, after its in-flight
@@ -78,7 +88,7 @@ from decimal import Decimal
 from typing import Final
 
 from loguru import logger
-from msgspec import Struct
+from msgspec import Struct, structs
 
 from script.arb.config import ResolvedLeg, ResolvedPair
 from script.arb_exec.config import (
@@ -90,10 +100,11 @@ from script.arb_exec.config import (
 from src.common.models import Book, Venue
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages, Subscriber
-from src.execution.client import ExecutionClient, ExecutionError
+from src.execution.client import ExecutionClient, ExecutionError, OrderResolvable
 from src.execution.models import Direction, OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
+    PROVISIONAL_LEG_STATUSES,
     PositionKey,
     aggregate_exposure,
     apply_legs,
@@ -105,6 +116,8 @@ from src.strategies.arb_exec.exposure import (
     pair_exposure,
     pair_is_flat,
     pair_residuals,
+    provisional_hold,
+    release_hold,
 )
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
@@ -132,6 +145,9 @@ _FILLED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"filled"
 
 _UNRESOLVED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"resting", "pending"})
 """Leg statuses a venue may still resolve later; an IOC/FAK order should not reach them."""
+
+_TERMINAL_RESOLVE_STATUSES: Final[frozenset[str]] = frozenset({"filled", "error"})
+"""Order-status read answers that end resolution polling for one leg."""
 
 _INSUFFICIENT_BALANCE_MARKERS: Final[tuple[str, ...]] = (
     "insufficient margin",
@@ -221,7 +237,7 @@ def _leg_status(result: OrderResult, size: Decimal) -> ExecutionLegStatus:
     """
     if result.status == "error":
         return "error"
-    if result.filled_size is not None and result.filled_size < size:
+    if result.status == "filled" and result.filled_size is not None and result.filled_size < size:
         return "partial"
     return result.status
 
@@ -527,10 +543,13 @@ class ArbExecutionService(Publisher, Subscriber):
     ``ExposureReport`` when a pair is left unmatched. A latched pair refuses
     every later signal until its residual is zero, and the global breaker
     refuses every pair once aggregate unmatched exposure crosses its threshold.
-    A latched pair is repaired once from the cached books: by default the missing
-    leg is completed when the pair is still profitable, otherwise the confirmed
-    over-held leg is sold at the live bid, which either clears the latch or
-    leaves it for the operator.
+    A latched pair is repaired from the cached books through the
+    ``risk.repair_costs`` ladder: by default the missing leg is completed when
+    the blended cost stays below the current rung, otherwise the confirmed
+    over-held leg is sold at the live bid. The first rung runs immediately after
+    the attempt settles; a repair loop re-resolves and re-prices every latched
+    pair on ``repair_interval_ms`` until the ladder is spent, and the terminal
+    pass publishes one ``failed`` report naming the exhausted budget.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal, Book)
@@ -597,6 +616,10 @@ class ArbExecutionService(Publisher, Subscriber):
         self._breaker_tripped: bool = False
         self._books: dict[tuple[Venue, str], Book] = {}
         self._exited: set[tuple[Venue, str]] = set()
+        self._provisional: dict[PositionKey, tuple[Decimal, Decimal]] = {}
+        self._repair_attempts: dict[int, int] = {}
+        self._latched_trigger: dict[int, ExecutionReport] = {}
+        self._repairing: set[int] = set()
         super().__init__(bus)
         self._queue: asyncio.Queue[ArbSignal] = self.subscribe({ArbSignal})
         self._book_queue: asyncio.Queue[Book] = self.subscribe({Book})
@@ -617,8 +640,8 @@ class ArbExecutionService(Publisher, Subscriber):
         never pushes it past its own freshness gate. A second subscription keeps
         the latest ``Book`` per instrument for exit pricing; it is drained
         alongside the signal pump and cancelled with it. An armed run also starts
-        the balance maintenance loop, which is cancelled again when the pump
-        stops.
+        the balance maintenance loop and the repair loop, both cancelled again
+        when the pump stops.
 
         Raises:
             BalanceSeedError: If any armed venue's balance read fails.
@@ -628,6 +651,7 @@ class ArbExecutionService(Publisher, Subscriber):
         await self._seed_ledger()
         await self._seed_positions()
         maintenance = self._start_maintenance()
+        repairs = self._start_repair_loop()
         books = asyncio.create_task(self._book_loop(), name="arb-exec:books")
         try:
             while True:
@@ -635,8 +659,10 @@ class ArbExecutionService(Publisher, Subscriber):
         finally:
             books.cancel()
             await asyncio.gather(books, return_exceptions=True)
+            if repairs is not None:
+                await self._stop_loop(repairs)
             if maintenance is not None:
-                await self._stop_maintenance(maintenance)
+                await self._stop_loop(maintenance)
 
     async def _book_loop(self) -> None:
         """Keep the latest book per ``(venue, asset)`` for exit pricing.
@@ -796,9 +822,10 @@ class ArbExecutionService(Publisher, Subscriber):
         to the exposure ledger before the next ``await``, so a pair left
         unmatched is latched as soon as its report is visible; a breaker trip
         publishes its one ``halted`` exposure report after the detection. Once
-        the attempt has settled, a latched pair's confirmed residual is sold
-        once from the cached books and its own ``ExposureReport`` records the
-        outcome.
+        the attempt has settled, a latched pair's first repair pass — rung 1 of
+        ``risk.repair_costs`` — completes or sells its residual from the cached
+        books, and the repair loop carries any remaining rung while the pair stays
+        latched.
 
         Args:
             signal: The fired arb signal to act on.
@@ -827,6 +854,7 @@ class ArbExecutionService(Publisher, Subscriber):
         detected: ExposureReport | None = None
         try:
             report = await self._attempt(signal, plan, started_ms)
+            report = await self._resolve_report(report)
             detected = self._detect_exposure(report)
             self._publish(report)
             if detected is not None:
@@ -838,7 +866,9 @@ class ArbExecutionService(Publisher, Subscriber):
             if reservation is not None:
                 await self._settle(ledger, report, reservation)
         if report is not None and detected is not None:
-            await self._repair(report, detected)
+            self._latched_trigger[report.pair_id] = report
+            self._repair_attempts[report.pair_id] = 1
+            await self._repair(report, attempt=1)
 
     def _aggregate_exposure(self) -> Decimal:
         """Value the run's unmatched exposure, one naked instrument at a time.
@@ -889,7 +919,11 @@ class ArbExecutionService(Publisher, Subscriber):
 
         The breaker outranks the pair latch: it halts every pair. Both are read
         synchronously from the local ledger, so an attempt that has just left
-        exposure cannot be followed by a sibling signal that still trades.
+        exposure cannot be followed by a sibling signal that still trades. A pair
+        whose repair pass is running is refused too: the pass applies its legs to
+        the ledger before it awaits the cash settle, so a pair that looks flat
+        mid-pass must not accept a new attempt that would reserve against a stale
+        balance.
 
         Args:
             pair_id: The pair the arriving signal names.
@@ -901,10 +935,166 @@ class ArbExecutionService(Publisher, Subscriber):
             return None
         if self._breaker_tripped:
             return self._breaker_reason(self._aggregate_exposure())
+        if pair_id in self._repairing:
+            return f"pair {pair_id} repair pass in flight"
         pair = self._pairs.get(pair_id)
         if pair is None or pair_is_flat(pair, self._held):
             return None
         return self._pair_latch_reason(pair)
+
+    async def _resolve_report(self, report: ExecutionReport) -> ExecutionReport:
+        """Replace every unresolved leg that has an order id with the venue's answer.
+
+        Resolution is a precondition of the repair decision, not a one-shot
+        afterthought: the same routine runs before the attempt is published and at
+        the top of every repair pass. A leg is a candidate by set membership plus
+        the order id — ``pending`` and ``resting`` today — never by a hard-coded
+        list of status names, so a status added to the unresolved set later is
+        resolved rather than stranded. ``unknown`` carries a cloid and no order id,
+        so there is nothing to ask the venue.
+
+        Args:
+            report: The attempt whose unresolved legs are resolved.
+
+        Returns:
+            The same report with its resolved legs in place, or the report
+            unchanged when no leg could be resolved.
+        """
+        if self._clients is None:
+            return report
+        legs: list[ExecutionLegReport] = []
+        changed = False
+        for leg in report.legs:
+            resolved = await self._resolve_leg(leg)
+            legs.append(resolved)
+            changed = changed or resolved is not leg
+        if not changed:
+            return report
+        return structs.replace(report, legs=legs)
+
+    async def _resolve_leg(self, leg: ExecutionLegReport) -> ExecutionLegReport:
+        """Ask the venue what became of one unresolved leg.
+
+        Args:
+            leg: A leg report from the attempt or the stored repair trigger.
+
+        Returns:
+            The leg with the venue's resolved status and fill numbers, or the leg
+            unchanged when it is not unresolved, carries no order id, its venue
+            has no :class:`~src.execution.client.OrderResolvable` client, or the
+            read failed.
+        """
+        if leg.status not in _UNRESOLVED_LEG_STATUSES or leg.oid_text is None:
+            return leg
+        client = None if self._clients is None else self._clients.get(leg.venue)
+        if not isinstance(client, OrderResolvable):
+            return leg
+        result = await self._read_order(client, leg.oid_text)
+        if result is None:
+            return leg
+        requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
+        status = _leg_status(result, requested)
+        logger.info(
+            "resolve {} {} oid={}: venue status={} leg status={} size={} avg_px={}",
+            leg.venue,
+            leg.asset_id,
+            leg.oid_text,
+            result.status,
+            status,
+            _text(result.filled_size),
+            _text(result.avg_price),
+        )
+        return structs.replace(
+            leg,
+            status=status,
+            filled_size=result.filled_size,
+            avg_price=result.avg_price,
+            error=result.error,
+            resolved_ts_ms=_now_ms(),
+        )
+
+    async def _read_order(self, client: OrderResolvable, oid: str) -> OrderResult | None:
+        """Poll one order's status a bounded number of times.
+
+        The first terminal answer wins. A deadline is not a failure: the last
+        answer — typically ``resting`` — is returned so the caller can hold it and
+        resolve again on the next repair pass. A transport failure is fail-closed:
+        the leg keeps its original unresolved status and the pair latches exactly
+        as it did before resolution existed.
+
+        Args:
+            client: The order-resolving client for the leg's venue.
+            oid: The venue order id to read.
+
+        Returns:
+            The last order result, or None when a read failed.
+        """
+        attempts = max(1, self._risk.pending_resolve_attempts)
+        interval_s = self._risk.pending_resolve_interval_ms / 1000
+        result: OrderResult | None = None
+        for attempt in range(attempts):
+            if attempt:
+                await asyncio.sleep(interval_s)
+            try:
+                result = await client.resolve_order(oid)
+            except Exception as exc:
+                logger.warning(
+                    "resolve oid={} read {}/{} failed: {!r}; leaving the leg unresolved",
+                    oid,
+                    attempt + 1,
+                    attempts,
+                    exc,
+                )
+                return None
+            if result.status in _TERMINAL_RESOLVE_STATUSES:
+                return result
+        return result
+
+    def _record_provisional(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
+        """Record the hold each unresolved buy contributed to the ledger.
+
+        Args:
+            pair_id: The pair that owns the legs.
+            legs: The legs just applied to the ledger.
+        """
+        for leg in legs:
+            contribution = provisional_hold(leg)
+            if contribution is None:
+                continue
+            self._provisional[(pair_id, leg.asset_id)] = contribution
+
+    def _consume_provisional(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
+        """Replace each resolved provisional hold with the venue's real fill.
+
+        The entry is popped in the same synchronous step that re-applies the
+        resolved contribution, so it is consumed exactly once and no ``await`` can
+        observe the half-reversed ledger. A leg that is still unresolved consumes
+        nothing, which keeps a second ``resting`` answer from subtracting a
+        position that is really there.
+
+        Args:
+            pair_id: The pair that owns the legs.
+            legs: The legs whose terminal status is being applied.
+        """
+        for leg in legs:
+            if leg.status in _UNRESOLVED_LEG_STATUSES or leg.status == "unknown":
+                continue
+            key = (pair_id, leg.asset_id)
+            entry = self._provisional.pop(key, None)
+            if entry is None:
+                continue
+            quantity, cost = entry
+            release_hold(self._held, self._cost_basis, key, quantity, cost)
+            apply_legs(self._held, self._cost_basis, pair_id, [leg])
+
+    def _drop_provisional(self, pair_id: int) -> None:
+        """Forget every provisional entry for a pair that is now flat.
+
+        Args:
+            pair_id: The pair whose provisional holds are dropped.
+        """
+        for key in [key for key in self._provisional if key[0] == pair_id]:
+            self._provisional.pop(key, None)
 
     def _detect_exposure(self, report: ExecutionReport) -> ExposureReport | None:
         """Apply one settled attempt to the ledger and report any exposure left.
@@ -925,6 +1115,7 @@ class ArbExecutionService(Publisher, Subscriber):
             return None
         before = self._pair_exposure.get(pair.id, Decimal(0))
         apply_report(self._held, self._cost_basis, report)
+        self._record_provisional(report.pair_id, report.legs)
         after = pair_exposure(pair, self._held, self._cost_basis)
         self._pair_exposure[pair.id] = after
         if pair_is_flat(pair, self._held):
@@ -1020,47 +1211,65 @@ class ArbExecutionService(Publisher, Subscriber):
             return "unknown"
         return "partial"
 
-    async def _repair(self, trigger: ExecutionReport, detected: ExposureReport) -> None:
-        """Complete or unwind a pair's confirmed residual once, then report the result.
+    async def _repair(self, trigger: ExecutionReport, attempt: int) -> None:
+        """Run one graded repair pass over a latched pair and report if it matters.
 
         The default ``complete_else_unwind`` mode tries to level the pair first:
         every missing leg needs a fresh book and the blended per-contract cost
-        must stay below ``target - edge``. The completion buys pass the same
-        balance gate as an entry and reserve their own notional, so a repair is
-        never exempt from funding. When completion is impossible, unaffordable,
-        rejected or short, the over-held side is sold instead.
+        must stay strictly below this attempt's rung of ``risk.repair_costs``.
+        Before that decision, every unresolved leg with an order id is resolved
+        against its venue and any provisional hold it contributed is replaced by
+        the resolved answer; the resolved legs replace the trigger stored for the
+        next pass, so a ``resting`` order is resolved again rather than reported
+        forever. The completion buys pass the same balance gate as an entry and
+        reserve their own notional, so a repair is never exempt from funding.
+        When completion is impossible, unaffordable, rejected or short, the
+        over-held side is sold instead.
 
-        Only a leg whose fill the venue confirmed is sold: an ``unknown`` leg is
-        held conservatively but never traded, because the service cannot prove
-        it owns the position. Each sell is one IOC limit at the live best bid,
-        floored at the leg's entry price minus ``risk.max_exit_slippage`` and
-        skipped when the venue's minimum notional cannot be met. There is at
-        most one exit submission per ``(venue, asset)`` per run and no retry; a
-        partial completion or sell reduces the residual and keeps the pair
-        latched. Confirmed repairs are applied to the ledger synchronously, so
-        the pair becomes tradable again only after the venue's fill makes it flat.
+        Only a leg whose holding is proven is sold: a confirmed fill, or a
+        ``pending``/``resting`` leg its venue's own position read reports as held.
+        An ``unknown`` leg is held conservatively but never traded, because the
+        service cannot prove it owns the position. Each sell is one IOC limit at
+        the live best bid, floored at the leg's entry price minus
+        ``risk.max_exit_slippage`` and skipped when the venue's minimum notional
+        cannot be met. There is at most one exit submission per ``(venue, asset)``
+        per run, so the ladder can repeat a completion buy but never a second
+        sell. Confirmed repairs are applied to the ledger synchronously, so the
+        pair becomes tradable again only after the venue's fill makes it flat.
+
+        A pass reports only when it changes what the operator can do: leaving the
+        pair flat publishes its one ``ExposureReport``, and the terminal rung
+        still latched publishes one ``failed`` report. Every intermediate latched
+        pass is a log line. The ladder state is dropped as the pass's final
+        synchronous step — after the cash apply — so a second incident on the same
+        pair starts again at rung 1.
 
         Args:
-            trigger: The settled attempt that created the live exposure.
-            detected: The ``detected`` report the same attempt just published.
+            trigger: The settled attempt that created the live exposure, or the
+                resolved copy stored by the previous pass.
+            attempt: This pass's 1-based rung in the ``risk.repair_costs`` ladder.
         """
-        pair = self._pairs.get(detected.pair_id)
+        pair = self._pairs.get(trigger.pair_id)
         if pair is None:
             return
+        total = len(self._risk.repair_costs)
+        ceiling = self._risk.repair_costs[min(attempt, total) - 1]
+        self._repair_attempts[pair.id] = attempt
+        trigger = await self._resolve_report(trigger)
+        self._latched_trigger[pair.id] = trigger
+        self._consume_provisional(trigger.pair_id, trigger.legs)
         started_ms = _now_ms()
         before = pair_exposure(pair, self._held, self._cost_basis)
         trigger_legs = {leg.asset_id: leg for leg in trigger.legs}
         reasons: list[str] = []
         repairs: list[ExecutionLegReport] = []
-        completed = False
         if self._risk.exit_mode == "complete_else_unwind":
-            requests, refusals = self._completion_candidates(pair, trigger_legs)
+            requests, refusals = self._completion_candidates(pair, trigger_legs, ceiling)
             reasons.extend(refusals)
             if requests:
                 legs, refusal = await self._complete(pair, requests)
                 repairs.extend(legs)
                 apply_legs(self._held, self._cost_basis, pair.id, legs)
-                completed = bool(legs)
                 if refusal is not None:
                     reasons.append(refusal)
                 elif not pair_is_flat(pair, self._held):
@@ -1078,30 +1287,66 @@ class ArbExecutionService(Publisher, Subscriber):
         flat = pair_is_flat(pair, self._held)
         if not flat and not reasons:
             reasons.append(f"residual {after} USDC left latched")
-        action: ExposureAction = (
-            ("completed" if completed and not exits else "unwound") if flat else "failed"
-        )
-        self._publish_exposure(
-            ExposureReport(
-                pair_id=pair.id,
-                trigger_detected_ts_ms=detected.trigger_detected_ts_ms,
-                action=action,
-                status="flat" if flat else self._exit_status(trigger, repairs),
-                exposure_before=before,
-                exposure_after=after,
-                started_ts_ms=started_ms,
-                completed_ts_ms=_now_ms(),
-                legs=repairs,
-                error=None if flat else "; ".join(reasons) or None,
+        exhausted = not flat and attempt >= total
+        if flat or exhausted:
+            action: ExposureAction = "failed" if not flat else ("unwound" if exits else "completed")
+            self._publish_exposure(
+                ExposureReport(
+                    pair_id=pair.id,
+                    trigger_detected_ts_ms=trigger.detected_ts_ms,
+                    action=action,
+                    status="flat" if flat else self._exit_status(trigger, repairs),
+                    exposure_before=before,
+                    exposure_after=after,
+                    started_ts_ms=started_ms,
+                    completed_ts_ms=_now_ms(),
+                    legs=repairs,
+                    error=None if flat else self._exhaustion_error(pair, attempt, reasons),
+                )
             )
-        )
+        else:
+            logger.info(
+                "repair attempt {}/{} ceiling {}: {}",
+                attempt,
+                total,
+                ceiling,
+                "; ".join(reasons) or "nothing to do",
+            )
         if exits:
             await self._apply_cash(self._ledger, pair.id, exits)
+        if flat or exhausted:
+            self._repair_attempts.pop(pair.id, None)
+            self._latched_trigger.pop(pair.id, None)
+            if flat:
+                self._drop_provisional(pair.id)
+
+    def _exhaustion_error(self, pair: ResolvedPair, attempt: int, reasons: Sequence[str]) -> str:
+        """Render the terminal repair report's error, naming the spent budget.
+
+        Both numbers come from the configured ladder rather than a literal, so
+        the report cannot claim a budget the config no longer grants.
+
+        Args:
+            pair: The pair still latched after the last rung.
+            attempt: The rung that just ran; the spent budget.
+            reasons: Why the pass could not leave the pair flat.
+
+        Returns:
+            The error text carried by the one ``failed`` report.
+        """
+        total = len(self._risk.repair_costs)
+        used = min(attempt, total)
+        detail = "; ".join(reasons) or "unknown refusal"
+        return (
+            f"repair attempts exhausted ({used}/{total}): operator action required:"
+            f" flatten pair {pair.id} at the venue; {detail}"
+        )
 
     def _completion_candidates(
         self,
         pair: ResolvedPair,
         trigger_legs: Mapping[str, ExecutionLegReport],
+        ceiling: Decimal,
     ) -> tuple[list[PlannedLeg], list[str]]:
         """Return the buy requests that would level a pair, or why none are built.
 
@@ -1109,11 +1354,13 @@ class ArbExecutionService(Publisher, Subscriber):
         trigger established: an ``unknown`` or unresolved missing leg is held
         conservatively and never traded. Every missing leg needs a fresh top ask;
         the blended per-contract cost of held quantity at entry and missing
-        quantity at the live ask must stay strictly below ``target - edge``.
+        quantity at the live ask must stay strictly below this pass's ladder
+        ceiling.
 
         Args:
             pair: The latched pair being completed.
             trigger_legs: The triggering attempt's leg reports by asset id.
+            ceiling: This repair attempt's maximum blended completion cost.
 
         Returns:
             The IOC buy requests for the missing legs and the refusal reasons;
@@ -1149,11 +1396,10 @@ class ArbExecutionService(Publisher, Subscriber):
             if fallback is not None:
                 fallbacks[leg.asset_id] = fallback
         cost = completion_cost(pair, self._held, self._cost_basis, asks, fallbacks)
-        limit = pair.target - pair.edge
-        if cost is None or cost >= limit:
+        if cost is None or cost >= ceiling:
             reasons.append(
                 f"pair {pair.id} completion cost {_text(cost)} is not below"
-                f" target {limit}: unwinding the over-held leg instead"
+                f" ceiling {ceiling}: unwinding the over-held leg instead"
             )
             return [], reasons
         return [
@@ -1237,7 +1483,7 @@ class ArbExecutionService(Publisher, Subscriber):
             if residual <= 0:
                 continue
             source = trigger_legs.get(leg.asset_id)
-            reason = self._exit_refusal(pair, leg, residual, source)
+            reason = await self._exit_refusal(pair, leg, residual, source)
             if reason is not None:
                 reasons.append(reason)
                 continue
@@ -1284,7 +1530,7 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         return exits
 
-    def _exit_refusal(
+    async def _exit_refusal(
         self,
         pair: ResolvedPair,
         leg: ResolvedLeg,
@@ -1294,8 +1540,13 @@ class ArbExecutionService(Publisher, Subscriber):
         """Return why one over-held leg must not be sold, or None when it may be.
 
         The checks are the structural mitigations around the run's riskiest
-        submission: only a confirmed fill is sold, only one exit is submitted per
-        instrument per run, and only a fresh book can price it.
+        submission: only a proven holding is sold, only one exit is submitted per
+        instrument per run, and only a fresh book can price it. A holding is
+        proven by the leg's own confirmed fill, or — for a leg the venue answered
+        ``pending`` or ``resting`` — by that venue's own position read showing a
+        nonzero quantity. That read is evidence, never accounting: zero or a
+        failed read proves nothing and leaves the pair latched exactly as an
+        unproven leg did before.
 
         Args:
             pair: The latched pair that owns the leg.
@@ -1306,7 +1557,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Returns:
             The refusal reason carried by the exposure report, or None.
         """
-        if source is None or source.status not in _FILLED_LEG_STATUSES:
+        if source is None or not await self._holding_proven(source):
             return (
                 f"{pair.id} {leg.venue} {leg.asset_id}: no confirmed fill,"
                 f" residual {residual} left latched"
@@ -1328,6 +1579,63 @@ class ArbExecutionService(Publisher, Subscriber):
                 f" residual {residual} left latched"
             )
         return None
+
+    async def _holding_proven(self, leg: ExecutionLegReport) -> bool:
+        """Report whether the venue itself proves this leg holds the instrument.
+
+        A confirmed fill is evidence enough. A leg the venue answered ``pending``
+        or ``resting`` is held conservatively at its whole request, so it may be
+        sold only when that venue's own open-position read reports a nonzero
+        quantity for the exact instrument. The read is account-wide per
+        ``(venue, asset)`` rather than per pair, so a nonzero figure proves *a*
+        holding — possibly a sibling pair's — and is used only to permit selling
+        the quantity the ledger already attributes to this pair. It is
+        one-directional: nonzero proves a holding, while zero only fails to prove
+        one — the endpoint applies a dust floor and drops archived markets — so a
+        zero or failed read leaves the pair latched. This is a repair-path read
+        only: it never rewrites the ledger, because local accounting stays
+        authoritative for ordinary fills and the read happens after the attempt
+        settled, on a pair already proven unmatched.
+
+        Args:
+            leg: The triggering attempt's leg report for the over-held leg.
+
+        Returns:
+            True when a confirmed fill or a nonzero venue holding vouches for the
+            position; False when nothing does.
+        """
+        if leg.status in _FILLED_LEG_STATUSES:
+            return True
+        if leg.status not in PROVISIONAL_LEG_STATUSES:
+            return False
+        client = None if self._clients is None else self._clients.get(leg.venue)
+        if client is None:
+            return False
+        try:
+            positions = await client.open_positions([leg.asset_id])
+        except Exception as exc:
+            logger.warning(
+                "reconcile {} {}: position read failed: {!r}; residual left latched",
+                leg.venue,
+                leg.asset_id,
+                exc,
+            )
+            return False
+        held = positions.get(leg.asset_id)
+        if held is None or held <= 0:
+            logger.info(
+                "reconcile {} {}: venue reports no holding; residual left latched",
+                leg.venue,
+                leg.asset_id,
+            )
+            return False
+        logger.info(
+            "reconcile {} {}: venue reports {} held against an unresolved leg; sellable",
+            leg.venue,
+            leg.asset_id,
+            held,
+        )
+        return True
 
     def _publish_exposure(self, report: ExposureReport) -> None:
         """Publish one exposure report on the bus and log its summary.
@@ -1594,6 +1902,62 @@ class ArbExecutionService(Publisher, Subscriber):
         for venue in refreshed:
             await self._refresh_venue(ledger, venue, f"pair {pair_id} settle")
 
+    def _start_repair_loop(self) -> asyncio.Task[None] | None:
+        """Start the persistent repair loop for an armed run.
+
+        Returns:
+            The repair task, or None in observation mode, where there is no
+            ledger to latch, no client to resolve or trade with, and no order to
+            repair.
+        """
+        if not self._clients:
+            return None
+        logger.info(
+            "repair: sweeping latched pairs every {}ms over {} rung(s) of {}",
+            self._risk.repair_interval_ms,
+            len(self._risk.repair_costs),
+            ", ".join(_text(cost) for cost in self._risk.repair_costs),
+        )
+        return asyncio.create_task(self._repair_loop(), name="arb-exec:repair")
+
+    async def _repair_loop(self) -> None:
+        """Re-evaluate every latched pair once per repair interval, forever.
+
+        The loop sleeps first, because the attempt that created the exposure runs
+        its own pass — rung 1 — before it finishes. Each tick walks the pairs with
+        a stored trigger and runs the next rung: a pair whose attempt is still in
+        flight is skipped, and so is one whose previous pass has not finished, so
+        no pair is repaired twice at once. Every pass is awaited before the tick
+        moves on. A pair that goes flat or spends its ladder removes itself from
+        the watch set inside the pass, so exhaustion is terminal for the run.
+        """
+        interval_s = self._risk.repair_interval_ms / 1000
+        while True:
+            await asyncio.sleep(interval_s)
+            for pair_id in tuple(self._latched_trigger):
+                task = self._inflight.get(pair_id)
+                if task is not None and not task.done():
+                    continue
+                if pair_id in self._repairing:
+                    continue
+                trigger = self._latched_trigger.get(pair_id)
+                if trigger is None:
+                    continue
+                attempt = self._repair_attempts.get(pair_id, 0) + 1
+                self._repairing.add(pair_id)
+                try:
+                    await self._repair(trigger, attempt=attempt)
+                except Exception as exc:
+                    logger.warning(
+                        "repair pair {} attempt {}/{} failed: {!r}",
+                        pair_id,
+                        attempt,
+                        len(self._risk.repair_costs),
+                        exc,
+                    )
+                finally:
+                    self._repairing.discard(pair_id)
+
     def _start_maintenance(self) -> asyncio.Task[None] | None:
         """Start the ledger's TTL maintenance loop for an armed, seeded run.
 
@@ -1614,11 +1978,12 @@ class ArbExecutionService(Publisher, Subscriber):
             self._maintenance_loop(ledger, interval_s), name="arb-exec:balance-refresh"
         )
 
-    async def _stop_maintenance(self, task: asyncio.Task[None]) -> None:
-        """Cancel the maintenance loop and wait for it to finish.
+    async def _stop_loop(self, task: asyncio.Task[None]) -> None:
+        """Cancel one maintenance loop and wait for it to finish.
 
         Args:
-            task: The task :meth:`_start_maintenance` returned.
+            task: A task started by :meth:`_start_maintenance` or
+                :meth:`_start_repair_loop`.
         """
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

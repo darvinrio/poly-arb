@@ -87,6 +87,9 @@ from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEve
 _EVENT_DRAIN_S: Final = 1.0
 """Bounded wait for a bus-delivered event so a broken wiring fails instead of hanging."""
 
+_TERMINAL_RUNG_RISK: Final = ResolvedRisk(repair_costs=(Decimal("0.98"),))
+"""One-rung ladder: the immediate pass is terminal, so its latched outcome is published."""
+
 _SIGNAL_TS_MS: Final = 1_757_000_000_000
 """Fixed detection stamp shared by the signal and report fixtures."""
 
@@ -729,7 +732,8 @@ async def _running_armed(
     Args:
         clients: Armed venue fakes; each is seeded with a generous USDC balance
             before the service reads its ledger.
-        risk: Exposure-safety limits; ``None`` uses the service's default.
+        risk: Exposure-safety limits; ``None`` uses a single-rung ladder so the
+            immediate repair pass is terminal and publishes its outcome.
 
     Yields:
         The running service and the queues its ``ExecutionReport`` and
@@ -747,7 +751,7 @@ async def _running_armed(
         clients,
         resolved.polymarket_assets,
         resolved.hyperliquid_coins,
-        risk,
+        _TERMINAL_RUNG_RISK if risk is None else risk,
     )
     reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
     exposures: asyncio.Queue[ExposureReport] = bus.subscribe({ExposureReport})
@@ -1968,7 +1972,7 @@ class ArbExecExposureServiceTests(unittest.IsolatedAsyncioTestCase):
             hl_outcomes={"#44650": _result("error", error="Insufficient margin")},
             pm_sells={"1": _filled("0xsell01", Decimal("0.09"))},
         )
-        risk = ResolvedRisk(max_unmatched_usdc=Decimal("100"))
+        risk = ResolvedRisk(max_unmatched_usdc=Decimal("100"), repair_costs=(Decimal("0.98"),))
         async with _running_armed(clients, risk) as (service, reports, exposures):
             await _publish_book(
                 service,

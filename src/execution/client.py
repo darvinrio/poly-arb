@@ -6,7 +6,10 @@ per-order result — transport failures, non-200 responses and top-level
 when one exists, because an ambiguous timed-out place is only recoverable via
 ``cancel_by_cloid``; the protocol itself never retries. Client-order-id cancels
 are an optional capability, declared separately by :class:`CloidCancellable`,
-since only venues that let the caller choose a cloid can support them.
+since only venues that let the caller choose a cloid can support them. Post-hoc
+order resolution is the same kind of optional seam, declared by
+:class:`OrderResolvable`, because only venues with an order-status read can
+answer it.
 Account-level USDC balances and held positions are not that kind of capability:
 every execution client must answer :meth:`ExecutionClient.available_balance` and
 :meth:`ExecutionClient.open_positions`, because an armed run refuses to trade a
@@ -15,7 +18,7 @@ venue whose balance or inventory it cannot read.
 
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from src.execution.models import CancelResult, ExecutionVenue, OrderResult, StandardOrder
 
@@ -160,5 +163,38 @@ class CloidCancellable(Protocol):
         Raises:
             ExecutionError: On transport failure, a non-200 response or a
                 top-level ``{"status": "err"}`` payload.
+        """
+        ...
+
+
+@runtime_checkable
+class OrderResolvable(Protocol):
+    """Optional seam for venues with a post-hoc order-status read.
+
+    Only venues that can answer "what happened to the order I already sent" by
+    order id implement this. Hyperliquid's IOC resolves synchronously inside
+    :meth:`ExecutionClient.place_order`, so it does not need the seam; a venue
+    without it is left untouched by the resolution step, and its unresolved legs
+    stay held conservatively.
+    """
+
+    async def resolve_order(self, oid: str) -> OrderResult:
+        """Read one submitted order's current state from the venue.
+
+        The answer is the venue's own view, so a status the submission reply could
+        not establish — Polymarket's ``delayed`` — is authoritative once it
+        resolves. An order still live at the exchange is reported ``resting``; the
+        caller decides how long to keep looking.
+
+        Args:
+            oid: Venue order id returned when the order was placed, as text.
+
+        Returns:
+            The order's current per-order result, carrying its own fill size and
+            average price when the venue reports them.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, an auth
+                rejection or a malformed status body.
         """
         ...

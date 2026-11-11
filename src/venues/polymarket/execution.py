@@ -33,6 +33,13 @@ balance — the balance duty
 inventory is the public profile Data API's keyset-paginated ``GET /v2/positions``
 read by :meth:`PolymarketExecutionClient.open_positions` through
 :mod:`src.venues.polymarket.positions`.
+
+A third signed read, ``GET /data/order/{orderID}``, backs
+:meth:`PolymarketExecutionClient.resolve_order`, the optional
+:class:`~src.execution.client.OrderResolvable` capability. It is the
+authoritative answer for an order whose submission reply was ``delayed``: the
+reply's amounts may echo the request, while this read reports the CLOB's own
+matched size.
 """
 
 import asyncio
@@ -90,6 +97,9 @@ from src.venues.polymarket.signing import (
 ORDER_PATH: Final = "/order"
 """Authenticated endpoint that creates (POST) or cancels (DELETE) an order."""
 
+ORDER_DATA_PATH: Final = "/data/order"
+"""Authenticated endpoint returning one order's current status by order id."""
+
 BOOK_PATH: Final = "/book"
 """Public endpoint returning an asset's tick size, neg-risk flag and book."""
 
@@ -109,6 +119,9 @@ PmOrderType = Literal["GTC", "FAK"]
 
 _ACCEPTED_STATUSES: Final = frozenset({"live", "matched", "delayed"})
 """CLOB per-order success statuses; anything else is a rejection."""
+
+_TERMINAL_ORDER_STATUSES: Final = frozenset({"CANCELED", "INVALID", "CANCELED_MARKET_RESOLVED"})
+"""``/data/order`` statuses that mean the order can no longer fill."""
 
 _ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 """A CLOB order id: the deterministic ``0x`` + 64-hex order hash."""
@@ -515,8 +528,12 @@ def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
     """Map a ``POST /order`` body onto a single-order result.
 
     ``live`` maps to ``resting``, ``matched`` to ``filled`` and ``delayed`` to
-    ``pending``. A body the exchange did not accept (``success`` false or a
-    non-empty ``errorMsg``) becomes an ``error`` result carrying its message.
+    ``pending``. A ``delayed`` body additionally carries provisional fill numbers
+    from its ``makingAmount``/``takingAmount``: the exchange may be echoing the
+    request rather than a match, so they are a best estimate until
+    :meth:`PolymarketExecutionClient.resolve_order` reports the authoritative
+    state. A body the exchange did not accept (``success`` false or a non-empty
+    ``errorMsg``) becomes an ``error`` result carrying its message.
 
     Args:
         body: Decoded ``POST /order`` response body.
@@ -550,8 +567,93 @@ def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
     if status == "live":
         return OrderResult(status="resting", oid=order_id)
     if status == "delayed":
-        return OrderResult(status="pending", oid=order_id)
-    return OrderResult(status="filled", oid=order_id, filled_size=_filled_size(data, side))
+        return OrderResult(
+            status="pending",
+            oid=order_id,
+            filled_size=_filled_size(data, side),
+            avg_price=_fill_price(data, side),
+        )
+    return OrderResult(
+        status="filled",
+        oid=order_id,
+        filled_size=_filled_size(data, side),
+        avg_price=_fill_price(data, side),
+    )
+
+
+def parse_order_status(body: object) -> OrderResult:
+    """Map a ``GET /data/order/{orderID}`` body onto a per-order result.
+
+    The CLOB reports ``MATCHED`` with the size it matched, ``LIVE`` while the
+    order is still working, and one of ``CANCELED``, ``INVALID`` or
+    ``CANCELED_MARKET_RESOLVED`` once it can no longer fill. A canceled order
+    that matched some quantity is still a (partial) fill, so it is reported as
+    ``filled`` at ``size_matched`` and the service's own leg-status rule
+    downgrades it to ``partial``; a canceled order that matched nothing is an
+    ``error`` carrying the status text. The body's decimal strings are already in
+    shares, so no fixed-point scaling is applied.
+
+    Args:
+        body: Decoded ``GET /data/order`` response body.
+
+    Returns:
+        The order's resolved result: ``filled``, ``resting`` or ``error``.
+
+    Raises:
+        ExecutionError: If the body or its status is malformed, so a status the
+            service cannot interpret leaves the leg unresolved rather than
+            guessed at.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected order status shape: {body!r}")
+    data = cast(dict[str, object], body)
+    raw_status = data.get("status")
+    if not isinstance(raw_status, str) or not raw_status:
+        raise ExecutionError(f"order status is missing or malformed: {raw_status!r}")
+    status = raw_status.upper()
+    oid = data.get("id")
+    oid_text = oid if isinstance(oid, str) and oid else None
+    matched = _order_decimal(data, "size_matched")
+    if status == "LIVE":
+        return OrderResult(status="resting", oid=oid_text, filled_size=matched)
+    if status == "MATCHED":
+        return OrderResult(
+            status="filled",
+            oid=oid_text,
+            filled_size=matched,
+            avg_price=_order_decimal(data, "price"),
+        )
+    if status in _TERMINAL_ORDER_STATUSES:
+        if matched is not None and matched > 0:
+            return OrderResult(
+                status="filled",
+                oid=oid_text,
+                filled_size=matched,
+                avg_price=_order_decimal(data, "price"),
+            )
+        return OrderResult(status="error", oid=oid_text, error=raw_status)
+    raise ExecutionError(f"unrecognized order status: {raw_status!r}")
+
+
+def _order_decimal(body: Mapping[str, object], key: str) -> Decimal | None:
+    """Read one optional decimal string field from an order-status body.
+
+    Args:
+        body: Decoded order-status body.
+        key: Field name to read.
+
+    Returns:
+        The field as a finite Decimal, or None when it is absent, empty or not a
+        number.
+    """
+    raw = body.get(key)
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        value = Decimal(raw)
+    except (ValueError, ArithmeticError):
+        return None
+    return value if value.is_finite() else None
 
 
 def build_cancel_payload(oid: str) -> dict[str, str]:
@@ -622,6 +724,41 @@ def _filled_size(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
         return Decimal(raw) / (Decimal(10) ** COLLATERAL_DECIMALS)
     except (ValueError, ArithmeticError):
         return None
+
+
+def _fill_price(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
+    """Derive a fill's average price from a ``POST /order`` body's amounts.
+
+    Both amounts are USDC-base-unit integer strings, so their ratio is already a
+    per-share price and needs no scaling. A buy pays ``makingAmount`` USDC for
+    ``takingAmount`` shares; a sell receives ``takingAmount`` USDC for
+    ``makingAmount`` shares.
+
+    Args:
+        body: Decoded ``POST /order`` response body.
+        side: Side of the submitted order.
+
+    Returns:
+        ``usdc / shares`` as an exact Decimal, or None when either amount is
+        missing, zero or not a number.
+    """
+    usdc_key, shares_key = (
+        ("makingAmount", "takingAmount") if side == "BUY" else ("takingAmount", "makingAmount")
+    )
+    raw_usdc = body.get(usdc_key)
+    raw_shares = body.get(shares_key)
+    if not isinstance(raw_usdc, str) or not raw_usdc:
+        return None
+    if not isinstance(raw_shares, str) or not raw_shares:
+        return None
+    try:
+        usdc = Decimal(raw_usdc)
+        shares = Decimal(raw_shares)
+    except (ValueError, ArithmeticError):
+        return None
+    if shares <= 0:
+        return None
+    return usdc / shares
 
 
 class PolymarketExecutionClient:
@@ -937,6 +1074,40 @@ class PolymarketExecutionClient:
             timeout_s=self._config.timeout_s,
         )
         return parse_cancel_response(body, oid=normalized)
+
+    async def resolve_order(self, oid: str) -> OrderResult:
+        """Read one submitted order's current CLOB status by its order hash.
+
+        One signed L2 ``GET /data/order/{orderID}``. This is the authoritative
+        answer for an order whose submission reply was ``delayed``: the reply's
+        amounts may echo the request, while this read reports the CLOB's own
+        matched size. A ``LIVE`` order is reported ``resting`` rather than
+        treated as final, so the caller can decide how long to keep looking.
+
+        Args:
+            oid: CLOB order id as a ``0x`` + 64-hex hash; an ``int`` is rejected.
+
+        Returns:
+            The order's resolved result: ``filled`` at its matched size,
+            ``resting`` while it is still live, or ``error`` when it can no
+            longer fill.
+
+        Raises:
+            ExecutionError: On a malformed order id, transport failure, a non-200
+                response, an auth failure or a malformed status body.
+        """
+        normalized = validate_oid(oid)
+        credentials = await self._ensure_credentials()
+        auth = PolymarketAuth(self._account, credentials)
+        body = await authenticated_request(
+            self._transport(),
+            auth,
+            "GET",
+            f"{ORDER_DATA_PATH}/{normalized}",
+            base_url=self._config.base_url,
+            timeout_s=self._config.timeout_s,
+        )
+        return parse_order_status(body)
 
     async def available_balance(self) -> Decimal:
         """Fetch the account-level USDC balance unencumbered for trading.

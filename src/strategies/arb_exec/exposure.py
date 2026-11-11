@@ -32,6 +32,13 @@ FILLED_LEG_STATUSES: Final[frozenset[str]] = frozenset({"filled", "partial"})
 UNRESOLVED_LEG_STATUSES: Final[frozenset[str]] = frozenset({"resting", "pending", "unknown"})
 """Leg statuses whose quantity is held conservatively at the requested size."""
 
+PROVISIONAL_LEG_STATUSES: Final[frozenset[str]] = frozenset({"resting", "pending"})
+"""Unresolved statuses whose hold is a provisional contribution.
+
+An ``unknown`` leg is held conservatively too, but it has no order id to resolve,
+so its hold is not provisional: it is cleared only by a venue position read.
+"""
+
 ZERO: Final[Decimal] = Decimal(0)
 """Decimal zero used so ledger arithmetic never falls back to ``int``."""
 
@@ -134,6 +141,57 @@ def _apply_sell(
         return
     held[key] = remaining
     cost_basis[key] = basis - sold * entry
+
+
+def provisional_hold(leg: ExecutionLegReport) -> tuple[Decimal, Decimal] | None:
+    """Return the quantity and cash an unresolved buy holds provisionally.
+
+    The hold is what :func:`_buy_quantity_and_cost` contributes for a ``pending``
+    or ``resting`` leg: the whole request at the leg's limit price. Recording it
+    separately is what lets a later terminal resolution remove exactly the
+    phantom it created and put the real fill in its place.
+
+    Args:
+        leg: One leg report from a settled attempt.
+
+    Returns:
+        ``(quantity, cost)`` the leg currently contributes, or None when the leg
+        is not an unresolved buy.
+    """
+    if leg.direction != "buy" or leg.status not in PROVISIONAL_LEG_STATUSES:
+        return None
+    return _buy_quantity_and_cost(leg)
+
+
+def release_hold(
+    held: dict[PositionKey, Decimal],
+    cost_basis: dict[PositionKey, Decimal],
+    key: PositionKey,
+    quantity: Decimal,
+    cost: Decimal,
+) -> None:
+    """Remove one provisional contribution from the ledger.
+
+    The removal is clamped at zero and drops a key that reaches it, so a ledger
+    already reduced by another leg cannot go negative. It must run in the same
+    synchronous step that re-applies the resolved contribution, before any
+    ``await``, so no signal observes the half-reversed state.
+
+    Args:
+        held: Held quantity per ledger key, updated in place.
+        cost_basis: Cash paid per ledger key, updated in place.
+        key: The ledger key whose provisional contribution is removed.
+        quantity: Quantity the provisional contribution added.
+        cost: Cash the provisional contribution added.
+    """
+    remaining = held.get(key, ZERO) - quantity
+    if remaining <= 0:
+        held.pop(key, None)
+        cost_basis.pop(key, None)
+        return
+    basis = max(ZERO, cost_basis.get(key, ZERO) - cost)
+    held[key] = remaining
+    cost_basis[key] = basis
 
 
 def apply_legs(

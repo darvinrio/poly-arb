@@ -26,6 +26,10 @@ max_unmatched_usdc = "20"   # aggregate unmatched-exposure breaker
 exit_mode = "complete_else_unwind"  # complete the missing leg first, else unwind
 max_exit_slippage = "0.05"   # bid may sit this far below the entry price
 exit_book_max_age_ms = "1000"   # older book means no exit is priced
+pending_resolve_attempts = "3"   # order-status reads per unresolved leg
+pending_resolve_interval_ms = "250"   # spacing between those reads
+repair_costs = ["0.98", "0.99", "1.00"]  # one completion ceiling per repair attempt; length = attempts
+repair_interval_ms = "2000"   # spacing between persistent repair passes
 
 [polymarket]
 assets = [
