@@ -64,6 +64,12 @@ DEFAULT_PENDING_RESOLVE_ATTEMPTS: Final[str] = "3"
 DEFAULT_PENDING_RESOLVE_INTERVAL_MS: Final[str] = "250"
 """Default spacing between order-status reads for one unresolved leg."""
 
+DEFAULT_REPAIR_COSTS: Final[tuple[str, ...]] = ("0.98", "0.99", "1.00")
+"""Default repair ladder: one completion ceiling per attempt, ending at break-even."""
+
+DEFAULT_REPAIR_INTERVAL_MS: Final[str] = "2000"
+"""Default spacing between persistent repair passes for a latched pair."""
+
 ExitMode = Literal["complete_else_unwind", "unwind"]
 """How an unmatched residual is repaired; v1 only sells the over-held leg."""
 
@@ -102,6 +108,8 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     exit_book_max_age_ms: str = DEFAULT_EXIT_BOOK_MAX_AGE_MS
     pending_resolve_attempts: str = DEFAULT_PENDING_RESOLVE_ATTEMPTS
     pending_resolve_interval_ms: str = DEFAULT_PENDING_RESOLVE_INTERVAL_MS
+    repair_costs: list[str] = msgspec.field(default_factory=lambda: list(DEFAULT_REPAIR_COSTS))
+    repair_interval_ms: str = DEFAULT_REPAIR_INTERVAL_MS
 
 
 class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -178,6 +186,8 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     exit_book_max_age_ms: int = int(DEFAULT_EXIT_BOOK_MAX_AGE_MS)
     pending_resolve_attempts: int = int(DEFAULT_PENDING_RESOLVE_ATTEMPTS)
     pending_resolve_interval_ms: int = int(DEFAULT_PENDING_RESOLVE_INTERVAL_MS)
+    repair_costs: tuple[Decimal, ...] = tuple(Decimal(cost) for cost in DEFAULT_REPAIR_COSTS)
+    repair_interval_ms: int = int(DEFAULT_REPAIR_INTERVAL_MS)
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -307,6 +317,37 @@ def _parse_integer(raw: str, what: str) -> int:
     if value < 0:
         raise ConfigError(f"{what} must be >= 0: {raw!r}")
     return value
+
+
+def _parse_repair_costs(values: list[str], what: str) -> tuple[Decimal, ...]:
+    """Parse the ordered repair ladder into strictly valid ceilings.
+
+    The ladder's length is the number of repair attempts a pair receives, so it
+    may not be empty, and an entry below its predecessor would make a later
+    attempt stricter than an earlier one — a misconfiguration, not a ladder.
+
+    Args:
+        values: Raw TOML decimal strings, in attempt order.
+        what: Field description used in the error message.
+
+    Returns:
+        The parsed ceilings in attempt order.
+
+    Raises:
+        ConfigError: If the array is empty, an entry is not a finite positive
+            decimal, or an entry is below its predecessor.
+    """
+    if not values:
+        raise ConfigError(f"{what} must be a non-empty array of decimal strings")
+    costs: list[Decimal] = []
+    for index, raw in enumerate(values):
+        cost = _parse_positive(raw, f"{what}[{index}]")
+        if costs and cost < costs[-1]:
+            raise ConfigError(
+                f"{what} must be non-decreasing: {what}[{index}] = {raw!r} is below {costs[-1]}"
+            )
+        costs.append(cost)
+    return tuple(costs)
 
 
 def _normalize_asset_id(raw: str) -> str:
@@ -630,8 +671,9 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
 
     Raises:
         ConfigError: If the breaker threshold is not strictly positive, the exit
-            mode is unknown, the slippage is negative, or the book age limit or
-            resolve cadence is not a positive integer.
+            mode is unknown, the slippage is negative, the book age limit or
+            resolve cadence is not a positive integer, or the repair ladder is
+            empty or not non-decreasing.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
     if config.exit_mode not in ("complete_else_unwind", "unwind"):
@@ -657,6 +699,10 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
             f"risk.pending_resolve_interval_ms must be > 0: {config.pending_resolve_interval_ms!r}"
         )
     exit_mode: ExitMode = "unwind" if config.exit_mode == "unwind" else "complete_else_unwind"
+    repair_costs = _parse_repair_costs(config.repair_costs, "risk.repair_costs")
+    repair_interval_ms = _parse_integer(config.repair_interval_ms, "risk.repair_interval_ms")
+    if repair_interval_ms <= 0:
+        raise ConfigError(f"risk.repair_interval_ms must be > 0: {config.repair_interval_ms!r}")
     return ResolvedRisk(
         max_unmatched_usdc=threshold,
         exit_mode=exit_mode,
@@ -664,6 +710,8 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         exit_book_max_age_ms=age,
         pending_resolve_attempts=resolve_attempts,
         pending_resolve_interval_ms=resolve_interval_ms,
+        repair_costs=repair_costs,
+        repair_interval_ms=repair_interval_ms,
     )
 
 

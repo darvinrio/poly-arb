@@ -38,6 +38,8 @@ from script.arb_exec.config import (
     DEFAULT_MAX_UNMATCHED_USDC,
     DEFAULT_PENDING_RESOLVE_ATTEMPTS,
     DEFAULT_PENDING_RESOLVE_INTERVAL_MS,
+    DEFAULT_REPAIR_COSTS,
+    DEFAULT_REPAIR_INTERVAL_MS,
     ConfigError,
     ResolvedArbExec,
     load_config,
@@ -354,6 +356,11 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             "   # order-status reads per unresolved leg",
             f'pending_resolve_interval_ms = "{DEFAULT_PENDING_RESOLVE_INTERVAL_MS}"'
             "   # spacing between those reads",
+            "repair_costs = ["
+            + ", ".join(f'"{cost}"' for cost in DEFAULT_REPAIR_COSTS)
+            + "]  # one completion ceiling per repair attempt; length = attempts",
+            f'repair_interval_ms = "{DEFAULT_REPAIR_INTERVAL_MS}"'
+            "   # spacing between persistent repair passes",
             "",
             "[polymarket]",
             "assets = [",
