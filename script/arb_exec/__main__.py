@@ -691,7 +691,7 @@ def _arm_run(
     Args:
         resolved: Validated arb-execution configuration.
         pairs: The eligible pairs, already filtered by ``--pair``.
-        flush_rows: Rows per parquet partition before rotation.
+        flush_rows: Sink-wide buffered-row budget before a flush-all.
         bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
         flush_interval_s: Closed-bucket sweep cadence in seconds.
 
@@ -861,7 +861,7 @@ def _self_test(
 
     Args:
         resolved: Validated config; supplies the execution limits and metadata.
-        flush_rows: Rows per parquet partition before rotation.
+        flush_rows: Sink-wide buffered-row budget before a flush-all.
         out_dir: Root directory for the two recorded parquet partitions.
         bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
         flush_interval_s: Closed-bucket sweep cadence in seconds.
@@ -939,7 +939,7 @@ def _wire(
         resolved: Validated arb-execution inputs; each venue section present
             becomes a feed/book service pair, and every pair leg references one
             of them.
-        flush_rows: Rows per parquet partition before rotation.
+        flush_rows: Sink-wide buffered-row budget before a flush-all.
         out_dir: Root directory for recorded parquet partitions.
         bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
         flush_interval_s: Closed-bucket sweep cadence in seconds.
@@ -1003,7 +1003,7 @@ def main(argv: Sequence[str]) -> None:
         "--flush-rows",
         type=int,
         default=DEFAULT_FLUSH_ROWS,
-        help=f"Rows per parquet partition before rotation (default {DEFAULT_FLUSH_ROWS})",
+        help=f"Sink-wide rows buffered before a full flush (default {DEFAULT_FLUSH_ROWS})",
     )
     parser.add_argument(
         "--bucket-s",

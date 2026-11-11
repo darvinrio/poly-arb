@@ -87,7 +87,7 @@ def _wire(
 
     Args:
         resolved: Validated, deduped and normalized venue id lists.
-        flush_rows: Rows per parquet partition before rotation.
+        flush_rows: Sink-wide buffered-row budget before a flush-all.
         bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
         flush_interval_s: Closed-bucket sweep cadence in seconds.
 
@@ -133,7 +133,7 @@ def main(argv: list[str]) -> None:
         "--flush-rows",
         type=int,
         default=DEFAULT_FLUSH_ROWS,
-        help=f"Rows per parquet partition before rotation (default {DEFAULT_FLUSH_ROWS})",
+        help=f"Sink-wide rows buffered before a full flush (default {DEFAULT_FLUSH_ROWS})",
     )
     parser.add_argument(
         "--bucket-s",

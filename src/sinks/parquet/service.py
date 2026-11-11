@@ -5,9 +5,9 @@ The sink takes an event bus and a list of msgspec event models — optionally as
 model from the type itself: polars schema, row builder, partition keys and
 output folder. It subscribes to the bus with a type filter derived from the
 same model list, buffers rows per ``(model, venue, bucket, asset)`` partition
-and each partition flushes to parquet at ``flush_rows`` rows, with partials
-flushed on shutdown. The registry drop on unknown types stays as a safety net
-for unfiltered/replay/test queues.
+and flushes every non-empty partition once the sink-wide buffered row count
+reaches ``flush_rows``, with partials flushed on shutdown. The registry drop on
+unknown types stays as a safety net for unfiltered/replay/test queues.
 
 A partition bucket is the event-stamp floor divided by ``bucket_s`` seconds
 (default 5 minutes) and rendered ``bucket=YYYY-MM-DDTHH-MM``, replacing the
@@ -32,8 +32,8 @@ from src.sinks.parquet.schema import polars_schema, row_builder
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""
 
-DEFAULT_FLUSH_ROWS: int = 100_000
-"""Rows buffered per partition before rotation."""
+DEFAULT_FLUSH_ROWS: int = 10_000
+"""Sink-wide rows buffered across all partitions before a flush-all."""
 
 DEFAULT_PARTITION_S: int = 300
 """Partition bucket width in seconds (5 minutes)."""
@@ -201,10 +201,11 @@ class ParquetSink(Subscriber):
     """Buffers stamped events per (model, venue, bucket, asset) partition and flushes each to disk.
 
     The sink subscribes to the bus with an exact-type filter derived from its
-    model registry, buffers derived rows per partition and rotates each partition
-    to ``part-{n:06d}.parquet`` at ``flush_rows`` rows. Part numbers are seeded by
-    scanning the partition directory on first flush, so restarts never overwrite.
-    Writes run in a worker thread so the ws loop never blocks.
+    model registry and buffers derived rows per partition. When the sink-wide
+    buffered row count reaches ``flush_rows`` every non-empty partition rotates
+    to ``part-{n:06d}.parquet``. Part numbers are seeded by scanning the
+    partition directory on first flush, so restarts never overwrite. Writes run
+    in a worker thread so the ws loop never blocks.
     """
 
     def __init__(
@@ -224,7 +225,8 @@ class ParquetSink(Subscriber):
             models: Models to log, optionally as ``(Model, "label")`` for the folder;
                 the label defaults to the snake-cased class name.
             out_dir: Root directory for recorded partitions.
-            flush_rows: Rows buffered per partition before rotation.
+            flush_rows: Sink-wide buffered-row budget; reaching it flushes every
+                non-empty partition, including the current bucket.
             bucket_s: Partition bucket width in seconds; the event stamp is
                 floored to this width for the ``bucket=`` folder.
             flush_interval_s: Closed-bucket sweep cadence in seconds; stored for
@@ -262,26 +264,25 @@ class ParquetSink(Subscriber):
             ", ".join(sorted(t.__name__ for t in model_types)),
         )
         self._buffers: dict[_PartitionKey, list[dict[str, object]]] = {}
+        self._buffered_rows: int = 0
         self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
         self._counters: dict[Path, int] = {}
 
     async def run(self) -> None:
         """Drain the filtered bus queue into the registry routing until cancelled.
 
-        Flushes a partition whenever its buffer reaches the rotation threshold.
+        Flushes every non-empty partition once the sink-wide row budget is hit.
         """
         while True:
             event = await self._queue.get()
-            flush = self._route(event)
-            if flush is not None:
-                key, config = flush
+            for key, config in self._route(event):
                 await self._flush(key, config)
 
     async def shutdown(self) -> None:
         """Flush all partial partitions and await pending writes; idempotent.
 
         Called after the run task is cancelled, so no new events arrive; the
-        buffers hold every row that had not yet hit the rotation threshold.
+        buffers hold every row that had not yet been flushed by the row cap.
         """
         for key in list(self._buffers):
             config = self._registry[key[0]]
@@ -291,31 +292,33 @@ class ParquetSink(Subscriber):
         self._pending.clear()
         self._buffers.clear()
 
-    def _route(self, event: object) -> tuple[_PartitionKey, _ModelConfig] | None:
-        """Buffer one event's derived row and request a flush at the rotation threshold.
+    def _route(self, event: object) -> list[tuple[_PartitionKey, _ModelConfig]]:
+        """Buffer one event's derived row and request flushes when the row cap is hit.
 
         Args:
             event: A published event of any type.
 
         Returns:
-            The partition to flush, or None when the event type is unregistered
-            (safety net for unfiltered/replay/test queues; the bus subscription
-            is already type-filtered) or the partition is below the threshold.
+            Partitions to flush: every non-empty buffer once the sink-wide
+            buffered row count reaches ``flush_rows``, else an empty list. An
+            unregistered event type yields an empty list (safety net for
+            unfiltered/replay/test queues; the bus subscription is already
+            type-filtered).
         """
         config = self._registry.get(type(event))
         if config is None or not isinstance(event, msgspec.Struct):
-            return None
+            return []
         key: _PartitionKey = (
             type(event),
             _venue(event),
             _bucket_label(_stamp_ms(event, config.names), self._bucket_s),
             _asset_id(event, config.names),
         )
-        rows = self._buffers.setdefault(key, [])
-        rows.append(config.build_row(event))
-        if len(rows) >= self._flush_rows:
-            return key, config
-        return None
+        self._buffers.setdefault(key, []).append(config.build_row(event))
+        self._buffered_rows += 1
+        if self._buffered_rows < self._flush_rows:
+            return []
+        return [(k, self._registry[k[0]]) for k in self._buffers]
 
     def _partition_dir(self, config: _ModelConfig, key: _PartitionKey) -> Path:
         """Build the partition directory path for a buffer key.
@@ -364,6 +367,7 @@ class ParquetSink(Subscriber):
         rows = self._buffers.pop(key, None)
         if not rows:
             return
+        self._buffered_rows -= len(rows)
         pending = self._pending.get(key)
         if pending is not None:
             await pending
