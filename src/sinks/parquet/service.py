@@ -5,9 +5,10 @@ The sink takes an event bus and a list of msgspec event models — optionally as
 model from the type itself: polars schema, row builder, partition keys and
 output folder. It subscribes to the bus with a type filter derived from the
 same model list, buffers rows per ``(model, venue, bucket, asset)`` partition
-and flushes every non-empty partition once the sink-wide buffered row count
-reaches ``flush_rows``, with partials flushed on shutdown. The registry drop on
-unknown types stays as a safety net for unfiltered/replay/test queues.
+and releases them when the sink-wide buffered row count reaches ``flush_rows``,
+when a timer sweep finds their bucket closed, when a newer bucket for the same
+instrument arrives, or at shutdown. The registry drop on unknown types stays
+as a safety net for unfiltered/replay/test queues.
 
 A partition bucket is the event-stamp floor divided by ``bucket_s`` seconds
 (default 5 minutes) and rendered ``bucket=YYYY-MM-DDTHH-MM``, replacing the
@@ -203,9 +204,10 @@ class ParquetSink(Subscriber):
     The sink subscribes to the bus with an exact-type filter derived from its
     model registry and buffers derived rows per partition. When the sink-wide
     buffered row count reaches ``flush_rows`` every non-empty partition rotates
-    to ``part-{n:06d}.parquet``. Part numbers are seeded by scanning the
-    partition directory on first flush, so restarts never overwrite. Writes run
-    in a worker thread so the ws loop never blocks.
+    to ``part-{n:06d}.parquet``; a timer sweep and an instrument rollover also
+    flush partitions whose bucket has closed. Part numbers are seeded by
+    scanning the partition directory on first flush, so restarts never
+    overwrite. Writes run in a worker thread so the ws loop never blocks.
     """
 
     def __init__(
@@ -233,11 +235,13 @@ class ParquetSink(Subscriber):
                 the timer sweep.
 
         Raises:
-            ValueError: If ``bucket_s`` is not positive.
+            ValueError: If ``bucket_s`` or ``flush_interval_s`` is not positive.
         """
         super().__init__(bus)
         if bucket_s <= 0:
             raise ValueError(f"bucket_s must be positive, got {bucket_s}")
+        if flush_interval_s <= 0:
+            raise ValueError(f"flush_interval_s must be positive, got {flush_interval_s}")
         self._out_dir = out_dir
         self._flush_rows = flush_rows
         self._bucket_s = bucket_s
@@ -269,20 +273,57 @@ class ParquetSink(Subscriber):
         self._counters: dict[Path, int] = {}
 
     async def run(self) -> None:
-        """Drain the filtered bus queue into the registry routing until cancelled.
+        """Drain the filtered bus queue and sweep closed buckets until cancelled.
 
-        Flushes every non-empty partition once the sink-wide row budget is hit.
+        Two tasks run under one ``TaskGroup``: the drain buffers incoming events
+        and flushes on the sink-wide row cap or a bucket rollover for the same
+        instrument, while the timer sweep flushes every buffer whose bucket the
+        wall clock has already left. Cancelling the run task cancels both.
         """
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._drain(), name="parquet-drain")
+            group.create_task(self._sweep(), name="parquet-sweep")
+
+    async def _drain(self) -> None:
+        """Buffer queued events and flush the partitions routing requests."""
         while True:
             event = await self._queue.get()
             for key, config in self._route(event):
                 await self._flush(key, config)
 
+    async def _sweep(self) -> None:
+        """Flush every closed-bucket partition once per sweep interval.
+
+        A bucket is closed when the wall clock has advanced beyond it; those
+        buffers can never legitimately receive more rows, so they are written
+        whatever their size. Only current-bucket partitions stay resident.
+        """
+        while True:
+            await asyncio.sleep(self._flush_interval_s)
+            current = self._current_bucket()
+            closed = [key for key in self._buffers if key[2] < current]
+            if not closed:
+                continue
+            logger.debug("sweep closing {} bucket partitions before {}", len(closed), current)
+            for key in closed:
+                await self._flush(key, self._registry[key[0]])
+
+    def _current_bucket(self) -> str:
+        """Return the bucket label containing the current wall-clock instant.
+
+        Returns:
+            UTC bucket label ``%Y-%m-%dT%H-%M`` for the present moment; labels
+            are zero-padded, so lexical order is chronological.
+        """
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        return _bucket_label(now_ms, self._bucket_s)
+
     async def shutdown(self) -> None:
         """Flush all partial partitions and await pending writes; idempotent.
 
         Called after the run task is cancelled, so no new events arrive; the
-        buffers hold every row that had not yet been flushed by the row cap.
+        buffers hold every row that the row cap or a bucket sweep had not yet
+        flushed.
         """
         for key in list(self._buffers):
             config = self._registry[key[0]]
@@ -293,31 +334,39 @@ class ParquetSink(Subscriber):
         self._buffers.clear()
 
     def _route(self, event: object) -> list[tuple[_PartitionKey, _ModelConfig]]:
-        """Buffer one event's derived row and request flushes when the row cap is hit.
+        """Buffer one event's derived row and request flushes when needed.
+
+        A row stamped into a newer bucket makes every older buffered bucket for
+        the same ``(model, venue, asset)`` closed, so those are requested for
+        an immediate flush without waiting for the timer sweep.
 
         Args:
             event: A published event of any type.
 
         Returns:
-            Partitions to flush: every non-empty buffer once the sink-wide
-            buffered row count reaches ``flush_rows``, else an empty list. An
-            unregistered event type yields an empty list (safety net for
-            unfiltered/replay/test queues; the bus subscription is already
-            type-filtered).
+            Partitions to flush: older buckets of the same instrument after a
+            rollover, or every non-empty buffer once the sink-wide buffered row
+            count reaches ``flush_rows``. An unregistered event type yields an
+            empty list (safety net for unfiltered/replay/test queues; the bus
+            subscription is already type-filtered).
         """
         config = self._registry.get(type(event))
         if config is None or not isinstance(event, msgspec.Struct):
             return []
-        key: _PartitionKey = (
-            type(event),
-            _venue(event),
-            _bucket_label(_stamp_ms(event, config.names), self._bucket_s),
-            _asset_id(event, config.names),
-        )
+        model = type(event)
+        venue = _venue(event)
+        asset = _asset_id(event, config.names)
+        bucket = _bucket_label(_stamp_ms(event, config.names), self._bucket_s)
+        stale = [
+            key
+            for key in self._buffers
+            if key[0] is model and key[1] == venue and key[3] == asset and key[2] < bucket
+        ]
+        key: _PartitionKey = (model, venue, bucket, asset)
         self._buffers.setdefault(key, []).append(config.build_row(event))
         self._buffered_rows += 1
         if self._buffered_rows < self._flush_rows:
-            return []
+            return [(k, self._registry[k[0]]) for k in stale]
         return [(k, self._registry[k[0]]) for k in self._buffers]
 
     def _partition_dir(self, config: _ModelConfig, key: _PartitionKey) -> Path:
