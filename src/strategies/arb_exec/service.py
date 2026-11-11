@@ -98,6 +98,7 @@ from src.execution.client import ExecutionClient, ExecutionError, OrderResolvabl
 from src.execution.models import Direction, OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
+    PROVISIONAL_LEG_STATUSES,
     PositionKey,
     aggregate_exposure,
     apply_legs,
@@ -1199,15 +1200,17 @@ class ArbExecutionService(Publisher, Subscriber):
         impossible, unaffordable, rejected or short, the over-held side is sold
         instead.
 
-        Only a leg whose fill the venue confirmed is sold: an ``unknown`` leg is
-        held conservatively but never traded, because the service cannot prove
-        it owns the position. Each sell is one IOC limit at the live best bid,
-        floored at the leg's entry price minus ``risk.max_exit_slippage`` and
-        skipped when the venue's minimum notional cannot be met. There is at
-        most one exit submission per ``(venue, asset)`` per run and no retry; a
-        partial completion or sell reduces the residual and keeps the pair
-        latched. Confirmed repairs are applied to the ledger synchronously, so
-        the pair becomes tradable again only after the venue's fill makes it flat.
+        Only a leg whose holding is proven is sold: a confirmed fill, or a
+        ``pending``/``resting`` leg its venue's own position read reports as held.
+        An ``unknown`` leg is held conservatively but never traded, because the
+        service cannot prove it owns the position. Each sell is one IOC limit at
+        the live best bid, floored at the leg's entry price minus
+        ``risk.max_exit_slippage`` and skipped when the venue's minimum notional
+        cannot be met. There is at most one exit submission per ``(venue, asset)``
+        per run and no retry; a partial completion or sell reduces the residual
+        and keeps the pair latched. Confirmed repairs are applied to the ledger
+        synchronously, so the pair becomes tradable again only after the venue's
+        fill makes it flat.
 
         Args:
             trigger: The settled attempt that created the live exposure.
@@ -1406,7 +1409,7 @@ class ArbExecutionService(Publisher, Subscriber):
             if residual <= 0:
                 continue
             source = trigger_legs.get(leg.asset_id)
-            reason = self._exit_refusal(pair, leg, residual, source)
+            reason = await self._exit_refusal(pair, leg, residual, source)
             if reason is not None:
                 reasons.append(reason)
                 continue
@@ -1453,7 +1456,7 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         return exits
 
-    def _exit_refusal(
+    async def _exit_refusal(
         self,
         pair: ResolvedPair,
         leg: ResolvedLeg,
@@ -1463,8 +1466,13 @@ class ArbExecutionService(Publisher, Subscriber):
         """Return why one over-held leg must not be sold, or None when it may be.
 
         The checks are the structural mitigations around the run's riskiest
-        submission: only a confirmed fill is sold, only one exit is submitted per
-        instrument per run, and only a fresh book can price it.
+        submission: only a proven holding is sold, only one exit is submitted per
+        instrument per run, and only a fresh book can price it. A holding is
+        proven by the leg's own confirmed fill, or — for a leg the venue answered
+        ``pending`` or ``resting`` — by that venue's own position read showing a
+        nonzero quantity. That read is evidence, never accounting: zero or a
+        failed read proves nothing and leaves the pair latched exactly as an
+        unproven leg did before.
 
         Args:
             pair: The latched pair that owns the leg.
@@ -1475,7 +1483,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Returns:
             The refusal reason carried by the exposure report, or None.
         """
-        if source is None or source.status not in _FILLED_LEG_STATUSES:
+        if source is None or not await self._holding_proven(source):
             return (
                 f"{pair.id} {leg.venue} {leg.asset_id}: no confirmed fill,"
                 f" residual {residual} left latched"
@@ -1497,6 +1505,63 @@ class ArbExecutionService(Publisher, Subscriber):
                 f" residual {residual} left latched"
             )
         return None
+
+    async def _holding_proven(self, leg: ExecutionLegReport) -> bool:
+        """Report whether the venue itself proves this leg holds the instrument.
+
+        A confirmed fill is evidence enough. A leg the venue answered ``pending``
+        or ``resting`` is held conservatively at its whole request, so it may be
+        sold only when that venue's own open-position read reports a nonzero
+        quantity for the exact instrument. The read is account-wide per
+        ``(venue, asset)`` rather than per pair, so a nonzero figure proves *a*
+        holding — possibly a sibling pair's — and is used only to permit selling
+        the quantity the ledger already attributes to this pair. It is
+        one-directional: nonzero proves a holding, while zero only fails to prove
+        one — the endpoint applies a dust floor and drops archived markets — so a
+        zero or failed read leaves the pair latched. This is a repair-path read
+        only: it never rewrites the ledger, because local accounting stays
+        authoritative for ordinary fills and the read happens after the attempt
+        settled, on a pair already proven unmatched.
+
+        Args:
+            leg: The triggering attempt's leg report for the over-held leg.
+
+        Returns:
+            True when a confirmed fill or a nonzero venue holding vouches for the
+            position; False when nothing does.
+        """
+        if leg.status in _FILLED_LEG_STATUSES:
+            return True
+        if leg.status not in PROVISIONAL_LEG_STATUSES:
+            return False
+        client = None if self._clients is None else self._clients.get(leg.venue)
+        if client is None:
+            return False
+        try:
+            positions = await client.open_positions([leg.asset_id])
+        except Exception as exc:
+            logger.warning(
+                "reconcile {} {}: position read failed: {!r}; residual left latched",
+                leg.venue,
+                leg.asset_id,
+                exc,
+            )
+            return False
+        held = positions.get(leg.asset_id)
+        if held is None or held <= 0:
+            logger.info(
+                "reconcile {} {}: venue reports no holding; residual left latched",
+                leg.venue,
+                leg.asset_id,
+            )
+            return False
+        logger.info(
+            "reconcile {} {}: venue reports {} held against an unresolved leg; sellable",
+            leg.venue,
+            leg.asset_id,
+            held,
+        )
+        return True
 
     def _publish_exposure(self, report: ExposureReport) -> None:
         """Publish one exposure report on the bus and log its summary.
