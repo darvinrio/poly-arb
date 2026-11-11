@@ -19,7 +19,13 @@ from src.common.logs import setup_logging
 from src.common.models import Book
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
-from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
+from src.sinks.parquet.service import (
+    DATA_DIR,
+    DEFAULT_FLUSH_INTERVAL_S,
+    DEFAULT_FLUSH_ROWS,
+    DEFAULT_PARTITION_S,
+    ParquetSink,
+)
 from src.venues.hyperliquid.book import OutcomeBookService
 from src.venues.hyperliquid.feed import L2Feed
 from src.venues.hyperliquid.models import (
@@ -31,7 +37,10 @@ from src.venues.polymarket.book import ClobBookService
 from src.venues.polymarket.feed import ClobMarketFeed
 from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
 
-USAGE = "usage: uv run python -m script.ingest <config.toml> [--flush-rows N] [--dry-run]"
+USAGE = (
+    "usage: uv run python -m script.ingest <config.toml> [--flush-rows N]"
+    " [--bucket-s S] [--flush-interval-s S] [--dry-run]"
+)
 
 _ID_PREVIEW_CHARS: Final = 16
 """Logged id prefix length; full ids stay in the config, logs stay scannable."""
@@ -68,12 +77,19 @@ def _log_dry_run(resolved: ResolvedIngest) -> None:
     logger.info("dry-run ok: config valid, no connections made")
 
 
-def _wire(resolved: ResolvedIngest, flush_rows: int) -> list[Service]:
+def _wire(
+    resolved: ResolvedIngest,
+    flush_rows: int,
+    bucket_s: int = DEFAULT_PARTITION_S,
+    flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
+) -> list[Service]:
     """Compose the dual-venue ingest pipeline: one bus, one sink, four venue services.
 
     Args:
         resolved: Validated, deduped and normalized venue id lists.
         flush_rows: Rows per parquet partition before rotation.
+        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
+        flush_interval_s: Closed-bucket sweep cadence in seconds.
 
     Returns:
         Services in start order; ``run_all`` shuts them down in reverse.
@@ -91,6 +107,8 @@ def _wire(resolved: ResolvedIngest, flush_rows: int) -> list[Service]:
         ],
         out_dir=Path(DATA_DIR),
         flush_rows=flush_rows,
+        bucket_s=bucket_s,
+        flush_interval_s=flush_interval_s,
     )
     pm_book = ClobBookService(list(resolved.polymarket_assets), bus)
     pm_feed = ClobMarketFeed(resolved.polymarket_assets, bus)
@@ -118,6 +136,18 @@ def main(argv: list[str]) -> None:
         help=f"Rows per parquet partition before rotation (default {DEFAULT_FLUSH_ROWS})",
     )
     parser.add_argument(
+        "--bucket-s",
+        type=int,
+        default=DEFAULT_PARTITION_S,
+        help=f"Partition bucket width in seconds (default {DEFAULT_PARTITION_S})",
+    )
+    parser.add_argument(
+        "--flush-interval-s",
+        type=int,
+        default=DEFAULT_FLUSH_INTERVAL_S,
+        help=f"Closed-bucket sweep cadence in seconds (default {DEFAULT_FLUSH_INTERVAL_S})",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate the config, log the resolved ids and exit without connecting",
@@ -131,7 +161,7 @@ def main(argv: list[str]) -> None:
     if args.dry_run:
         _log_dry_run(resolved)
         return
-    services = _wire(resolved, args.flush_rows)
+    services = _wire(resolved, args.flush_rows, args.bucket_s, args.flush_interval_s)
     try:
         ensure_sigint()
         asyncio.run(run_all(services))

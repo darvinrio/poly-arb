@@ -71,7 +71,14 @@ from src.common.models import Book, Venue
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
 from src.execution.client import ExecutionClient, ExecutionError
-from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ModelSpec, ParquetSink
+from src.sinks.parquet.service import (
+    DATA_DIR,
+    DEFAULT_FLUSH_INTERVAL_S,
+    DEFAULT_FLUSH_ROWS,
+    DEFAULT_PARTITION_S,
+    ModelSpec,
+    ParquetSink,
+)
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
 from src.strategies.arb_exec.models import ExecutionReport, ExposureReport
@@ -110,6 +117,7 @@ an unconfigured environment from breaking ``--validate``.
 USAGE: Final[str] = (
     "uv run python -m script.arb_exec <config.toml>"
     " [--validate] [--dry-run] [--test-alert] [--arm [--pair ID]] [--flush-rows N]"
+    " [--bucket-s S] [--flush-interval-s S]"
 )
 
 _ID_PREVIEW_CHARS: Final[int] = 16
@@ -664,7 +672,13 @@ def _log_arm(
     )
 
 
-def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_rows: int) -> None:
+def _arm_run(
+    resolved: ResolvedArbExec,
+    pairs: Sequence[ResolvedPair],
+    flush_rows: int,
+    bucket_s: int = DEFAULT_PARTITION_S,
+    flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
+) -> None:
     """Validate every live precondition, then run the mainnet loop with real clients.
 
     Nothing is armed and no order is built until the pair selection, the
@@ -678,6 +692,8 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
         resolved: Validated arb-execution configuration.
         pairs: The eligible pairs, already filtered by ``--pair``.
         flush_rows: Rows per parquet partition before rotation.
+        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
+        flush_interval_s: Closed-bucket sweep cadence in seconds.
 
     Raises:
         SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
@@ -690,7 +706,18 @@ def _arm_run(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair], flush_row
         clients = _arm_clients(resolved, pairs)
         _log_arm(resolved, pairs, clients)
         ensure_sigint()
-        asyncio.run(run_all(_wire(resolved, flush_rows, pairs=pairs, clients=clients)))
+        asyncio.run(
+            run_all(
+                _wire(
+                    resolved,
+                    flush_rows,
+                    bucket_s=bucket_s,
+                    flush_interval_s=flush_interval_s,
+                    pairs=pairs,
+                    clients=clients,
+                )
+            )
+        )
     except (ArmError, BalanceSeedError, ExposureSeedError, ExposureNotFlatError) as exc:
         logger.error("--arm refused before any order: {}", exc)
         raise SystemExit(1) from None
@@ -821,6 +848,9 @@ def _self_test(
     resolved: ResolvedArbExec,
     flush_rows: int,
     out_dir: Path = DATA_DIR,
+    *,
+    bucket_s: int = DEFAULT_PARTITION_S,
+    flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
     pairs: Sequence[ResolvedPair] | None = None,
 ) -> None:
     """Publish one synthetic signal and its planned report, confirm both, then exit.
@@ -833,6 +863,8 @@ def _self_test(
         resolved: Validated config; supplies the execution limits and metadata.
         flush_rows: Rows per parquet partition before rotation.
         out_dir: Root directory for the two recorded parquet partitions.
+        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
+        flush_interval_s: Closed-bucket sweep cadence in seconds.
         pairs: The eligible pairs; the first one supplies the synthetic legs, so
             a ``--pair``-filtered self-test exercises that pair. ``None`` uses the
             first configured pair.
@@ -852,7 +884,14 @@ def _self_test(
     eligible = resolved.pairs if pairs is None else pairs
     signal = _synthetic_signal(eligible[0])
     services: list[Service] = [
-        ParquetSink(bus, PARQUET_MODELS, out_dir=out_dir, flush_rows=flush_rows),
+        ParquetSink(
+            bus,
+            PARQUET_MODELS,
+            out_dir=out_dir,
+            flush_rows=flush_rows,
+            bucket_s=bucket_s,
+            flush_interval_s=flush_interval_s,
+        ),
         telegram,
         _execution_service(bus, resolved, pairs=eligible),
     ]
@@ -882,6 +921,8 @@ def _wire(
     flush_rows: int,
     out_dir: Path = DATA_DIR,
     *,
+    bucket_s: int = DEFAULT_PARTITION_S,
+    flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
     pairs: Sequence[ResolvedPair] | None = None,
     clients: Mapping[Venue, ExecutionClient] | None = None,
 ) -> list[Service]:
@@ -900,6 +941,8 @@ def _wire(
             of them.
         flush_rows: Rows per parquet partition before rotation.
         out_dir: Root directory for recorded parquet partitions.
+        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
+        flush_interval_s: Closed-bucket sweep cadence in seconds.
         pairs: The pairs the detector and the execution service may act on;
             ``None`` uses every configured pair.
         clients: Armed venue clients for the execution service, or ``None`` for
@@ -909,7 +952,14 @@ def _wire(
         The services in start order; ``run_all`` shuts them down in reverse.
     """
     bus = EventBus()
-    sink = ParquetSink(bus, PARQUET_MODELS, out_dir=out_dir, flush_rows=flush_rows)
+    sink = ParquetSink(
+        bus,
+        PARQUET_MODELS,
+        out_dir=out_dir,
+        flush_rows=flush_rows,
+        bucket_s=bucket_s,
+        flush_interval_s=flush_interval_s,
+    )
     telegram = _telegram(bus)
     services: list[Service] = [sink]
     if telegram is not None:
@@ -954,6 +1004,18 @@ def main(argv: Sequence[str]) -> None:
         type=int,
         default=DEFAULT_FLUSH_ROWS,
         help=f"Rows per parquet partition before rotation (default {DEFAULT_FLUSH_ROWS})",
+    )
+    parser.add_argument(
+        "--bucket-s",
+        type=int,
+        default=DEFAULT_PARTITION_S,
+        help=f"Partition bucket width in seconds (default {DEFAULT_PARTITION_S})",
+    )
+    parser.add_argument(
+        "--flush-interval-s",
+        type=int,
+        default=DEFAULT_FLUSH_INTERVAL_S,
+        help=f"Closed-bucket sweep cadence in seconds (default {DEFAULT_FLUSH_INTERVAL_S})",
     )
     parser.add_argument(
         "--dry-run",
@@ -1002,16 +1064,28 @@ def main(argv: Sequence[str]) -> None:
         logger.error("{}", exc)
         raise SystemExit(1) from None
     if args.test_alert:
-        _self_test(resolved, args.flush_rows, pairs=pairs)
+        _self_test(
+            resolved,
+            args.flush_rows,
+            bucket_s=args.bucket_s,
+            flush_interval_s=args.flush_interval_s,
+            pairs=pairs,
+        )
         return
     if args.arm:
-        _arm_run(resolved, pairs, args.flush_rows)
+        _arm_run(resolved, pairs, args.flush_rows, args.bucket_s, args.flush_interval_s)
         return
     logger.info(
         "observation mode{}: feeds, detection, parquet and telegram run; no venue execution client",
         " (--dry-run)" if args.dry_run else "",
     )
-    services = _wire(resolved, args.flush_rows, pairs=pairs)
+    services = _wire(
+        resolved,
+        args.flush_rows,
+        bucket_s=args.bucket_s,
+        flush_interval_s=args.flush_interval_s,
+        pairs=pairs,
+    )
     try:
         ensure_sigint()
         asyncio.run(run_all(services))

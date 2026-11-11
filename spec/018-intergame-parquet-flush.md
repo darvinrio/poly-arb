@@ -61,8 +61,12 @@ Root cause chain:
   → epoch bucket.
 - `ParquetSink.__init__` gains `bucket_s: int = DEFAULT_PARTITION_S`.
 - Directory becomes `{out}/{folder}/[venue={v}/]bucket={label}/asset_id={a}`.
-- Existing `hour=` directories stay on disk; `pl.scan_parquet(..., hive_partitioning=True)` reads
-  both layouts and analytics never selects the time folder, so no migration is required.
+- Existing `hour=` directories stay on disk and are still read, but **not by one scan**: polars
+  1.44.1 rejects a single `pl.scan_parquet(..., hive_partitioning=True)` whose matched paths mix the
+  `hour` and `bucket` key names (`SchemaFieldNotFoundError`, and an explicit `hive_schema` does not
+  help). Analytics therefore scans each time key separately and joins them with
+  `pl.concat(..., how="diagonal_relaxed")`; it never selects the time folder, so no migration is
+  required.
 - Late/out-of-order events with an old exchange stamp re-open that bucket's directory as a new
   `part-NNNNNN.parquet`; nothing is lost.
 
@@ -137,6 +141,7 @@ however small.
 | `src/sinks/parquet/service.py` | bucket label + `bucket=` path; `bucket_s`/`flush_interval_s` constructor params; `_buffered_rows` cap; `TaskGroup` timer sweep; event-driven bucket rollover; write semaphore |
 | `script/arb_exec/__main__.py` | pass `bucket_s`/`flush_interval_s`; add `--bucket-s`, `--flush-interval-s`; `--flush-rows` help text → sink-wide budget, default 10 000 |
 | `script/ingest/__main__.py` | same two new flags; `--flush-rows` help text corrected |
+| `analytics/__main__.py` | `_scan_layouts` scans `hour=` and `bucket=` separately and diagonal-concats them, because one hive scan rejects mixed time keys |
 
 ## TODO
 

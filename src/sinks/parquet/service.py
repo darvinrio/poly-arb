@@ -4,10 +4,15 @@ The sink takes an event bus and a list of msgspec event models — optionally as
 ``(Model, "label")`` pairs for the output folder — and derives everything per
 model from the type itself: polars schema, row builder, partition keys and
 output folder. It subscribes to the bus with a type filter derived from the
-same model list, buffers rows per ``(model, venue, hour, asset)`` partition and
-each partition flushes to parquet at ``flush_rows`` rows, with partials flushed
-on shutdown. The registry drop on unknown types stays as a safety net for
-unfiltered/replay/test queues.
+same model list, buffers rows per ``(model, venue, bucket, asset)`` partition
+and each partition flushes to parquet at ``flush_rows`` rows, with partials
+flushed on shutdown. The registry drop on unknown types stays as a safety net
+for unfiltered/replay/test queues.
+
+A partition bucket is the event-stamp floor divided by ``bucket_s`` seconds
+(default 5 minutes) and rendered ``bucket=YYYY-MM-DDTHH-MM``, replacing the
+former ``hour=`` folders. Old data stays readable because readers scan each
+time key separately — one hive scan rejects mixed ``hour``/``bucket`` keys.
 """
 
 import asyncio
@@ -30,27 +35,33 @@ DATA_DIR: Path = Path("data")
 DEFAULT_FLUSH_ROWS: int = 100_000
 """Rows buffered per partition before rotation."""
 
+DEFAULT_PARTITION_S: int = 300
+"""Partition bucket width in seconds (5 minutes)."""
+
+DEFAULT_FLUSH_INTERVAL_S: int = 300
+"""Closed-bucket sweep cadence in seconds; consumed by the timer sweep."""
+
 _ASSET_FIELDS: tuple[str, ...] = ("asset_id", "coin")
 """Model field names consulted in order for the partition asset key."""
 
-_HOUR_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp", "detected_ts_ms")
-"""Model field names consulted in order for the partition hour; string ms or int ms.
+_STAMP_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp", "detected_ts_ms")
+"""Model field names consulted in order for the partition bucket; string ms or int ms.
 
 ``detected_ts_ms`` covers signal-style events whose only stamp is the local
-detection time (e.g. ``ArbSignal``), which otherwise sit in the epoch-hour bucket.
+detection time (e.g. ``ArbSignal``), which otherwise sit in the epoch bucket.
 """
 
 _RECEIVED_FIELD: str = "received_ts_ms"
-"""Transport arrival stamp used as the hour fallback when the feed stamp is missing or 0."""
+"""Transport arrival stamp used as the bucket fallback when the feed stamp is missing or 0."""
 
-_EPOCH_HOUR: str = "1970-01-01T00"
-"""Hour label for events with no usable timestamp at all."""
+_EPOCH_BUCKET: str = "1970-01-01T00-00"
+"""Bucket label for events with no usable timestamp at all."""
 
 type ModelSpec = type[msgspec.Struct] | tuple[type[msgspec.Struct], str]
 """A model as plain ``Model`` or ``(Model, "label")`` for the output folder."""
 
 type _PartitionKey = tuple[type[msgspec.Struct], str | None, str, str]
-"""Buffer key: (model type, venue or None, UTC hour label, partition asset id)."""
+"""Buffer key: (model type, venue or None, UTC bucket label, partition asset id)."""
 
 
 class _ModelConfig(msgspec.Struct, frozen=True):
@@ -81,19 +92,22 @@ def _default_folder(model: type[msgspec.Struct]) -> str:
     return _SNAKE_CASE.sub("_", model.__name__).lower()
 
 
-def _hour_label(ms: int) -> str:
-    """UTC floor-hour label for epoch milliseconds.
+def _bucket_label(ms: int, bucket_s: int) -> str:
+    """UTC floor-bucket label for epoch milliseconds.
 
     Args:
         ms: Epoch milliseconds from the exchange or transport stamp.
+        bucket_s: Bucket width in seconds; the stamp is floored to this width.
 
     Returns:
-        Hour label ``%Y-%m-%dT%H``, or the epoch hour when the value is out of range.
+        Minute-resolution bucket label ``%Y-%m-%dT%H-%M``, or the epoch bucket
+        when the value is out of range.
     """
     try:
-        return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H")
+        start_ms = (ms // (bucket_s * 1000)) * (bucket_s * 1000)
+        return datetime.fromtimestamp(start_ms / 1000, UTC).strftime("%Y-%m-%dT%H-%M")
     except (OSError, OverflowError, ValueError):
-        return _EPOCH_HOUR
+        return _EPOCH_BUCKET
 
 
 def _parse_ms(raw: str) -> int:
@@ -112,18 +126,18 @@ def _parse_ms(raw: str) -> int:
         return 0
 
 
-def _hour_ms(event: msgspec.Struct, names: frozenset[str]) -> int:
-    """Extract the partition hour in epoch milliseconds from an event.
+def _stamp_ms(event: msgspec.Struct, names: frozenset[str]) -> int:
+    """Extract the partition stamp in epoch milliseconds from an event.
 
     Args:
         event: Event instance whose fields carry the exchange timestamp.
         names: Field names present on the event model.
 
     Returns:
-        Epoch milliseconds from the first present hour field, falling back to
+        Epoch milliseconds from the first present stamp field, falling back to
         the transport ``received_ts_ms`` stamp, or 0 when nothing parses.
     """
-    for name in _HOUR_FIELDS:
+    for name in _STAMP_FIELDS:
         if name not in names:
             continue
         raw = getattr(event, name)
@@ -184,7 +198,7 @@ def _write_parquet(
 
 
 class ParquetSink(Subscriber):
-    """Buffers stamped events per (model, venue, hour, asset) partition and flushes each to parquet.
+    """Buffers stamped events per (model, venue, bucket, asset) partition and flushes each to disk.
 
     The sink subscribes to the bus with an exact-type filter derived from its
     model registry, buffers derived rows per partition and rotates each partition
@@ -199,6 +213,8 @@ class ParquetSink(Subscriber):
         models: Sequence[ModelSpec],
         out_dir: Path = DATA_DIR,
         flush_rows: int = DEFAULT_FLUSH_ROWS,
+        bucket_s: int = DEFAULT_PARTITION_S,
+        flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
     ) -> None:
         """Derive per-model state and subscribe to the bus, filtered to the models.
 
@@ -209,10 +225,21 @@ class ParquetSink(Subscriber):
                 the label defaults to the snake-cased class name.
             out_dir: Root directory for recorded partitions.
             flush_rows: Rows buffered per partition before rotation.
+            bucket_s: Partition bucket width in seconds; the event stamp is
+                floored to this width for the ``bucket=`` folder.
+            flush_interval_s: Closed-bucket sweep cadence in seconds; stored for
+                the timer sweep.
+
+        Raises:
+            ValueError: If ``bucket_s`` is not positive.
         """
         super().__init__(bus)
+        if bucket_s <= 0:
+            raise ValueError(f"bucket_s must be positive, got {bucket_s}")
         self._out_dir = out_dir
         self._flush_rows = flush_rows
+        self._bucket_s = bucket_s
+        self._flush_interval_s = flush_interval_s
         self._registry: dict[type, _ModelConfig] = {}
         model_types: set[type[msgspec.Struct]] = set()
         for spec in models:
@@ -281,7 +308,7 @@ class ParquetSink(Subscriber):
         key: _PartitionKey = (
             type(event),
             _venue(event),
-            _hour_label(_hour_ms(event, config.names)),
+            _bucket_label(_stamp_ms(event, config.names), self._bucket_s),
             _asset_id(event, config.names),
         )
         rows = self._buffers.setdefault(key, [])
@@ -295,16 +322,16 @@ class ParquetSink(Subscriber):
 
         Args:
             config: Derived state of the model being flushed.
-            key: Buffer key carrying venue, hour and asset.
+            key: Buffer key carrying venue, bucket and asset.
 
         Returns:
-            Directory ``{out}/{folder}/[venue={v}/]hour={h}/asset_id={a}``.
+            Directory ``{out}/{folder}/[venue={v}/]bucket={b}/asset_id={a}``.
         """
-        _, venue, hour, asset = key
+        _, venue, bucket, asset = key
         path = self._out_dir / config.folder
         if venue is not None:
             path /= f"venue={venue}"
-        return path / f"hour={hour}" / f"asset_id={asset}"
+        return path / f"bucket={bucket}" / f"asset_id={asset}"
 
     def _next_part(self, dir_path: Path) -> int:
         """Return the next part number for a partition directory, seeded by existing files.
