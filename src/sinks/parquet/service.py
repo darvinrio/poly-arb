@@ -42,6 +42,14 @@ DEFAULT_PARTITION_S: int = 300
 DEFAULT_FLUSH_INTERVAL_S: int = 300
 """Closed-bucket sweep cadence in seconds; consumed by the timer sweep."""
 
+_MAX_CONCURRENT_WRITES: int = 4
+"""Maximum parquet conversions and writes in flight at once.
+
+A cap-triggered flush-all can request a write per partition; bounding them keeps
+the peak memory of the frame conversions (which double each partition's
+buffered rows) to a small multiple instead of a simultaneous spike.
+"""
+
 _ASSET_FIELDS: tuple[str, ...] = ("asset_id", "coin")
 """Model field names consulted in order for the partition asset key."""
 
@@ -271,6 +279,7 @@ class ParquetSink(Subscriber):
         self._buffered_rows: int = 0
         self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
         self._counters: dict[Path, int] = {}
+        self._write_sem = asyncio.Semaphore(_MAX_CONCURRENT_WRITES)
 
     async def run(self) -> None:
         """Drain the filtered bus queue and sweep closed buckets until cancelled.
@@ -409,6 +418,10 @@ class ParquetSink(Subscriber):
     async def _flush(self, key: _PartitionKey, config: _ModelConfig) -> None:
         """Rotate one partition's buffer to a new parquet file in a worker thread.
 
+        The write task acquires the shared write semaphore before converting the
+        buffered rows to a frame, so a cap-triggered flush-all keeps at most
+        ``_MAX_CONCURRENT_WRITES`` conversions resident at once.
+
         Args:
             key: Buffer key identifying the partition.
             config: Derived state of the model being flushed.
@@ -423,7 +436,20 @@ class ParquetSink(Subscriber):
         dir_path = self._partition_dir(config, key)
         path = dir_path / f"part-{self._next_part(dir_path):06d}.parquet"
         self._pending[key] = asyncio.create_task(
-            asyncio.to_thread(_write_parquet, rows, config.schema, path),
+            self._write(rows, config.schema, path),
             name=f"parquet-write:{path}",
         )
+
+    async def _write(
+        self, rows: list[dict[str, object]], schema: dict[str, pl.DataType], path: Path
+    ) -> None:
+        """Convert and write one batch under the bounded write semaphore.
+
+        Args:
+            rows: Buffered column dicts for the partition.
+            schema: Polars schema for the frame.
+            path: Destination parquet path.
+        """
+        async with self._write_sem:
+            await asyncio.to_thread(_write_parquet, rows, schema, path)
         logger.info("flushed {} rows to {}", len(rows), path)
