@@ -41,7 +41,11 @@ fill numbers. A one-leg fill, a short fill or an unresolved submission leaves a
 pair with an unmatched residual; the ledger values it at the leg's average
 entry price, latches the pair, and reports it as an ``ExposureReport`` so the
 exposure reaches Telegram and parquet as well as the log. A pair's latch clears
-only when its residual reaches zero, never on a timer. Aggregate exposure is
+only when its residual reaches zero, never on a timer. A residual valued at no
+more than ``risk.max_unmatched_dust_usdc`` is the exception: two venue grids that
+never meet leave no quantity worth trading, so such a pair is written off in one
+log line, unlatched and reported flat, and the dust itself stays at the venue.
+Aggregate exposure is
 deduplicated per ``(venue, asset)`` and, once it crosses
 ``risk.max_unmatched_usdc``, trips a run-wide breaker that refuses every armed
 attempt until a restart whose arm read finds every venue flat.
@@ -1009,7 +1013,7 @@ class ArbExecutionService(Publisher, Subscriber):
         if pair_id in self._repairing:
             return f"pair {pair_id} repair pass in flight"
         pair = self._pairs.get(pair_id)
-        if pair is None or pair_is_flat(pair, self._held):
+        if pair is None or self._pair_is_flat(pair):
             return None
         return self._pair_latch_reason(pair)
 
@@ -1565,6 +1569,13 @@ class ArbExecutionService(Publisher, Subscriber):
         remaining rungs are spent, so it is resolved but never traded again until
         it is flat.
 
+        A residual that no venue grid can trade is not chased. When the pair is
+        not exactly flat but its residual is worth no more than
+        ``risk.max_unmatched_dust_usdc``, no completion or unwind is built for
+        it, one log line names what is being written off and it is published as
+        ``completed``/``flat`` with the real ``exposure_after``, exactly like an
+        exactly-flat pass. The dust itself is left at the venue.
+
         Args:
             trigger: The settled attempt that created the live exposure, or the
                 resolved copy stored by the previous pass.
@@ -1600,19 +1611,20 @@ class ArbExecutionService(Publisher, Subscriber):
                 apply_legs(self._held, self._cost_basis, pair.id, legs)
                 if refusal is not None:
                     reasons.append(refusal)
-                elif not pair_is_flat(pair, self._held):
+                elif not self._pair_is_flat(pair):
                     reasons.append(
                         f"pair {pair.id} completion left residual"
                         f" {pair_exposure(pair, self._held, self._cost_basis)} USDC latched"
                     )
         exits: list[ExecutionLegReport] = []
-        if not pair_is_flat(pair, self._held):
+        if not self._pair_is_flat(pair):
             exits = await self._unwind(pair, trigger_legs, reasons, proven)
             repairs.extend(exits)
             apply_legs(self._held, self._cost_basis, pair.id, exits)
         after = pair_exposure(pair, self._held, self._cost_basis)
         self._pair_exposure[pair.id] = after
-        flat = pair_is_flat(pair, self._held)
+        dust = self._dust_write_off(pair, after)
+        flat = dust is not None or pair_is_flat(pair, self._held)
         if not flat and not reasons:
             reasons.append(f"residual {after} USDC left latched")
         if not flat:
@@ -1651,6 +1663,8 @@ class ArbExecutionService(Publisher, Subscriber):
         if flat or exhausted:
             self._repair_attempts.pop(pair.id, None)
             if flat:
+                if dust is not None:
+                    self._log_dust_write_off(pair, dust)
                 self._watching.discard(pair.id)
                 self._latched_trigger.pop(pair.id, None)
                 self._drop_provisional(pair.id)
@@ -1676,10 +1690,11 @@ class ArbExecutionService(Publisher, Subscriber):
         swap a repair pass uses. Nothing else happens: no completion candidates,
         no unwind, no cash movement, so a watched pair cannot trade.
 
-        Leaving is the only report. Resolution that makes the pair flat publishes
-        one ``completed`` report with no legs, which is the same shape a phantom
-        that never filled produces on a normal flat pass; while the pair stays
-        latched, a tick publishes nothing. The pair keeps the latch
+        Leaving is the only report. Resolution that leaves the pair exactly flat,
+        or with a residual the dust tolerance accepts, publishes one
+        ``completed`` report with no legs — the same shape a phantom that never
+        filled produces on a normal flat pass — and a dust residual also gets its
+        one write-off log line. The pair keeps the latch
         :meth:`_blocked_reason` reads, so a market that moves back inside the edge
         is still refused until the venue answers.
 
@@ -1698,13 +1713,16 @@ class ArbExecutionService(Publisher, Subscriber):
         self._consume_provisional(pair.id, resolved.legs)
         after = pair_exposure(pair, self._held, self._cost_basis)
         self._pair_exposure[pair.id] = after
-        if not pair_is_flat(pair, self._held):
+        dust = self._dust_write_off(pair, after)
+        if dust is None and not pair_is_flat(pair, self._held):
             message = "watch pair {}: still {} USDC latched after resolution"
             if changed:
                 logger.info(message, pair.id, after)
             else:
                 logger.debug(message, pair.id, after)
             return
+        if dust is not None:
+            self._log_dust_write_off(pair, dust)
         self._watching.discard(pair.id)
         self._repair_attempts.pop(pair.id, None)
         self._latched_trigger.pop(pair.id, None)
@@ -1786,6 +1804,68 @@ class ArbExecutionService(Publisher, Subscriber):
                 tick_size = None if market is None else market.tick_size
             steps.append(size_step(leg.venue, tick_size))
         return coarsest_step(steps)
+
+    def _pair_is_flat(self, pair: ResolvedPair) -> bool:
+        """Report whether a pair is flat, exactly or within the dust tolerance.
+
+        This is the tradability test: a pair holding a residual worth no more
+        than ``risk.max_unmatched_dust_usdc`` no longer blocks its own next
+        signal, because no venue grid can trade the remainder away.
+
+        Args:
+            pair: The pair whose flatness is being judged.
+
+        Returns:
+            True when the residual is zero, or valued at entry prices at or
+            below the configured dust tolerance.
+        """
+        return pair_is_flat(pair, self._held, self._cost_basis, self._risk.max_unmatched_dust_usdc)
+
+    def _dust_write_off(self, pair: ResolvedPair, exposure: Decimal) -> Decimal | None:
+        """Return the residual a dust write-off accepts, if this pass is one.
+
+        Only a pair that is *not* exactly flat but is flat within the tolerance
+        is written off; an exactly flat pair needs no line and a larger residual
+        stays latched for repair. The value returned is the same valued residual
+        the report publishes, so the log line and the dataset agree.
+
+        Args:
+            pair: The pair whose residual is being judged.
+            exposure: The pair's residual valued at entry prices, in USDC.
+
+        Returns:
+            The value to write off, or None when the residual is exact zero or
+            above the configured tolerance.
+        """
+        if exposure <= 0 or exposure > self._risk.max_unmatched_dust_usdc:
+            return None
+        if pair_is_flat(pair, self._held) or not self._pair_is_flat(pair):
+            return None
+        return exposure
+
+    def _log_dust_write_off(self, pair: ResolvedPair, value: Decimal) -> None:
+        """Log the one residual a dust-flat pass writes off and leaves at the venue.
+
+        The line names the pair, the venue and asset that carry the residual, the
+        value written off and the tolerance that admitted it, so an operator can
+        see exactly what was abandoned without reading the ledger.
+
+        Args:
+            pair: The pair declared flat within tolerance.
+            value: The pair's valued residual in USDC, now written off.
+        """
+        owner = exposure_owner(pair, self._held, self._cost_basis)
+        venue, asset, exposure = owner if owner is not None else (None, None, value)
+        logger.warning(
+            "pair {} flat within dust tolerance {} USDC: writing off {} USDC on {} {}"
+            " (pair residual {} USDC); the residual is left at the venue",
+            pair.id,
+            self._risk.max_unmatched_dust_usdc,
+            exposure,
+            venue,
+            asset,
+            value,
+        )
 
     def _completion_candidates(
         self,

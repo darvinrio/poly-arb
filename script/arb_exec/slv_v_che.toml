@@ -20,9 +20,11 @@ balance_refresh_ms = "60000"
 
 # Exposure safety. A pair holding unmatched inventory latches until an
 # exit leaves the venue flat; the run halts when aggregate unmatched
-# notional reaches max_unmatched_usdc.
+# notional reaches max_unmatched_usdc. A residual too small for any
+# venue size grid is written off as dust instead of being traded.
 [risk]
 max_unmatched_usdc = "20"   # aggregate unmatched-exposure breaker
+max_unmatched_dust_usdc = "0.10"   # residual a pair may write off as dust and leave at the venue
 exit_mode = "complete_else_unwind"  # complete the missing leg first, else unwind
 max_exit_slippage = "0.05"   # bid may sit this far below the entry price
 exit_book_max_age_ms = "1000"   # older book means no exit is priced

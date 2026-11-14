@@ -49,6 +49,9 @@ DEFAULT_BALANCE_REFRESH_MS: Final[str] = "60000"
 DEFAULT_MAX_UNMATCHED_USDC: Final[str] = "20"
 """Default aggregate unmatched-exposure breaker threshold in USDC."""
 
+DEFAULT_MAX_UNMATCHED_DUST_USDC: Final[str] = "0.10"
+"""Default valued residual per pair a run writes off as dust instead of repairing."""
+
 DEFAULT_EXIT_MODE: Final[str] = "complete_else_unwind"
 """Default repair mode: complete the missing leg first, else sell the over-held one."""
 
@@ -109,6 +112,7 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Strict fields from the optional ``[risk]`` section."""
 
     max_unmatched_usdc: str = DEFAULT_MAX_UNMATCHED_USDC
+    max_unmatched_dust_usdc: str = DEFAULT_MAX_UNMATCHED_DUST_USDC
     exit_mode: str = DEFAULT_EXIT_MODE
     max_exit_slippage: str = DEFAULT_MAX_EXIT_SLIPPAGE
     exit_book_max_age_ms: str = DEFAULT_EXIT_BOOK_MAX_AGE_MS
@@ -189,6 +193,7 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     """
 
     max_unmatched_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_USDC)
+    max_unmatched_dust_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_DUST_USDC)
     exit_mode: ExitMode = DEFAULT_EXIT_MODE
     max_exit_slippage: Decimal = Decimal(DEFAULT_MAX_EXIT_SLIPPAGE)
     exit_book_max_age_ms: int = int(DEFAULT_EXIT_BOOK_MAX_AGE_MS)
@@ -680,12 +685,14 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         The resolved exposure-safety limits.
 
     Raises:
-        ConfigError: If the breaker threshold is not strictly positive, the exit
-            mode is unknown, the slippage is negative, the book age limit, the
-            resolve cadence or the unresolved grace is not a positive integer,
-            or the repair ladder is empty or not non-decreasing.
+        ConfigError: If the breaker threshold is not strictly positive, the dust
+            tolerance is negative, the exit mode is unknown, the slippage is
+            negative, the book age limit, the resolve cadence or the unresolved
+            grace is not a positive integer, or the repair ladder is empty or
+            not non-decreasing.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
+    dust = _parse_non_negative(config.max_unmatched_dust_usdc, "risk.max_unmatched_dust_usdc")
     if config.exit_mode not in ("complete_else_unwind", "unwind"):
         raise ConfigError(
             f"risk.exit_mode must be 'complete_else_unwind' or 'unwind': {config.exit_mode!r}"
@@ -720,6 +727,7 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         raise ConfigError(f"risk.cancel_stuck_fak must be a bool: {config.cancel_stuck_fak!r}")
     return ResolvedRisk(
         max_unmatched_usdc=threshold,
+        max_unmatched_dust_usdc=dust,
         exit_mode=exit_mode,
         max_exit_slippage=slippage,
         exit_book_max_age_ms=age,
