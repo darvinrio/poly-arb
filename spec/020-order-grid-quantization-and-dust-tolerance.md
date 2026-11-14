@@ -304,3 +304,13 @@ accounting correction found in the same investigation.
   Verified against Polymarket `/v2/trades`, `/v2/positions` and Hyperliquid
   `userFills` before writing; the fee gap, the dust floor and reduce-only are
   recorded as adjacent work rather than folded in.
+- 2026-11-15 — Task 5 detail. The order-status read reports only the *limit*
+  price and the matched size, so the client keeps each submitted order's signed
+  amounts by order id (bounded, oldest dropped first) and prices a resolution from
+  that record; without it the resolved fill is reported with no average price and
+  the caller's own notional stands in as the bound. `parse_order_response` reads
+  the reply's amounts only for the filled size. `src/execution/grid.py` gains
+  `price_decimals`, the one reader of the signing table's price scale, so a fill's
+  `avg_price` is published at the market's own precision; every other published
+  report Decimal is quantized to the sink's 6 decimals at `_publish` /
+  `_publish_exposure`, leaving the ledger's internal precision untouched.

@@ -18,8 +18,10 @@ rounds to the nearest step with halves going down, so an over-held pair is not
 over-hedged by a whole contract, and a sell floors to the step, so an exit can
 never oversell into a short. Both return zero for a quantity below one step,
 which is the caller's signal to build no order at all and treat the remainder as
-dust. Every function here is pure: it raises :class:`GridError` for a quantity or
-a market it cannot place, and leaves the decision to the caller.
+dust. :func:`price_decimals` answers the other grid a report needs: the scale a
+venue quotes prices at, so a fill's average price is published at the market's
+own precision. Every function here is pure: it raises :class:`GridError` for a
+quantity or a market it cannot place, and leaves the decision to the caller.
 """
 
 from collections.abc import Sequence
@@ -72,6 +74,38 @@ def size_step(venue: Venue, tick_size: Decimal | None = None) -> Decimal:
     except ExecutionError as exc:
         raise GridError(str(exc)) from exc
     return Decimal(1).scaleb(-config.size)
+
+
+def price_decimals(venue: Venue, tick_size: Decimal | None = None) -> int | None:
+    """Return the decimals one venue quotes a market's prices at.
+
+    A Polymarket price is a multiple of the market's tick, so its scale is the
+    tick's own: two decimals at a ``0.01`` tick. Hyperliquid prices are five
+    significant figures rather than a fixed decimal scale, so the venue's own
+    reported average price is left exactly as it gave it.
+
+    Args:
+        venue: The instrument's venue.
+        tick_size: The market's minimum tick size, required for Polymarket and
+            ignored for Hyperliquid.
+
+    Returns:
+        The price decimals for Polymarket, or None when the venue has no fixed
+        decimal scale.
+
+    Raises:
+        GridError: If a Polymarket leg has no tick size, or its tick size is
+            unsupported and no price scale can be derived.
+    """
+    if venue == "hyperliquid":
+        return None
+    if tick_size is None:
+        raise GridError("no polymarket tick size: the leg's price scale is unknown")
+    try:
+        config = resolve_rounding_config(tick_size)
+    except ExecutionError as exc:
+        raise GridError(str(exc)) from exc
+    return config.price
 
 
 def coarsest_step(steps: Sequence[Decimal]) -> Decimal:

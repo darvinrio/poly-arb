@@ -131,7 +131,14 @@ from src.execution.client import (
     ExecutionRejection,
     OrderResolvable,
 )
-from src.execution.grid import GridError, coarsest_step, quantize_buy, quantize_sell, size_step
+from src.execution.grid import (
+    GridError,
+    coarsest_step,
+    price_decimals,
+    quantize_buy,
+    quantize_sell,
+    size_step,
+)
 from src.execution.models import Direction, OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
@@ -176,6 +183,9 @@ _FILLED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"filled"
 
 _UNRESOLVED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"resting", "pending"})
 """Leg statuses a venue may still resolve later; an IOC/FAK order should not reach them."""
+
+_REPORT_QUANTUM: Final[Decimal] = Decimal("0.000001")
+"""Report precision: the parquet sink's six-decimal scale, applied before publishing."""
 
 _TERMINAL_RESOLVE_STATUSES: Final[frozenset[str]] = frozenset({"filled", "error"})
 """Order-status read answers that end resolution polling for one leg."""
@@ -236,6 +246,23 @@ def _text(value: Decimal | str | None) -> str:
         The value's text, or a dash when it is unknown.
     """
     return _UNKNOWN if value is None else str(value)
+
+
+def _report_value(value: Decimal | None) -> Decimal | None:
+    """Quantize one report value to the sink's scale.
+
+    The parquet sink stores every Decimal at six places, so publishing a longer
+    quotient means Telegram and the dataset describe the same fill with
+    different numbers. Quantizing at the publication boundary makes both agree,
+    without touching the ledger's internal precision.
+
+    Args:
+        value: A report's Decimal field, or None when it is unknown.
+
+    Returns:
+        The value quantized to the sink's six decimals, or None.
+    """
+    return None if value is None else value.quantize(_REPORT_QUANTUM)
 
 
 def _oid_text(oid: int | str | None) -> str | None:
@@ -963,7 +990,8 @@ class ArbExecutionService(Publisher, Subscriber):
             The reason carried by every halted or skipped attempt.
         """
         return (
-            f"circuit breaker: unmatched exposure {total} >= {self._risk.max_unmatched_usdc}"
+            f"circuit breaker: unmatched exposure {_report_value(total)}"
+            f" >= {self._risk.max_unmatched_usdc}"
             " USDC across pairs: trading halted until the venues confirm flat"
         )
 
@@ -980,13 +1008,13 @@ class ArbExecutionService(Publisher, Subscriber):
         owner = exposure_owner(pair, self._held, self._cost_basis)
         if owner is None:
             return (
-                f"pair {pair.id} holds unmatched exposure {exposure} USDC:"
+                f"pair {pair.id} holds unmatched exposure {_report_value(exposure)} USDC:"
                 " attempt skipped until the pair is flat"
             )
         venue, asset, _ = owner
         return (
-            f"pair {pair.id} holds unmatched exposure {exposure} USDC on {venue} {asset}:"
-            " attempt skipped until the pair is flat"
+            f"pair {pair.id} holds unmatched exposure {_report_value(exposure)}"
+            f" USDC on {venue} {asset}: attempt skipped until the pair is flat"
         )
 
     def _blocked_reason(self, pair_id: int) -> str | None:
@@ -1094,7 +1122,7 @@ class ArbExecutionService(Publisher, Subscriber):
             result.status,
             status,
             _text(result.filled_size),
-            _text(result.avg_price),
+            _text(_report_value(result.avg_price)),
         )
         return structs.replace(
             leg,
@@ -1614,7 +1642,8 @@ class ArbExecutionService(Publisher, Subscriber):
                 elif not self._pair_is_flat(pair):
                     reasons.append(
                         f"pair {pair.id} completion left residual"
-                        f" {pair_exposure(pair, self._held, self._cost_basis)} USDC latched"
+                        f" {_report_value(pair_exposure(pair, self._held, self._cost_basis))}"
+                        " USDC latched"
                     )
         exits: list[ExecutionLegReport] = []
         if not self._pair_is_flat(pair):
@@ -1626,7 +1655,7 @@ class ArbExecutionService(Publisher, Subscriber):
         dust = self._dust_write_off(pair, after)
         flat = dust is not None or pair_is_flat(pair, self._held)
         if not flat and not reasons:
-            reasons.append(f"residual {after} USDC left latched")
+            reasons.append(f"residual {_report_value(after)} USDC left latched")
         if not flat:
             repairs.extend(self._cancel_witnesses(trigger))
         exhausted = not flat and attempt >= total
@@ -1674,7 +1703,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     "pair {} exhausted its ladder while still {} USDC latched; watching"
                     " its order ids without trading",
                     pair.id,
-                    after,
+                    _report_value(after),
                 )
 
     async def _watch(self, trigger: ExecutionReport) -> None:
@@ -1716,10 +1745,11 @@ class ArbExecutionService(Publisher, Subscriber):
         dust = self._dust_write_off(pair, after)
         if dust is None and not pair_is_flat(pair, self._held):
             message = "watch pair {}: still {} USDC latched after resolution"
+            latched = _report_value(after)
             if changed:
-                logger.info(message, pair.id, after)
+                logger.info(message, pair.id, latched)
             else:
-                logger.debug(message, pair.id, after)
+                logger.debug(message, pair.id, latched)
             return
         if dust is not None:
             self._log_dust_write_off(pair, dust)
@@ -1861,10 +1891,10 @@ class ArbExecutionService(Publisher, Subscriber):
             " (pair residual {} USDC); the residual is left at the venue",
             pair.id,
             self._risk.max_unmatched_dust_usdc,
-            exposure,
+            _report_value(exposure),
             venue,
             asset,
-            value,
+            _report_value(value),
         )
 
     def _completion_candidates(
@@ -1912,8 +1942,8 @@ class ArbExecutionService(Publisher, Subscriber):
             return [], [f"pair {pair.id}: a leg's size grid is unknown ({exc}), completion refused"]
         sized = [(leg, quantize_buy(quantity, step)) for leg, quantity in missing]
         dust = [
-            f"{pair.id} {leg.venue} {leg.asset_id}: missing {quantity} is below one {step}"
-            " size step, dust left latched and no order built"
+            f"{pair.id} {leg.venue} {leg.asset_id}: missing {_report_value(quantity)}"
+            f" is below one {step} size step, dust left latched and no order built"
             for (leg, quantity), (_, quantized) in zip(missing, sized, strict=True)
             if quantized == 0
         ]
@@ -1943,14 +1973,14 @@ class ArbExecutionService(Publisher, Subscriber):
             ):
                 reasons.append(
                     f"{pair.id} {leg.venue} {leg.asset_id}: missing leg has no established"
-                    f" outcome, {quantity} left uncompleted"
+                    f" outcome, {_report_value(quantity)} left uncompleted"
                 )
                 return [], reasons
             book = self._fresh_book(leg.venue, leg.asset_id)
             if book is None or not book.asks:
                 reasons.append(
                     f"{pair.id} {leg.venue} {leg.asset_id}: no fresh ask to complete"
-                    f" against, {quantity} left latched"
+                    f" against, {_report_value(quantity)} left latched"
                 )
                 return [], reasons
             asks[leg.asset_id] = book.asks[0].price
@@ -1960,7 +1990,7 @@ class ArbExecutionService(Publisher, Subscriber):
         cost = completion_cost(pair, self._held, self._cost_basis, asks, fallbacks)
         if cost is None or cost >= ceiling:
             reasons.append(
-                f"pair {pair.id} completion cost {_text(cost)} is not below"
+                f"pair {pair.id} completion cost {_text(_report_value(cost))} is not below"
                 f" ceiling {ceiling}: unwinding the over-held leg instead"
             )
             return [], reasons
@@ -2092,14 +2122,15 @@ class ArbExecutionService(Publisher, Subscriber):
             if bid < floor:
                 reasons.append(
                     f"{leg.venue} {leg.asset_id}: bid {bid} below exit floor {floor},"
-                    f" residual {residual} left latched"
+                    f" residual {_report_value(residual)} left latched"
                 )
                 continue
             notional = size * bid
             if leg.venue == "hyperliquid" and notional < HL_MIN_NOTIONAL:
                 reasons.append(
-                    f"{leg.venue} {leg.asset_id}: residual notional {notional} below"
-                    f" {HL_MIN_NOTIONAL} USDC minimum, residual {residual} left latched"
+                    f"{leg.venue} {leg.asset_id}: residual notional"
+                    f" {_report_value(notional)} below {HL_MIN_NOTIONAL} USDC minimum,"
+                    f" residual {_report_value(residual)} left latched"
                 )
                 continue
             request = PlannedLeg(
@@ -2242,11 +2273,70 @@ class ArbExecutionService(Publisher, Subscriber):
     def _publish_exposure(self, report: ExposureReport) -> None:
         """Publish one exposure report on the bus and log its summary.
 
+        Quantized like every other published report: the exposure values, the
+        legs' money and each fill's average price at its market's scale, so
+        Telegram and the parquet row agree and no long quotient reaches an
+        operator.
+
         Args:
             report: The detected, repaired or halted exposure report.
         """
+        report = structs.replace(
+            report,
+            exposure_before=_report_value(report.exposure_before),
+            exposure_after=_report_value(report.exposure_after),
+            legs=[self._report_leg(leg) for leg in report.legs],
+        )
         self.publish(report)
         _log_exposure(report)
+
+    def _report_leg(self, leg: ExecutionLegReport) -> ExecutionLegReport:
+        """Quantize one leg report for publication without touching the ledger.
+
+        Args:
+            leg: The leg report about to be published.
+
+        Returns:
+            A copy of the leg with its money at the sink's scale and its average
+            price at the venue's own price scale.
+        """
+        return structs.replace(
+            leg,
+            requested_size=_report_value(leg.requested_size),
+            price=_report_value(leg.price),
+            requested_notional=_report_value(leg.requested_notional),
+            filled_size=_report_value(leg.filled_size),
+            avg_price=self._report_avg_price(leg),
+        )
+
+    def _report_avg_price(self, leg: ExecutionLegReport) -> Decimal | None:
+        """Quantize one fill's average price at its market's price scale.
+
+        A Polymarket fill's average is a quotient of collateral and shares, so it
+        is published on the market's tick scale (two decimals at a ``0.01``
+        tick). Hyperliquid has no fixed price scale and already reports its own
+        average, which is only capped at the sink's six decimals.
+
+        Args:
+            leg: The leg whose average price is being rendered.
+
+        Returns:
+            The average price at the market's scale, or None when it is unknown.
+        """
+        value = leg.avg_price
+        if value is None:
+            return None
+        tick_size = None
+        if leg.venue == "polymarket":
+            market = self._metadata.get(leg.asset_id)
+            tick_size = None if market is None else market.tick_size
+        try:
+            decimals = price_decimals(leg.venue, tick_size)
+        except GridError:
+            decimals = None
+        if decimals is None:
+            return _report_value(value)
+        return value.quantize(Decimal(1).scaleb(-decimals))
 
     def _plan(self, signal: ArbSignal, now_ms: int) -> ExecutionPlan:
         """Run the equal-quantity planner and its preflight gates for one signal.
@@ -2793,8 +2883,19 @@ class ArbExecutionService(Publisher, Subscriber):
     def _publish(self, report: ExecutionReport) -> None:
         """Publish one report on the bus and log its human-readable summary.
 
+        The report is quantized to the sink's scale on the way out, so the
+        published event, its log line and the parquet row carry the same figures;
+        every fill's average price is quantized at its market's own price scale.
+
         Args:
             report: The planned, skipped or attempted report for one fired signal.
         """
+        report = structs.replace(
+            report,
+            requested_size=_report_value(report.requested_size),
+            cheapest_leg_notional=_report_value(report.cheapest_leg_notional),
+            total_notional=_report_value(report.total_notional),
+            legs=[self._report_leg(leg) for leg in report.legs],
+        )
         self.publish(report)
         _log_report(report, _OBSERVATION_NOTE if report.status == "planned" else "")
