@@ -74,7 +74,11 @@ attempt is published and again at the top of every repair pass, so a delayed leg
 becomes a real holding or a proven non-fill before any repair decides; while it
 stays unresolved its whole request is held, and the exact provisional
 contribution is recorded so a terminal answer replaces it with the venue's own
-numbers. One attempt per pair is in
+numbers. An order the venue holds no record of is an *absence* rather than a
+failed read, and absence clears that provisional hold only when two witnesses
+agree — the leg is older than ``risk.unresolved_grace_ms`` and the venue's own
+position read reports zero — so a delayed order that is still matching is never
+cleared on one negative answer. One attempt per pair is in
 flight at a time: a signal arriving while its pair is still executing is
 reported as ``skipped`` instead of stacked on top of it. The service owns the
 clients it was given and closes them during shutdown, after its in-flight
@@ -975,14 +979,21 @@ class ArbExecutionService(Publisher, Subscriber):
     async def _resolve_leg(self, leg: ExecutionLegReport) -> ExecutionLegReport:
         """Ask the venue what became of one unresolved leg.
 
+        A venue that answers ``absent`` — no record of the order id at all — is
+        not a read failure but a candidate for clearance, and only a candidate:
+        the absence rule in :meth:`_absent_leg` decides whether the hold may be
+        released, because a ``delayed`` order can legitimately have no record
+        yet.
+
         Args:
             leg: A leg report from the attempt or the stored repair trigger.
 
         Returns:
-            The leg with the venue's resolved status and fill numbers, or the leg
-            unchanged when it is not unresolved, carries no order id, its venue
-            has no :class:`~src.execution.client.OrderResolvable` client, or the
-            read failed.
+            The leg with the venue's resolved status and fill numbers, the leg
+            cleared to ``error`` when absence was proven, or the leg unchanged
+            when it is not unresolved, carries no order id, its venue has no
+            :class:`~src.execution.client.OrderResolvable` client, or the read
+            failed.
         """
         if leg.status not in _UNRESOLVED_LEG_STATUSES or leg.oid_text is None:
             return leg
@@ -992,6 +1003,8 @@ class ArbExecutionService(Publisher, Subscriber):
         result = await self._read_order(client, leg.oid_text)
         if result is None:
             return leg
+        if result.absent:
+            return await self._absent_leg(leg, client, result)
         requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
         status = _leg_status(result, requested)
         logger.info(
@@ -1013,14 +1026,120 @@ class ArbExecutionService(Publisher, Subscriber):
             resolved_ts_ms=_now_ms(),
         )
 
+    async def _absent_leg(
+        self, leg: ExecutionLegReport, client: ExecutionClient, result: OrderResult
+    ) -> ExecutionLegReport:
+        """Clear a provisional hold only when absence is old enough and corroborated.
+
+        A venue's own "no record of this order" is a negative claim, and the run
+        cannot afford to act on one unverified read: Polymarket's ``delayed``
+        matching is asynchronous, so the first ``null`` may describe an order
+        that is about to match. Absence therefore clears a hold only when both
+        witnesses agree:
+
+        - the leg is at least ``risk.unresolved_grace_ms`` old, so a still-matching
+          ``delayed`` order has had its chance to appear, and
+        - the venue's own position read **succeeded** and reports zero for the
+          exact instrument.
+
+        A failed position read proves nothing and leaves the leg unresolved,
+        exactly as a failed status read does. A nonzero read is evidence the
+        other way — the order did fill or is filling — so the quantity is
+        logged with its size and the leg stays unresolved, leaving the pair
+        latched for the operator. Neither branch ever builds an order: clearing
+        only removes the provisional hold, and the resolved ``error`` leg is what
+        lets the regular flat-pass rules unlatch the pair.
+
+        Args:
+            leg: The unresolved leg whose venue answered ``absent``.
+            client: The armed client for that venue, used for the position read.
+            result: The venue's absent answer, whose error text names the fact.
+
+        Returns:
+            The leg as a resolved ``error`` naming both evidence facts, or the
+            leg unchanged when the grace has not elapsed, the read failed, or
+            the venue still reports a holding.
+        """
+        if leg.submitted_ts_ms is None:
+            logger.info(
+                "absent {} {} oid={}: no submission stamp, leg stays unresolved",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+            )
+            return leg
+        age_ms = _now_ms() - leg.submitted_ts_ms
+        if age_ms < self._risk.unresolved_grace_ms:
+            logger.info(
+                "absent {} {} oid={}: {}ms old < grace {}ms, leg stays unresolved",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+                age_ms,
+                self._risk.unresolved_grace_ms,
+            )
+            return leg
+        try:
+            positions = await client.open_positions([leg.asset_id])
+        except Exception as exc:
+            logger.warning(
+                "absent {} {} oid={}: position read failed: {!r}; leg stays unresolved",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+                exc,
+            )
+            return leg
+        held = positions.get(leg.asset_id)
+        if held is None:
+            logger.warning(
+                "absent {} {} oid={}: no holding returned; leg stays unresolved",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+            )
+            return leg
+        if held != 0:
+            logger.info(
+                "absent {} {} oid={}: venue reports {} held, so the order did fill or is"
+                " filling; leg stays unresolved and the pair latched",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+                held,
+            )
+            return leg
+        error = (
+            f"{result.error or 'order record not found'}; {leg.venue} holding 0 after {age_ms}ms"
+        )
+        logger.info(
+            "absent {} {} oid={}: no order record and {} holding 0 after {}ms;"
+            " clearing the provisional hold",
+            leg.venue,
+            leg.asset_id,
+            leg.oid_text,
+            leg.venue,
+            age_ms,
+        )
+        return structs.replace(
+            leg,
+            status="error",
+            filled_size=None,
+            avg_price=None,
+            error=error,
+            resolved_ts_ms=_now_ms(),
+        )
+
     async def _read_order(self, client: OrderResolvable, oid: str) -> OrderResult | None:
         """Poll one order's status a bounded number of times.
 
         The first terminal answer wins. A deadline is not a failure: the last
         answer — typically ``resting`` — is returned so the caller can hold it and
-        resolve again on the next repair pass. A transport failure is fail-closed:
-        the leg keeps its original unresolved status and the pair latches exactly
-        as it did before resolution existed.
+        resolve again on the next repair pass. An ``absent`` answer is terminal
+        too, and returned on the read that produced it: whether it may clear a
+        hold is the absence rule's decision, not this poll's. A transport failure
+        is fail-closed: the leg keeps its original unresolved status and the pair
+        latches exactly as it did before resolution existed.
 
         Args:
             client: The order-resolving client for the leg's venue.

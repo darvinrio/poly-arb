@@ -70,6 +70,9 @@ DEFAULT_REPAIR_COSTS: Final[tuple[str, ...]] = ("0.98", "0.99", "1.00")
 DEFAULT_REPAIR_INTERVAL_MS: Final[str] = "2000"
 """Default spacing between persistent repair passes for a latched pair."""
 
+DEFAULT_UNRESOLVED_GRACE_MS: Final[str] = "5000"
+"""Default age a missing order record must reach before a hold may be cleared."""
+
 ExitMode = Literal["complete_else_unwind", "unwind"]
 """How an unmatched residual is repaired; v1 only sells the over-held leg."""
 
@@ -110,6 +113,7 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pending_resolve_interval_ms: str = DEFAULT_PENDING_RESOLVE_INTERVAL_MS
     repair_costs: list[str] = msgspec.field(default_factory=lambda: list(DEFAULT_REPAIR_COSTS))
     repair_interval_ms: str = DEFAULT_REPAIR_INTERVAL_MS
+    unresolved_grace_ms: str = DEFAULT_UNRESOLVED_GRACE_MS
 
 
 class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -188,6 +192,7 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     pending_resolve_interval_ms: int = int(DEFAULT_PENDING_RESOLVE_INTERVAL_MS)
     repair_costs: tuple[Decimal, ...] = tuple(Decimal(cost) for cost in DEFAULT_REPAIR_COSTS)
     repair_interval_ms: int = int(DEFAULT_REPAIR_INTERVAL_MS)
+    unresolved_grace_ms: int = int(DEFAULT_UNRESOLVED_GRACE_MS)
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -671,9 +676,9 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
 
     Raises:
         ConfigError: If the breaker threshold is not strictly positive, the exit
-            mode is unknown, the slippage is negative, the book age limit or
-            resolve cadence is not a positive integer, or the repair ladder is
-            empty or not non-decreasing.
+            mode is unknown, the slippage is negative, the book age limit, the
+            resolve cadence or the unresolved grace is not a positive integer,
+            or the repair ladder is empty or not non-decreasing.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
     if config.exit_mode not in ("complete_else_unwind", "unwind"):
@@ -703,6 +708,9 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
     repair_interval_ms = _parse_integer(config.repair_interval_ms, "risk.repair_interval_ms")
     if repair_interval_ms <= 0:
         raise ConfigError(f"risk.repair_interval_ms must be > 0: {config.repair_interval_ms!r}")
+    unresolved_grace_ms = _parse_integer(config.unresolved_grace_ms, "risk.unresolved_grace_ms")
+    if unresolved_grace_ms <= 0:
+        raise ConfigError(f"risk.unresolved_grace_ms must be > 0: {config.unresolved_grace_ms!r}")
     return ResolvedRisk(
         max_unmatched_usdc=threshold,
         exit_mode=exit_mode,
@@ -712,6 +720,7 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         pending_resolve_interval_ms=resolve_interval_ms,
         repair_costs=repair_costs,
         repair_interval_ms=repair_interval_ms,
+        unresolved_grace_ms=unresolved_grace_ms,
     )
 
 

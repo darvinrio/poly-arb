@@ -39,7 +39,11 @@ A third signed read, ``GET /data/order/{orderID}``, backs
 :class:`~src.execution.client.OrderResolvable` capability. It is the
 authoritative answer for an order whose submission reply was ``delayed``: the
 reply's amounts may echo the request, while this read reports the CLOB's own
-matched size.
+matched size. The CLOB answers that read with a literal ``null`` body when it
+holds no record of the order id, so a recordless answer is parsed as an
+explicitly *absent* :class:`~src.execution.models.OrderResult` rather than a
+failed read: absence is terminal, and only the caller — with a second witness —
+may act on it.
 """
 
 import asyncio
@@ -122,6 +126,9 @@ _ACCEPTED_STATUSES: Final = frozenset({"live", "matched", "delayed"})
 
 _TERMINAL_ORDER_STATUSES: Final = frozenset({"CANCELED", "INVALID", "CANCELED_MARKET_RESOLVED"})
 """``/data/order`` statuses that mean the order can no longer fill."""
+
+_ABSENT_ORDER_ERROR: Final[str] = "order record not found"
+"""Error text for a ``null`` ``/data/order`` body: the CLOB holds no record of the id."""
 
 _ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 """A CLOB order id: the deterministic ``0x`` + 64-hex order hash."""
@@ -593,17 +600,26 @@ def parse_order_status(body: object) -> OrderResult:
     ``error`` carrying the status text. The body's decimal strings are already in
     shares, so no fixed-point scaling is applied.
 
+    A literal ``null`` body answers a question the CLOB has no record for: the
+    order id was never seen, or has already been forgotten. That is a terminal
+    *absent* answer — ``status="error"`` with ``absent=True`` — not a malformed
+    body, so the caller can distinguish "the venue says this order does not
+    exist" from "the venue said something we could not read".
+
     Args:
         body: Decoded ``GET /data/order`` response body.
 
     Returns:
-        The order's resolved result: ``filled``, ``resting`` or ``error``.
+        The order's resolved result: ``filled``, ``resting``, ``error``, or an
+        ``error`` flagged present-but-absent for a recordless body.
 
     Raises:
         ExecutionError: If the body or its status is malformed, so a status the
             service cannot interpret leaves the leg unresolved rather than
             guessed at.
     """
+    if body is None:
+        return OrderResult(status="error", absent=True, error=_ABSENT_ORDER_ERROR)
     if not isinstance(body, dict):
         raise ExecutionError(f"unexpected order status shape: {body!r}")
     data = cast(dict[str, object], body)
@@ -1082,15 +1098,18 @@ class PolymarketExecutionClient:
         answer for an order whose submission reply was ``delayed``: the reply's
         amounts may echo the request, while this read reports the CLOB's own
         matched size. A ``LIVE`` order is reported ``resting`` rather than
-        treated as final, so the caller can decide how long to keep looking.
+        treated as final, so the caller can decide how long to keep looking; a
+        ``null`` body is reported as an ``error`` result flagged ``absent``,
+        because the CLOB holding no record of the id is itself an answer.
 
         Args:
             oid: CLOB order id as a ``0x`` + 64-hex hash; an ``int`` is rejected.
 
         Returns:
             The order's resolved result: ``filled`` at its matched size,
-            ``resting`` while it is still live, or ``error`` when it can no
-            longer fill.
+            ``resting`` while it is still live, ``error`` when it can no longer
+            fill, or an ``error`` flagged ``absent`` when the CLOB has no record
+            of the order.
 
         Raises:
             ExecutionError: On a malformed order id, transport failure, a non-200

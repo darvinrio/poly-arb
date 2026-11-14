@@ -40,6 +40,7 @@ from script.arb_exec.config import (
     DEFAULT_PENDING_RESOLVE_INTERVAL_MS,
     DEFAULT_REPAIR_COSTS,
     DEFAULT_REPAIR_INTERVAL_MS,
+    DEFAULT_UNRESOLVED_GRACE_MS,
     ConfigError,
     ResolvedArbExec,
     load_config,
@@ -361,6 +362,8 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             + "]  # one completion ceiling per repair attempt; length = attempts",
             f'repair_interval_ms = "{DEFAULT_REPAIR_INTERVAL_MS}"'
             "   # spacing between persistent repair passes",
+            f'unresolved_grace_ms = "{DEFAULT_UNRESOLVED_GRACE_MS}"'
+            "   # age a missing order record must reach before a hold may clear",
             "",
             "[polymarket]",
             "assets = [",

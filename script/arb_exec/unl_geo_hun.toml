@@ -30,6 +30,7 @@ pending_resolve_attempts = "3"   # order-status reads per unresolved leg
 pending_resolve_interval_ms = "250"   # spacing between those reads
 repair_costs = ["0.98", "0.99", "1.00"]  # one completion ceiling per repair attempt; length = attempts
 repair_interval_ms = "2000"   # spacing between persistent repair passes
+unresolved_grace_ms = "5000"   # age a missing order record must reach before a hold may clear
 
 [polymarket]
 assets = [
