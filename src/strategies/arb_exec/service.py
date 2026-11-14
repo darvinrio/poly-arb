@@ -58,12 +58,15 @@ after the attempt settles; a repair loop re-resolves and re-prices every latched
 pair once per ``repair_interval_ms``, so a bounced completion is retried at a
 refreshed touch under a slightly worse ceiling. The ladder's length is the
 attempt budget, and when it is spent the pair is left to the operator with one
-``failed`` report naming the exhausted budget. There is one exit submission per
-``(venue, asset)`` per run and no retry of a sell; a partial completion or sell
-reduces the residual and consumes its rung. The repair legs get their own
-``ExposureReport`` — only when a pass leaves the pair flat or is the terminal
-rung — and credit or charge the balance ledger when the venue confirms them.
-Adopting an existing position remains deferred.
+``failed`` report naming the exhausted budget. Exhaustion stops trading, not
+resolving: the spent pair moves to a watch set that keeps re-reading its order
+ids and applying terminal answers — never pricing, completing or unwinding — so a
+late venue answer can clear it and unlatch it without a restart. There is one
+exit submission per ``(venue, asset)`` per run and no retry of a sell; a partial
+completion or sell reduces the residual and consumes its rung. The repair legs
+get their own ``ExposureReport`` — only when a pass leaves the pair flat or is the
+terminal rung — and credit or charge the balance ledger when the venue confirms
+them. Adopting an existing position remains deferred.
 
 Failures are reported, never retried or cancelled. A leg whose submission
 outcome could not be established is ``unknown`` and keeps the client order id it
@@ -623,6 +626,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._provisional: dict[PositionKey, tuple[Decimal, Decimal]] = {}
         self._repair_attempts: dict[int, int] = {}
         self._latched_trigger: dict[int, ExecutionReport] = {}
+        self._watching: set[int] = set()
         self._repairing: set[int] = set()
         super().__init__(bus)
         self._queue: asyncio.Queue[ArbSignal] = self.subscribe({ArbSignal})
@@ -1359,9 +1363,11 @@ class ArbExecutionService(Publisher, Subscriber):
         A pass reports only when it changes what the operator can do: leaving the
         pair flat publishes its one ``ExposureReport``, and the terminal rung
         still latched publishes one ``failed`` report. Every intermediate latched
-        pass is a log line. The ladder state is dropped as the pass's final
-        synchronous step — after the cash apply — so a second incident on the same
-        pair starts again at rung 1.
+        pass is a log line. A pair that goes flat drops its ladder state and its
+        stored trigger, so a second incident on the same pair starts again at
+        rung 1. A pair that exhausts the ladder keeps its trigger and moves to the
+        watch set instead: its remaining rungs are spent, so it is resolved but
+        never traded again until it is flat.
 
         Args:
             trigger: The settled attempt that created the live exposure, or the
@@ -1435,9 +1441,80 @@ class ArbExecutionService(Publisher, Subscriber):
             await self._apply_cash(self._ledger, pair.id, exits)
         if flat or exhausted:
             self._repair_attempts.pop(pair.id, None)
-            self._latched_trigger.pop(pair.id, None)
             if flat:
+                self._watching.discard(pair.id)
+                self._latched_trigger.pop(pair.id, None)
                 self._drop_provisional(pair.id)
+            else:
+                self._watching.add(pair.id)
+                logger.info(
+                    "pair {} exhausted its ladder while still {} USDC latched; watching"
+                    " its order ids without trading",
+                    pair.id,
+                    after,
+                )
+
+    async def _watch(self, trigger: ExecutionReport) -> None:
+        """Re-resolve a spent pair's legs without ever trading it again.
+
+        Exhaustion stops trading, not resolving. The ladder has spent its budget,
+        so the pair is never priced, completed or unwound again, but its order ids
+        can still turn terminal at the venue: a ``delayed`` order may later rest
+        and cancel, and an absent record may become provable once the grace
+        elapses. Each ``risk.repair_interval_ms`` tick therefore re-runs
+        resolution — and with it the absence rule — over the stored trigger and
+        applies any terminal answer to the ledger through the same provisional
+        swap a repair pass uses. Nothing else happens: no completion candidates,
+        no unwind, no cash movement, so a watched pair cannot trade.
+
+        Leaving is the only report. Resolution that makes the pair flat publishes
+        one ``completed`` report with no legs, which is the same shape a phantom
+        that never filled produces on a normal flat pass; while the pair stays
+        latched, a tick publishes nothing. The pair keeps the latch
+        :meth:`_blocked_reason` reads, so a market that moves back inside the edge
+        is still refused until the venue answers.
+
+        Args:
+            trigger: The stored trigger of the exhausted pair, as last resolved.
+        """
+        pair = self._pairs.get(trigger.pair_id)
+        if pair is None:
+            self._watching.discard(trigger.pair_id)
+            self._latched_trigger.pop(trigger.pair_id, None)
+            return
+        before = pair_exposure(pair, self._held, self._cost_basis)
+        resolved = await self._resolve_report(trigger)
+        changed = resolved is not trigger
+        self._latched_trigger[pair.id] = resolved
+        self._consume_provisional(pair.id, resolved.legs)
+        after = pair_exposure(pair, self._held, self._cost_basis)
+        self._pair_exposure[pair.id] = after
+        if not pair_is_flat(pair, self._held):
+            message = "watch pair {}: still {} USDC latched after resolution"
+            if changed:
+                logger.info(message, pair.id, after)
+            else:
+                logger.debug(message, pair.id, after)
+            return
+        self._watching.discard(pair.id)
+        self._repair_attempts.pop(pair.id, None)
+        self._latched_trigger.pop(pair.id, None)
+        self._drop_provisional(pair.id)
+        now_ms = _now_ms()
+        self._publish_exposure(
+            ExposureReport(
+                pair_id=pair.id,
+                trigger_detected_ts_ms=resolved.detected_ts_ms,
+                action="completed",
+                status="flat",
+                exposure_before=before,
+                exposure_after=after,
+                started_ts_ms=now_ms,
+                completed_ts_ms=now_ms,
+                legs=[],
+                error=None,
+            )
+        )
 
     def _exhaustion_error(self, pair: ResolvedPair, attempt: int, reasons: Sequence[str]) -> str:
         """Render the terminal repair report's error, naming the spent budget.
@@ -2047,8 +2124,10 @@ class ArbExecutionService(Publisher, Subscriber):
         a stored trigger and runs the next rung: a pair whose attempt is still in
         flight is skipped, and so is one whose previous pass has not finished, so
         no pair is repaired twice at once. Every pass is awaited before the tick
-        moves on. A pair that goes flat or spends its ladder removes itself from
-        the watch set inside the pass, so exhaustion is terminal for the run.
+        moves on. A pair in the watch set has already spent its ladder, so it
+        takes the resolve-only sweep instead: same tick, same resolution, but no
+        rung, no completion and no unwind. A pair that goes flat removes itself
+        from both the latch and the watch set inside its pass.
         """
         interval_s = self._risk.repair_interval_ms / 1000
         while True:
@@ -2062,16 +2141,19 @@ class ArbExecutionService(Publisher, Subscriber):
                 trigger = self._latched_trigger.get(pair_id)
                 if trigger is None:
                     continue
-                attempt = self._repair_attempts.get(pair_id, 0) + 1
                 self._repairing.add(pair_id)
+                attempt = 0
                 try:
+                    if pair_id in self._watching:
+                        await self._watch(trigger)
+                        continue
+                    attempt = self._repair_attempts.get(pair_id, 0) + 1
                     await self._repair(trigger, attempt=attempt)
                 except Exception as exc:
                     logger.warning(
-                        "repair pair {} attempt {}/{} failed: {!r}",
+                        "repair pair {} pass failed after attempt {}: {!r}",
                         pair_id,
                         attempt,
-                        len(self._risk.repair_costs),
                         exc,
                     )
                 finally:
