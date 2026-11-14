@@ -187,6 +187,9 @@ _UNRESOLVED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"res
 _REPORT_QUANTUM: Final[Decimal] = Decimal("0.000001")
 """Report precision: the parquet sink's six-decimal scale, applied before publishing."""
 
+_REPORT_DECIMALS: Final = 6
+"""Decimal places of the sink's scale; a shorter value is published as it stands."""
+
 _TERMINAL_RESOLVE_STATUSES: Final[frozenset[str]] = frozenset({"filled", "error"})
 """Order-status read answers that end resolution polling for one leg."""
 
@@ -249,20 +252,27 @@ def _text(value: Decimal | str | None) -> str:
 
 
 def _report_value(value: Decimal | None) -> Decimal | None:
-    """Quantize one report value to the sink's scale.
+    """Shorten one report value to the sink's scale.
 
     The parquet sink stores every Decimal at six places, so publishing a longer
     quotient means Telegram and the dataset describe the same fill with
-    different numbers. Quantizing at the publication boundary makes both agree,
-    without touching the ledger's internal precision.
+    different numbers. Only a value finer than that scale is shortened, so a
+    plan, a skip or an observation-mode line keeps the exact text it always had;
+    the ledger's internal precision is untouched either way.
 
     Args:
         value: A report's Decimal field, or None when it is unknown.
 
     Returns:
-        The value quantized to the sink's six decimals, or None.
+        The value quantized to the sink's six decimals, or the value itself when
+        it is already that coarse, or None.
     """
-    return None if value is None else value.quantize(_REPORT_QUANTUM)
+    if value is None:
+        return None
+    exponent = value.as_tuple().exponent
+    if isinstance(exponent, int) and exponent >= -_REPORT_DECIMALS:
+        return value
+    return value.quantize(_REPORT_QUANTUM)
 
 
 def _oid_text(oid: int | str | None) -> str | None:
