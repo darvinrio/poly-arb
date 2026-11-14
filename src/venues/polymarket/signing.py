@@ -65,6 +65,12 @@ SALT_BITS: Final = 53
 COLLATERAL_DECIMALS: Final = 6
 """Fixed-math decimals for collateral and share amounts."""
 
+MARKET_AMOUNT_DECIMALS: Final = 2
+"""The CLOB signs a market order's USDC side at no more than two decimals."""
+
+MARKET_SHARE_DECIMALS: Final = 4
+"""The CLOB accepts a market order's share side at up to four decimals."""
+
 CLOB_AUTH_DOMAIN_NAME: Final = "ClobAuthDomain"
 """EIP-712 domain name for the L1 API-key authentication message."""
 
@@ -403,6 +409,58 @@ def compute_limit_order_amounts(
     maker = round_down(size, config.size)
     taker = _round_amount(maker * price, config.amount)
     return parse_amount(maker), parse_amount(taker)
+
+
+def compute_market_order_amounts(
+    *, price: Decimal, size: Decimal, side: OrderSide, tick_size: Decimal
+) -> tuple[int, int]:
+    """Compute the signed ``(maker_amount, taker_amount)`` for a market order.
+
+    A market order (the CLOB's FAK type) is not built like a limit order. The
+    exchange spends the signed collateral on a BUY — whatever the book charges,
+    up to the limit — and takes the signed shares on a SELL, so the collateral
+    side is the budget and the share side follows from it. The CLOB signs that
+    collateral side at no more than two decimals, which the limit-order contract
+    violates (it rounds to the tick's amount decimals, four at a 0.01 tick) and
+    is refused as ``invalid amounts``. The share side is signed at no more than
+    four decimals.
+
+    The share count is floored to the market-order share grid first and the
+    collateral is floored from that floored count, so the implied price
+    ``collateral / shares`` never leaves the operator's limit: a BUY can never
+    spend more than ``size * price`` and a SELL never signs away more shares
+    than that collateral justifies. The cost is at most one share-grid step of
+    quantity and one cent of collateral, both dust the pair tolerance covers.
+
+    Args:
+        price: Grid-valid limit price the market order may not leave.
+        size: Requested share size.
+        side: Wire order side.
+        tick_size: Market minimum tick size.
+
+    Returns:
+        ``(maker_amount, taker_amount)`` as 6-decimal fixed-math integers.
+
+    Raises:
+        ExecutionError: If the tick is unsupported, or the requested size carries
+            no share or collateral at the market-order grids.
+    """
+    resolve_rounding_config(tick_size)
+    shares = round_down(size, MARKET_SHARE_DECIMALS)
+    if shares <= 0:
+        raise ExecutionError(
+            f"size {size} rounds to zero at the {MARKET_SHARE_DECIMALS}-decimal"
+            " market-order share grid"
+        )
+    collateral = round_down(shares * price, MARKET_AMOUNT_DECIMALS)
+    if collateral <= 0:
+        raise ExecutionError(
+            f"size {size} at price {price} rounds to zero USDC at the"
+            f" {MARKET_AMOUNT_DECIMALS}-decimal market-order amount grid"
+        )
+    if side == "BUY":
+        return parse_amount(collateral), parse_amount(shares)
+    return parse_amount(shares), parse_amount(collateral)
 
 
 def build_order_typed_data(

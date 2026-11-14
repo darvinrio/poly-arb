@@ -26,7 +26,10 @@ stays ``0``, so no deadline is added to an immediate-or-cancel order.
 Live runs do not discover metadata. :meth:`PolymarketExecutionClient.preload_metadata`
 seeds the per-asset cache from the operator's one fixed ``tick_size``/``neg_risk``
 per configured asset, so an order is never signed against a cold-start
-``GET /book`` read.
+``GET /book`` read. The cache still has one refresh path: an order refused
+locally by the price or size grid triggers a single ``GET /book`` read for that
+asset, so a market that re-ticked becomes actionable instead of refusing every
+later order against a stale grid.
 
 The same transport serves two account reads. The signed L2
 ``/balance-allowance`` read backs
@@ -62,6 +65,7 @@ from loguru import logger
 from msgspec import Struct
 
 from src.execution.client import ExecutionError, ExecutionRejection
+from src.execution.grid import GridError, size_step
 from src.execution.models import (
     CancelResult,
     ExecutionVenue,
@@ -90,13 +94,13 @@ from src.venues.polymarket.signing import (
     ProtocolVersion,
     UnsignedOrder,
     compute_limit_order_amounts,
+    compute_market_order_amounts,
     current_timestamp_ms,
     decimal_places,
     generate_salt,
     is_v2_position_id,
     parse_position_id,
     resolve_order_exchange_address,
-    resolve_rounding_config,
     sign_order,
     validate_price_on_tick_grid,
 )
@@ -147,11 +151,14 @@ class MarketMetadata(Struct):
 class FixedMetadata(Struct):
     """One configured asset's authoritative tick size and neg-risk flag.
 
-    v1 has no metadata discovery or refresh: the operator declares exactly one
-    ``tick_size``/``neg_risk`` pair per configured asset and that declaration is
-    authoritative for both price-grid validation and the EIP-712 verifying
-    contract. :func:`_normalize_fixed_metadata` turns these into a complete,
-    canonical cache before the client is armed.
+    The operator declares exactly one ``tick_size``/``neg_risk`` pair per
+    configured asset and that declaration seeds the cache before the client is
+    armed, so it is authoritative for both price-grid validation and the EIP-712
+    verifying contract. :func:`_normalize_fixed_metadata` turns these into a
+    complete, canonical cache. The one thing that updates the cache afterwards
+    is :meth:`PolymarketExecutionClient._refresh_market_metadata`, a single
+    ``GET /book`` read after an order was refused locally by the price or size
+    grid.
     """
 
     asset_id: str
@@ -228,19 +235,50 @@ def validate_oid(oid: int | str) -> str:
     return oid.lower()
 
 
-def _validate_size(size: Decimal) -> None:
-    """Check an order size is finite and positive.
+def _is_grid_rejection(rejection: ExecutionRejection) -> bool:
+    """Return whether a local refusal was caused by the price or size grid.
+
+    The grid validators are the only ones that prefix their message with the
+    field they refused, so the client can tell a stale-metadata refusal — the one
+    a ``GET /book`` refresh can make actionable — from a malformed id, a
+    reduce-only request or an unsupported time-in-force.
+
+    Args:
+        rejection: The refusal raised while signing.
+
+    Returns:
+        True when the refusal names the price or the size grid.
+    """
+    return str(rejection).startswith(("price", "size"))
+
+
+def _validate_size(size: Decimal, tick_size: Decimal) -> None:
+    """Check an order size is finite, positive and on the market's share grid.
+
+    The share grid is the size step the market's tick implies (0.01 for every
+    configured market). A size off that grid cannot be signed exactly — the CLOB
+    would either refuse it or match a quantity the caller never asked for — so it
+    is rejected here rather than silently floored: the caller's request and the
+    venue's order must describe the same size.
 
     Args:
         size: Candidate order size.
+        tick_size: Market minimum tick size the share grid is derived from.
 
     Raises:
-        ExecutionError: If the size is not finite or not > 0.
+        ExecutionError: If the size is not finite, not > 0, or not a multiple of
+            the market's share grid.
     """
     if not size.is_finite():
         raise ExecutionError(f"size must be finite: {size}")
     if size <= 0:
         raise ExecutionError(f"size must be > 0: {size}")
+    _require_supported_tick(tick_size)
+    step = size_step("polymarket", tick_size)
+    if size % step != 0:
+        raise ExecutionError(
+            f"size {size} is off the market's {step} share grid: it must be a multiple of {step}"
+        )
 
 
 def _validate_price(price: Decimal) -> None:
@@ -318,12 +356,17 @@ def build_signed_order(
 ) -> SignedOrder:
     """Validate and convert a standardized order into a signed CLOB order.
 
-    Validation fails closed: an off-grid price, a size ≤ 0, a price outside
-    ``[0, 1]`` or with more than 3 decimals, a reduce-only request (the CLOB
-    has no such field) or an unsupported time-in-force is rejected rather than
-    silently adjusted. Every refusal here happens while the order is being
-    signed, so it raises :class:`~src.execution.client.ExecutionRejection`: the
-    CLOB never saw the request and no share can exist.
+    Validation fails closed: an off-grid price, a size ≤ 0 or off the market's
+    share grid, a price outside ``[0, 1]`` or with more than 3 decimals, a
+    reduce-only request (the CLOB has no such field) or an unsupported
+    time-in-force is rejected rather than silently adjusted. Every refusal here
+    happens while the order is being signed, so it raises
+    :class:`~src.execution.client.ExecutionRejection`: the CLOB never saw the
+    request and no share can exist.
+
+    A cost-averaged price market order (``ioc`` → FAK) is signed from its
+    collateral side, at the market-order amount grids; every other order is
+    signed with the limit-order contract.
 
     Args:
         order: The standardized limit order.
@@ -347,12 +390,15 @@ def build_signed_order(
         raise ExecutionRejection("reduce_only is not supported for Polymarket")
     try:
         asset_id = validate_asset_id(order.asset_id)
-        _validate_size(order.size)
+        _validate_size(order.size, tick_size)
         _validate_price(order.price)
         validate_price_on_tick_grid(order.price, tick_size, "price")
         order_type, post_only = resolve_tif(order.tif)
         side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
-        maker_amount, taker_amount = compute_limit_order_amounts(
+        compute_amounts = (
+            compute_market_order_amounts if order_type == "FAK" else compute_limit_order_amounts
+        )
+        maker_amount, taker_amount = compute_amounts(
             price=order.price, size=order.size, side=side, tick_size=tick_size
         )
     except ExecutionError as exc:
@@ -530,7 +576,7 @@ def _normalize_fixed_metadata(
             )
         if not isinstance(entry.neg_risk, bool):
             raise ExecutionError(f"neg_risk must be a bool: {entry.neg_risk!r}")
-        resolve_rounding_config(entry.tick_size)
+        _require_supported_tick(entry.tick_size)
         metadata[asset_id] = MarketMetadata(tick_size=entry.tick_size, neg_risk=entry.neg_risk)
     missing = tuple(asset for asset in configured if asset not in metadata)
     if missing:
@@ -737,8 +783,23 @@ def _parse_tick_size(raw: object) -> Decimal:
         tick_size = Decimal(str(raw))
     else:
         raise ExecutionError(f"book tick_size must be numeric: {raw!r}")
-    resolve_rounding_config(tick_size)
+    _require_supported_tick(tick_size)
     return tick_size
+
+
+def _require_supported_tick(tick_size: Decimal) -> None:
+    """Refuse a tick size the venue size grid has no step for.
+
+    Args:
+        tick_size: Candidate market minimum tick size.
+
+    Raises:
+        ExecutionError: If the tick is not in the supported table.
+    """
+    try:
+        size_step("polymarket", tick_size)
+    except GridError as exc:
+        raise ExecutionError(str(exc)) from exc
 
 
 def _filled_size(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
@@ -792,11 +853,12 @@ class PolymarketExecutionClient:
     The client owns one lazily created long-lived ``httpx.AsyncClient`` and is
     used as an async context manager or closed explicitly with :meth:`aclose`.
     L2 credentials are derived once on first authenticated use (or supplied at
-    construction) and reused. Market metadata is cached per asset without
-    expiry; :meth:`preload_metadata` seeds the whole configured asset set before
-    a run is armed, caller-supplied values update the cache, and ``GET /book``
-    is only a cold-start fallback. It performs exactly one POST per call and
-    never retries. It also answers :meth:`available_balance`, the balance duty
+    construction) and reused. Market metadata is cached per asset and
+    :meth:`preload_metadata` seeds the whole configured asset set before a run is
+    armed, so a warm cache never reads on the order path; ``GET /book`` is a
+    cold-start fallback and the one refresh path after a price/size grid
+    rejection. It performs exactly one POST per call and never retries. It also
+    answers :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — a
     signed L2 read of the wallet's USDC balance — and :meth:`open_positions`,
     the inventory duty, answered by one public profile Data API positions walk.
@@ -952,7 +1014,7 @@ class PolymarketExecutionClient:
         """
         token_id = validate_asset_id(asset_id)
         if tick_size is not None:
-            resolve_rounding_config(tick_size)
+            _require_supported_tick(tick_size)
         if neg_risk is not None and not isinstance(neg_risk, bool):
             raise ExecutionError(f"neg_risk must be a bool: {neg_risk!r}")
 
@@ -983,6 +1045,56 @@ class PolymarketExecutionClient:
             metadata = MarketMetadata(tick_size=resolved_tick, neg_risk=resolved_neg_risk)
             self._metadata_cache[token_id] = metadata
             return metadata
+
+    async def _refresh_market_metadata(
+        self, asset_id: str, rejection: ExecutionRejection
+    ) -> ExecutionRejection:
+        """Re-read one asset's market metadata after a local grid rejection.
+
+        Metadata is cached per asset without expiry, so a market that re-ticked
+        after the cache was seeded would refuse every later order for that asset
+        locally, with a still-valid-looking message naming the old grid. The one
+        read that makes the refusal actionable happens after it: a public
+        ``GET /book`` updates the cache and the refusal is re-raised naming the
+        current tick. The rejected order is never rebuilt or resent — the next
+        signal is signed against the refreshed grid — so this adds one read per
+        rejected attempt and nothing to the order path.
+
+        A refresh that itself fails leaves the cached metadata untouched and the
+        rejection carries that failure, because the local refusal is still the
+        caller's answer either way.
+
+        Args:
+            asset_id: Venue-native ERC-1155 position id the order was for.
+            rejection: The grid refusal raised while signing that order.
+
+        Returns:
+            The rejection to raise, carrying the refreshed tick when the read
+            succeeded and the read's own failure when it did not.
+
+        Raises:
+            ExecutionError: If the asset id itself is malformed.
+        """
+        token_id = validate_asset_id(asset_id)
+        try:
+            fresh = await self._fetch_market_metadata(token_id)
+        except ExecutionError as exc:
+            return ExecutionRejection(f"{rejection}; market metadata refresh failed: {exc}")
+        cached = self._metadata_cache.get(token_id)
+        self._metadata_cache[token_id] = fresh
+        logger.warning(
+            "polymarket grid rejection for {} refreshed the market metadata"
+            " (tick {} -> {}, neg_risk {} -> {})",
+            token_id,
+            None if cached is None else cached.tick_size,
+            fresh.tick_size,
+            None if cached is None else cached.neg_risk,
+            fresh.neg_risk,
+        )
+        return ExecutionRejection(
+            f"{rejection}; market metadata refreshed for {token_id}:"
+            f" tick size is now {fresh.tick_size}, neg_risk {fresh.neg_risk}"
+        )
 
     async def build_order(
         self,
@@ -1049,12 +1161,20 @@ class PolymarketExecutionClient:
             ExecutionRejection: If the order is refused locally while being
                 signed — a malformed asset id, an off-grid size or price, a
                 reduce-only request or an unsupported time-in-force. Nothing
-                reached the CLOB and no share can exist.
+                reached the CLOB and no share can exist. A refusal naming the
+                price or size grid from the cached metadata also triggers one
+                ``GET /book`` refresh for that asset, and the refusal is
+                re-raised naming the current tick.
             ExecutionError: On metadata read failure, transport failure, a
                 non-200 response or an auth failure. An allowance rejection
                 carries the CLOB's message, which names the offending spender.
         """
-        signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
+        try:
+            signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
+        except ExecutionRejection as exc:
+            if tick_size is not None or neg_risk is not None or not _is_grid_rejection(exc):
+                raise
+            raise await self._refresh_market_metadata(order.asset_id, exc) from exc
         credentials = await self._ensure_credentials()
         auth = PolymarketAuth(self._account, credentials)
         payload = build_order_payload(signed, owner_api_key=credentials.key)
