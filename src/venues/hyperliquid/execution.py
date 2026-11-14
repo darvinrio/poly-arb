@@ -13,7 +13,10 @@ Order conversion produces the exchange's ``a,b,p,s,r,t,c`` wire shape and
 :class:`HyperliquidExecutionClient` signs and POSTs it over one long-lived
 ``httpx.AsyncClient``. The client performs exactly one POST per call and never
 retries: an ambiguous transport failure raises ``ExecutionError`` carrying the
-assigned cloid so the operator can cancel-by-cloid before re-placing. The same
+assigned cloid so the operator can cancel-by-cloid before re-placing. A request
+the conversion step itself refuses — a fractional size, an off-grid price, a
+notional under the minimum — raises ``ExecutionRejection`` instead, because
+nothing was signed away and no fill is possible. The same
 transport serves the unsigned info endpoint, where
 :meth:`HyperliquidExecutionClient.available_balance` reads the account's
 spot USDC — HIP-4 outcome markets settle against the spot wallet, not perp
@@ -32,7 +35,7 @@ from eth_account.signers.local import LocalAccount
 from loguru import logger
 from msgspec import Struct
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import (
     CancelResult,
     ExecutionVenue,
@@ -243,7 +246,10 @@ def convert_order(order: StandardOrder) -> HlOrder:
 
     Validation fails closed: a price beyond 5 decimal places, a fractional size,
     a non-positive value or a notional below the 1 USDC minimum is rejected
-    rather than rounded onto the grid.
+    rather than rounded onto the grid. Every refusal here happens before the
+    order is signed or sent, so it raises
+    :class:`~src.execution.client.ExecutionRejection` rather than the ambiguous
+    :class:`~src.execution.client.ExecutionError`.
 
     Args:
         order: The standardized limit order.
@@ -253,26 +259,36 @@ def convert_order(order: StandardOrder) -> HlOrder:
         and the cloid that was supplied or generated.
 
     Raises:
-        ExecutionError: If the venue is unsupported, the asset id is malformed or
-            any grid constraint is violated.
+        ExecutionRejection: If the venue is unsupported, the time-in-force has no
+            HIP-4 mapping, the asset id is malformed or any grid constraint is
+            violated. Nothing was transmitted.
     """
     if order.venue != "hyperliquid":
-        raise ExecutionError(f"unsupported venue: {order.venue!r}")
-    _validate_size(order.size)
-    _validate_price(order.price)
+        raise ExecutionRejection(f"unsupported venue: {order.venue!r}")
+    tif = TIF_WIRE.get(order.tif)
+    if tif is None:
+        raise ExecutionRejection(f"unsupported time-in-force for Hyperliquid: {order.tif!r}")
+    try:
+        _validate_size(order.size)
+        _validate_price(order.price)
+        asset = hl_asset_id(order.asset_id)
+        cloid = (
+            _validate_cloid(order.client_order_id) if order.client_order_id else generate_cloid()
+        )
+    except ExecutionError as exc:
+        raise ExecutionRejection(str(exc)) from exc
     if order.size * order.price < MIN_NOTIONAL:
-        raise ExecutionError(
+        raise ExecutionRejection(
             f"notional {order.size * order.price} < {MIN_NOTIONAL} USDC minimum:"
             f" size {order.size} * price {order.price}"
         )
-    cloid = _validate_cloid(order.client_order_id) if order.client_order_id else generate_cloid()
     return HlOrder(
-        a=hl_asset_id(order.asset_id),
+        a=asset,
         b=order.direction == "buy",
         p=_decimal_to_wire(order.price),
         s=_decimal_to_wire(order.size),
         r=order.reduce_only,
-        t=HlOrderType(limit=HlLimitType(tif=TIF_WIRE[order.tif])),
+        t=HlOrderType(limit=HlLimitType(tif=tif)),
         c=cloid,
     )
 
@@ -570,7 +586,9 @@ class HyperliquidExecutionClient:
     used as an async context manager or closed explicitly with :meth:`aclose`.
     It performs exactly one POST per call and never retries: a transport failure
     whose outcome is unknown raises ``ExecutionError`` carrying the cloid so the
-    order can be reconciled via ``cancelByCloid``. It also answers
+    order can be reconciled via ``cancelByCloid``, while a request its own
+    conversion refuses raises ``ExecutionRejection`` and is known to have bought
+    nothing. It also answers
     :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — an
     unsigned info read of the account's available spot USDC.
@@ -699,9 +717,12 @@ class HyperliquidExecutionClient:
             The per-order result: resting, filled or rejected.
 
         Raises:
-            ExecutionError: On validation failure, transport failure, a non-200
-                response or a top-level ``{"status": "err"}`` payload. The
-                error carries the order's cloid when it was assigned.
+            ExecutionRejection: If the order is refused locally before anything
+                is signed or sent — an unsupported venue, an off-grid size or
+                price, a malformed asset id or an unsupported time-in-force.
+            ExecutionError: On transport failure, a non-200 response or a
+                top-level ``{"status": "err"}`` payload. The error carries the
+                order's cloid when it was assigned.
         """
         wire = convert_order(order)
         action = order_action(wire)

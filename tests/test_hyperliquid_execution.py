@@ -13,7 +13,7 @@ import httpx
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import StandardOrder, TimeInForce
 from src.venues.hyperliquid.execution import (
     MIN_NOTIONAL,
@@ -273,7 +273,7 @@ class HyperliquidIocWireTests(unittest.IsolatedAsyncioTestCase):
 
     def test_below_minimum_notional_is_rejected_locally(self) -> None:
         """Report a sub-1 USDC IOC order before anything is signed or sent."""
-        with self.assertRaisesRegex(ExecutionError, "USDC minimum"):
+        with self.assertRaisesRegex(ExecutionRejection, "USDC minimum"):
             convert_order(_order(size="20", price="0.04", tif="ioc"))
 
     def test_exactly_the_minimum_notional_is_accepted(self) -> None:

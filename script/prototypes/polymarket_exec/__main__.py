@@ -35,7 +35,7 @@ from script.prototypes.polymarket_exec.config import (
     load_wallet,
 )
 from src.common.logs import setup_logging
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import (
     CancelResult,
     Direction,
@@ -340,6 +340,9 @@ def _place(args: argparse.Namespace) -> None:
                     neg_risk=args.neg_risk,
                 )
             )
+        except ExecutionRejection as exc:
+            logger.error("build refused before transmission: {}", exc)
+            raise SystemExit(1) from None
         except ExecutionError as exc:
             logger.error("{}", exc)
             raise SystemExit(1) from None
@@ -354,6 +357,9 @@ def _place(args: argparse.Namespace) -> None:
                 neg_risk=args.neg_risk,
             )
         )
+    except ExecutionRejection as exc:
+        logger.error("place refused before transmission: {}", exc)
+        raise SystemExit(1) from None
     except ExecutionError as exc:
         logger.error("place failed: {}", exc)
         raise SystemExit(1) from None

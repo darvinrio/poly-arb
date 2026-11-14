@@ -13,7 +13,10 @@ auth in :mod:`src.venues.polymarket.auth`. :class:`PolymarketExecutionClient`
 owns one lazily created long-lived ``httpx.AsyncClient`` and derives its L2
 credentials once, on first authenticated use. Exactly one POST is issued per
 call and nothing is ever retried: an allowance or transport failure surfaces as
-an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
+an :class:`~src.execution.client.ExecutionError`, never a silent resubmit, and a
+request the signing step itself refuses surfaces as
+:class:`~src.execution.client.ExecutionRejection`, which proves nothing reached
+the CLOB. v1 is
 limit-only and mainnet only: ``gtc`` is GTC, ``alo`` is GTC plus post-only, and
 the common ``ioc`` maps to the CLOB's fill-or-kill ``FAK``, whose unfilled
 quantity the exchange cancels itself. FAK is a POST-body control only — the
@@ -58,7 +61,7 @@ from eth_utils.address import to_checksum_address
 from loguru import logger
 from msgspec import Struct
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import (
     CancelResult,
     ExecutionVenue,
@@ -318,7 +321,9 @@ def build_signed_order(
     Validation fails closed: an off-grid price, a size ≤ 0, a price outside
     ``[0, 1]`` or with more than 3 decimals, a reduce-only request (the CLOB
     has no such field) or an unsupported time-in-force is rejected rather than
-    silently adjusted.
+    silently adjusted. Every refusal here happens while the order is being
+    signed, so it raises :class:`~src.execution.client.ExecutionRejection`: the
+    CLOB never saw the request and no share can exist.
 
     Args:
         order: The standardized limit order.
@@ -333,21 +338,25 @@ def build_signed_order(
         The signed order with its wire order type and post-only flag.
 
     Raises:
-        ExecutionError: If the venue is unsupported or any constraint is broken.
+        ExecutionRejection: If the venue is unsupported or any constraint is
+            broken before transmission.
     """
     if order.venue != "polymarket":
-        raise ExecutionError(f"unsupported venue: {order.venue!r}")
-    asset_id = validate_asset_id(order.asset_id)
-    _validate_size(order.size)
-    _validate_price(order.price)
+        raise ExecutionRejection(f"unsupported venue: {order.venue!r}")
     if order.reduce_only:
-        raise ExecutionError("reduce_only is not supported for Polymarket")
-    validate_price_on_tick_grid(order.price, tick_size, "price")
-    order_type, post_only = resolve_tif(order.tif)
-    side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
-    maker_amount, taker_amount = compute_limit_order_amounts(
-        price=order.price, size=order.size, side=side, tick_size=tick_size
-    )
+        raise ExecutionRejection("reduce_only is not supported for Polymarket")
+    try:
+        asset_id = validate_asset_id(order.asset_id)
+        _validate_size(order.size)
+        _validate_price(order.price)
+        validate_price_on_tick_grid(order.price, tick_size, "price")
+        order_type, post_only = resolve_tif(order.tif)
+        side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
+        maker_amount, taker_amount = compute_limit_order_amounts(
+            price=order.price, size=order.size, side=side, tick_size=tick_size
+        )
+    except ExecutionError as exc:
+        raise ExecutionRejection(str(exc)) from exc
     protocol_version: ProtocolVersion = "3" if is_v2_position_id(asset_id) else "2"
     signature_type = resolve_signature_type(account, wallet)
     unsigned = UnsignedOrder(
@@ -999,11 +1008,13 @@ class PolymarketExecutionClient:
             The signed order with its wire order type and post-only flag.
 
         Raises:
-            ExecutionError: If the venue or order is invalid, or metadata or
-                signing fails.
+            ExecutionRejection: If the venue or order is invalid; nothing was
+                signed away or transmitted.
+            ExecutionError: If market metadata cannot be resolved, or signing
+                itself fails.
         """
         if order.venue != "polymarket":
-            raise ExecutionError(f"unsupported venue: {order.venue!r}")
+            raise ExecutionRejection(f"unsupported venue: {order.venue!r}")
         metadata = await self._resolve_market_metadata(
             order.asset_id, tick_size=tick_size, neg_risk=neg_risk
         )
@@ -1035,9 +1046,13 @@ class PolymarketExecutionClient:
             The per-order result: resting, filled, pending or rejected.
 
         Raises:
-            ExecutionError: On validation failure, transport failure, a non-200
-                response or an auth failure. An allowance rejection carries the
-                CLOB's message, which names the offending spender.
+            ExecutionRejection: If the order is refused locally while being
+                signed — a malformed asset id, an off-grid size or price, a
+                reduce-only request or an unsupported time-in-force. Nothing
+                reached the CLOB and no share can exist.
+            ExecutionError: On metadata read failure, transport failure, a
+                non-200 response or an auth failure. An allowance rejection
+                carries the CLOB's message, which names the offending spender.
         """
         signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
         credentials = await self._ensure_credentials()

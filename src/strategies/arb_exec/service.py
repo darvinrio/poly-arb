@@ -72,7 +72,12 @@ get their own ``ExposureReport`` — only when a pass leaves the pair flat or is
 terminal rung — and credit or charge the balance ledger when the venue confirms
 them. Adopting an existing position remains deferred.
 
-Failures are reported, never retried or cancelled — with one exception. Every
+Failures are reported, never retried or cancelled — with one exception. A leg the
+client refuses *before* transmission — an off-grid size, an unsupported
+time-in-force, a malformed asset id — is reported as ``error`` and contributes
+nothing to the ledger, because the venue never saw the request; only a failure
+raised after submission (a transport timeout, a non-200, a venue error) is
+``unknown`` and held conservatively. Every
 order this service submits is immediate-or-cancel, so a venue answer that leaves
 a leg ``LIVE`` (resolved to ``resting``) is an anomaly: after
 ``risk.unresolved_grace_ms`` the run cancels that order once per
@@ -116,7 +121,12 @@ from script.arb_exec.config import (
 from src.common.models import Book, Venue
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages, Subscriber
-from src.execution.client import ExecutionClient, ExecutionError, OrderResolvable
+from src.execution.client import (
+    ExecutionClient,
+    ExecutionError,
+    ExecutionRejection,
+    OrderResolvable,
+)
 from src.execution.models import Direction, OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
@@ -412,6 +422,45 @@ def _ambiguous_leg(
         status="unknown",
         direction=direction,
         client_order_id=exc.client_order_id if isinstance(exc, ExecutionError) else None,
+        error=str(exc),
+        submitted_ts_ms=submitted_ms,
+        resolved_ts_ms=resolved_ms,
+    )
+
+
+def _rejected_leg(
+    leg: PlannedLeg,
+    exc: ExecutionRejection,
+    submitted_ms: int,
+    resolved_ms: int,
+    direction: Direction = "buy",
+) -> ExecutionLegReport:
+    """Report a leg a client refused before anything reached the venue.
+
+    The refusal came from the client's own conversion, so the order was never
+    signed away and no fill is possible. The leg is reported ``error`` — the
+    same status a venue rejection carries — with the client's message and no
+    order id: there is no order to reconcile, cancel or hold, and the ledger
+    must attribute no quantity to this asset.
+
+    Args:
+        leg: The leg request the client refused.
+        exc: The rejection raised by the venue client.
+        submitted_ms: Local epoch milliseconds the submission was prepared at.
+        resolved_ms: Local epoch milliseconds the refusal surfaced at.
+        direction: The side that was submitted, so an exit leg describes itself.
+
+    Returns:
+        The leg's report, marked ``error`` with the client's message and no ids.
+    """
+    return ExecutionLegReport(
+        venue=leg.venue,
+        asset_id=leg.asset_id,
+        requested_size=leg.size,
+        price=leg.price,
+        requested_notional=leg.notional,
+        status="error",
+        direction=direction,
         error=str(exc),
         submitted_ts_ms=submitted_ms,
         resolved_ts_ms=resolved_ms,
@@ -1068,6 +1117,9 @@ class ArbExecutionService(Publisher, Subscriber):
         absence clear may release the hold; this routine just closes the window
         in which a phantom can fill. ``risk.cancel_stuck_fak = false`` disables
         the whole recovery for an operator who would rather hold and escalate.
+        The one-cancel latch is claimed when the cancel is accepted for
+        transmission: a client that refuses the request locally releases the
+        claim, so a malformed order id does not consume the pair's one cancel.
 
         Args:
             leg: The unresolved leg whose venue still reports it as working.
@@ -1094,6 +1146,16 @@ class ArbExecutionService(Publisher, Subscriber):
         self._cancelled.add(key)
         try:
             cancelled = await client.cancel(leg.venue, leg.asset_id, leg.oid_text)
+        except ExecutionRejection as exc:
+            self._cancelled.discard(key)
+            logger.warning(
+                "stuck FAK {} {} oid={}: cancel refused before transmission: {}",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+                exc,
+            )
+            return f"stuck FAK cancel refused before transmission: {exc}"
         except Exception as exc:
             logger.warning(
                 "stuck FAK {} {} oid={}: cancel after {}ms failed: {!r}",
@@ -1815,21 +1877,20 @@ class ArbExecutionService(Publisher, Subscriber):
         except PreflightError as exc:
             return [], f"pair {pair.id} completion unfunded: {exc}"
         try:
-            placed = [(request, self._client(request.venue)) for request in requests]
+            placed_pairs = [(request, self._client(request.venue)) for request in requests]
         except PreflightError as exc:
             self._release_reservation(reservation)
             return [], f"pair {pair.id} completion refused: {exc}"
         try:
-            legs = list(
-                await asyncio.gather(
-                    *(
-                        self._place(request, client, direction="buy", reduce_only=False)
-                        for request, client in placed
-                    )
+            placed = await asyncio.gather(
+                *(
+                    self._place(request, client, direction="buy", reduce_only=False)
+                    for request, client in placed_pairs
                 )
             )
         finally:
             self._release_reservation(reservation)
+        legs = [report for report, _transmitted in placed]
         await self._apply_cash(self._ledger, pair.id, legs)
         return legs, None
 
@@ -1841,6 +1902,12 @@ class ArbExecutionService(Publisher, Subscriber):
         proven: set[str],
     ) -> list[ExecutionLegReport]:
         """Sell every over-held leg whose fill the venue confirmed, once each.
+
+        The pair's single exit latch is claimed when the sell is accepted for
+        transmission, never when it is merely built: a client that refuses the
+        request locally (an off-grid size, an unsupported venue) raises before
+        anything is sent, so that refusal leaves the one permitted exit unspent
+        and the residual is retried on a later rung rather than burned.
 
         Args:
             pair: The latched pair being unwound.
@@ -1887,7 +1954,6 @@ class ArbExecutionService(Publisher, Subscriber):
                     f" {HL_MIN_NOTIONAL} USDC minimum, residual {residual} left latched"
                 )
                 continue
-            self._exited.add((leg.venue, leg.asset_id))
             request = PlannedLeg(
                 venue=leg.venue,
                 asset_id=leg.asset_id,
@@ -1895,14 +1961,20 @@ class ArbExecutionService(Publisher, Subscriber):
                 size=residual,
                 notional=notional,
             )
-            exits.append(
-                await self._place(
-                    request,
-                    client,
-                    direction="sell",
-                    reduce_only=leg.venue == "hyperliquid",
-                )
+            exit_leg, transmitted = await self._place(
+                request,
+                client,
+                direction="sell",
+                reduce_only=leg.venue == "hyperliquid",
             )
+            if transmitted:
+                self._exited.add((leg.venue, leg.asset_id))
+            else:
+                reasons.append(
+                    f"{leg.venue} {leg.asset_id}: exit refused before transmission"
+                    f" ({exit_leg.error}), residual {residual} left latched"
+                )
+            exits.append(exit_leg)
         return exits
 
     async def _exit_refusal(
@@ -2453,10 +2525,13 @@ class ArbExecutionService(Publisher, Subscriber):
             client: The armed client for the leg's venue.
 
         Returns:
-            The leg's report from the venue's own result, or an ``unknown`` report
-            when the submission's outcome could not be established.
+            The leg's report from the venue's own result, an ``unknown`` report
+            when the submission's outcome could not be established, or an
+            ``error`` report when the client refused the request before sending
+            it.
         """
-        return await self._place(leg, client, direction="buy", reduce_only=False)
+        report, _transmitted = await self._place(leg, client, direction="buy", reduce_only=False)
+        return report
 
     async def _place(
         self,
@@ -2465,8 +2540,13 @@ class ArbExecutionService(Publisher, Subscriber):
         *,
         direction: Direction,
         reduce_only: bool,
-    ) -> ExecutionLegReport:
+    ) -> tuple[ExecutionLegReport, bool]:
         """Submit one IOC limit order exactly once and capture the venue's answer.
+
+        A client rejection raised while the request is being signed is mapped to
+        an ``error`` leg: the request never reached the venue, so no quantity can
+        exist and the caller must not claim a latch for it. Every other failure
+        is still ``unknown``, because the order may have left the process.
 
         Args:
             leg: The sized request: quantity, limit price and notional.
@@ -2476,8 +2556,9 @@ class ArbExecutionService(Publisher, Subscriber):
                 this order; set on Hyperliquid sells.
 
         Returns:
-            The leg's report from the venue's own result, or an ``unknown`` report
-            when the submission's outcome could not be established.
+            The leg's report and whether the request was accepted for
+            transmission — false only for a local rejection, which is the one
+            outcome that proves nothing left the process.
         """
         order = StandardOrder(
             venue=leg.venue,
@@ -2492,6 +2573,15 @@ class ArbExecutionService(Publisher, Subscriber):
         submitted_ms = _now_ms()
         try:
             result = await client.place_order(order)
+        except ExecutionRejection as exc:
+            logger.warning(
+                "execution request rejected before transmission for {} {} {}: {}",
+                direction,
+                leg.venue,
+                leg.asset_id,
+                exc,
+            )
+            return _rejected_leg(leg, exc, submitted_ms, _now_ms(), direction), False
         except Exception as exc:
             logger.warning(
                 "execution submission is ambiguous for {} {} {}: {!r}",
@@ -2500,8 +2590,8 @@ class ArbExecutionService(Publisher, Subscriber):
                 leg.asset_id,
                 exc,
             )
-            return _ambiguous_leg(leg, exc, submitted_ms, _now_ms(), direction)
-        return _submitted_leg(leg, result, submitted_ms, _now_ms(), direction)
+            return _ambiguous_leg(leg, exc, submitted_ms, _now_ms(), direction), True
+        return _submitted_leg(leg, result, submitted_ms, _now_ms(), direction), True
 
     def _skipped(self, signal: ArbSignal, now_ms: int, message: str) -> ExecutionReport:
         """Build the report for a signal that produced no order at all.

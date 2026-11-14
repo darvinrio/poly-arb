@@ -24,7 +24,7 @@ from loguru import logger
 
 from script.prototypes.hyperliquid_exec.config import load_account, load_client
 from src.common.logs import setup_logging
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import (
     CancelResult,
     Direction,
@@ -97,7 +97,7 @@ def _log_wire(order: StandardOrder) -> None:
     """
     try:
         wire = convert_order(order)
-    except ExecutionError as exc:
+    except (ExecutionError, ExecutionRejection) as exc:
         logger.error("{}", exc)
         raise SystemExit(1) from None
     logger.info(
@@ -192,6 +192,9 @@ def _place(args: argparse.Namespace) -> None:
         raise SystemExit(1) from None
     try:
         result = asyncio.run(_submit(client, order))
+    except ExecutionRejection as exc:
+        logger.error("place refused before transmission: {}", exc)
+        raise SystemExit(1) from None
     except ExecutionError as exc:
         logger.error("place failed (cloid {}): {}", exc.client_order_id, exc)
         raise SystemExit(1) from None
