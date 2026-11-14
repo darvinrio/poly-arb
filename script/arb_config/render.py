@@ -32,6 +32,7 @@ from script.arb_config.models import (
     decode_card,
 )
 from script.arb_exec.config import (
+    DEFAULT_CANCEL_STUCK_FAK,
     DEFAULT_EXIT_BOOK_MAX_AGE_MS,
     DEFAULT_EXIT_MODE,
     DEFAULT_MAX_EXIT_SLIPPAGE,
@@ -364,6 +365,8 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             "   # spacing between persistent repair passes",
             f'unresolved_grace_ms = "{DEFAULT_UNRESOLVED_GRACE_MS}"'
             "   # age a missing order record must reach before a hold may clear",
+            f"cancel_stuck_fak = {'true' if DEFAULT_CANCEL_STUCK_FAK else 'false'}"
+            "   # cancel a FAK the venue still reports live after the grace",
             "",
             "[polymarket]",
             "assets = [",

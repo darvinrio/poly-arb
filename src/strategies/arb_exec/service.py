@@ -68,10 +68,15 @@ get their own ``ExposureReport`` — only when a pass leaves the pair flat or is
 terminal rung — and credit or charge the balance ledger when the venue confirms
 them. Adopting an existing position remains deferred.
 
-Failures are reported, never retried or cancelled. A leg whose submission
-outcome could not be established is ``unknown`` and keeps the client order id it
-was sent with, and a leg that filled while another did not leaves the exposure
-visible as a ``partial`` pair and latched. A venue that answered ``pending`` or
+Failures are reported, never retried or cancelled — with one exception. Every
+order this service submits is immediate-or-cancel, so a venue answer that leaves
+a leg ``LIVE`` (resolved to ``resting``) is an anomaly: after
+``risk.unresolved_grace_ms`` the run cancels that order once per
+``(venue, asset)`` per run behind ``risk.cancel_stuck_fak``, logs the result and
+keeps the provisional hold, because a cancel does not prove no fill. A leg whose
+submission outcome could not be established is ``unknown`` and keeps the client
+order id it was sent with, and a leg that filled while another did not leaves the
+exposure visible as a ``partial`` pair and latched. A venue that answered ``pending`` or
 ``resting`` is re-read from that venue's own order-status endpoint before the
 attempt is published and again at the top of every repair pass, so a delayed leg
 becomes a real holding or a proven non-fill before any repair decides; while it
@@ -623,6 +628,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._breaker_tripped: bool = False
         self._books: dict[tuple[Venue, str], Book] = {}
         self._exited: set[tuple[Venue, str]] = set()
+        self._cancelled: set[tuple[Venue, str]] = set()
         self._provisional: dict[PositionKey, tuple[Decimal, Decimal]] = {}
         self._repair_attempts: dict[int, int] = {}
         self._latched_trigger: dict[int, ExecutionReport] = {}
@@ -987,7 +993,9 @@ class ArbExecutionService(Publisher, Subscriber):
         not a read failure but a candidate for clearance, and only a candidate:
         the absence rule in :meth:`_absent_leg` decides whether the hold may be
         released, because a ``delayed`` order can legitimately have no record
-        yet.
+        yet. A venue that keeps answering ``LIVE`` for an order submitted
+        immediate-or-cancel is an anomaly, and :meth:`_cancel_stuck_fak` cancels
+        it once the grace has elapsed.
 
         Args:
             leg: A leg report from the attempt or the stored repair trigger.
@@ -997,7 +1005,8 @@ class ArbExecutionService(Publisher, Subscriber):
             cleared to ``error`` when absence was proven, or the leg unchanged
             when it is not unresolved, carries no order id, its venue has no
             :class:`~src.execution.client.OrderResolvable` client, or the read
-            failed.
+            failed. A leg the venue still reports as ``LIVE`` keeps that status,
+            with any stuck-FAK cancel noted in its ``error``.
         """
         if leg.status not in _UNRESOLVED_LEG_STATUSES or leg.oid_text is None:
             return leg
@@ -1011,6 +1020,11 @@ class ArbExecutionService(Publisher, Subscriber):
             return await self._absent_leg(leg, client, result)
         requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
         status = _leg_status(result, requested)
+        error = result.error
+        if status == "resting":
+            cancel_note = await self._cancel_stuck_fak(leg)
+            if cancel_note is not None:
+                error = f"{error}; {cancel_note}" if error else cancel_note
         logger.info(
             "resolve {} {} oid={}: venue status={} leg status={} size={} avg_px={}",
             leg.venue,
@@ -1026,9 +1040,110 @@ class ArbExecutionService(Publisher, Subscriber):
             status=status,
             filled_size=result.filled_size,
             avg_price=result.avg_price,
-            error=result.error,
+            error=error,
             resolved_ts_ms=_now_ms(),
         )
+
+    async def _cancel_stuck_fak(self, leg: ExecutionLegReport) -> str | None:
+        """Cancel an order the venue reports as still working despite its FAK.
+
+        Every buy and sell this service submits is immediate-or-cancel, so a
+        ``LIVE`` answer (resolved to ``resting``) describes an order that is
+        resting when it should never rest, and it could match at any time —
+        including after a restart has forgotten it. Once the leg is at least
+        ``risk.unresolved_grace_ms`` old the run cancels it through the venue's
+        own :meth:`ExecutionClient.cancel` seam, at most once per
+        ``(venue, asset)`` per run: the set is claimed before the cancel is sent,
+        so a failed cancel is not retried either.
+
+        The provisional hold is deliberately untouched. A cancel that arrives
+        after the match changes nothing, so only a terminal status read or an
+        absence clear may release the hold; this routine just closes the window
+        in which a phantom can fill. ``risk.cancel_stuck_fak = false`` disables
+        the whole recovery for an operator who would rather hold and escalate.
+
+        Args:
+            leg: The unresolved leg whose venue still reports it as working.
+
+        Returns:
+            One line of evidence for the leg's ``error`` text — the cancel
+            result and the position read that followed it — or None when the
+            switch is off, the grace has not elapsed, or the instrument was
+            already cancelled this run.
+        """
+        if not self._risk.cancel_stuck_fak or self._clients is None:
+            return None
+        if leg.submitted_ts_ms is None or leg.oid_text is None:
+            return None
+        age_ms = _now_ms() - leg.submitted_ts_ms
+        if age_ms < self._risk.unresolved_grace_ms:
+            return None
+        key = (leg.venue, leg.asset_id)
+        if key in self._cancelled:
+            return None
+        client = self._clients.get(leg.venue)
+        if client is None:
+            return None
+        self._cancelled.add(key)
+        try:
+            cancelled = await client.cancel(leg.venue, leg.asset_id, leg.oid_text)
+        except Exception as exc:
+            logger.warning(
+                "stuck FAK {} {} oid={}: cancel after {}ms failed: {!r}",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+                age_ms,
+                exc,
+            )
+            return f"stuck FAK cancel after {age_ms}ms failed: {exc!r}"
+        held = "unread"
+        try:
+            positions = await client.open_positions([leg.asset_id])
+        except Exception as exc:
+            logger.warning(
+                "stuck FAK {} {} oid={}: position read after cancel failed: {!r}",
+                leg.venue,
+                leg.asset_id,
+                leg.oid_text,
+                exc,
+            )
+        else:
+            held = _text(positions.get(leg.asset_id))
+        logger.info(
+            "stuck FAK {} {} oid={}: LIVE after {}ms; cancel {} ({}), holding {}",
+            leg.venue,
+            leg.asset_id,
+            leg.oid_text,
+            age_ms,
+            cancelled.status,
+            cancelled.error or "no error",
+            held,
+        )
+        return f"stuck FAK cancelled after {age_ms}ms: {cancelled.status}, holding {held}"
+
+    def _cancel_witnesses(self, trigger: ExecutionReport) -> list[ExecutionLegReport]:
+        """Collect the unresolved legs this run cancelled, for a latched report.
+
+        A cancel is a state-changing venue call, so it is reported like one: any
+        leg of the trigger whose instrument is in the cancel set and which is
+        still unresolved rides along in the terminal ``failed`` report's legs.
+        Its status stays unresolved — the hold is untouched — and its ``error``
+        names the cancel and the position read that followed it, so the recovery
+        reaches Telegram and the dataset instead of living only in the log.
+
+        Args:
+            trigger: The resolved trigger of the pass being reported.
+
+        Returns:
+            The cancelled, still-unresolved legs, in trigger order.
+        """
+        return [
+            leg
+            for leg in trigger.legs
+            if leg.status in _UNRESOLVED_LEG_STATUSES
+            and (leg.venue, leg.asset_id) in self._cancelled
+        ]
 
     async def _absent_leg(
         self, leg: ExecutionLegReport, client: ExecutionClient, result: OrderResult
@@ -1363,7 +1478,9 @@ class ArbExecutionService(Publisher, Subscriber):
         A pass reports only when it changes what the operator can do: leaving the
         pair flat publishes its one ``ExposureReport``, and the terminal rung
         still latched publishes one ``failed`` report. Every intermediate latched
-        pass is a log line. A pair that goes flat drops its ladder state and its
+        pass is a log line. That terminal report also carries any leg this run
+        cancelled as a stuck FAK (:meth:`_cancel_witnesses`), so the cancel is a
+        reported transaction. A pair that goes flat drops its ladder state and its
         stored trigger, so a second incident on the same pair starts again at
         rung 1. A pair that exhausts the ladder keeps its trigger and moves to the
         watch set instead: its remaining rungs are spent, so it is resolved but
@@ -1412,6 +1529,8 @@ class ArbExecutionService(Publisher, Subscriber):
         flat = pair_is_flat(pair, self._held)
         if not flat and not reasons:
             reasons.append(f"residual {after} USDC left latched")
+        if not flat:
+            repairs.extend(self._cancel_witnesses(trigger))
         exhausted = not flat and attempt >= total
         if flat or exhausted:
             action: ExposureAction = "failed" if not flat else ("unwound" if exits else "completed")

@@ -73,6 +73,9 @@ DEFAULT_REPAIR_INTERVAL_MS: Final[str] = "2000"
 DEFAULT_UNRESOLVED_GRACE_MS: Final[str] = "5000"
 """Default age a missing order record must reach before a hold may be cleared."""
 
+DEFAULT_CANCEL_STUCK_FAK: Final[bool] = True
+"""Default: cancel an immediate-or-cancel order its venue still reports as live."""
+
 ExitMode = Literal["complete_else_unwind", "unwind"]
 """How an unmatched residual is repaired; v1 only sells the over-held leg."""
 
@@ -114,6 +117,7 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     repair_costs: list[str] = msgspec.field(default_factory=lambda: list(DEFAULT_REPAIR_COSTS))
     repair_interval_ms: str = DEFAULT_REPAIR_INTERVAL_MS
     unresolved_grace_ms: str = DEFAULT_UNRESOLVED_GRACE_MS
+    cancel_stuck_fak: bool = DEFAULT_CANCEL_STUCK_FAK
 
 
 class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -193,6 +197,7 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     repair_costs: tuple[Decimal, ...] = tuple(Decimal(cost) for cost in DEFAULT_REPAIR_COSTS)
     repair_interval_ms: int = int(DEFAULT_REPAIR_INTERVAL_MS)
     unresolved_grace_ms: int = int(DEFAULT_UNRESOLVED_GRACE_MS)
+    cancel_stuck_fak: bool = DEFAULT_CANCEL_STUCK_FAK
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -711,6 +716,8 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
     unresolved_grace_ms = _parse_integer(config.unresolved_grace_ms, "risk.unresolved_grace_ms")
     if unresolved_grace_ms <= 0:
         raise ConfigError(f"risk.unresolved_grace_ms must be > 0: {config.unresolved_grace_ms!r}")
+    if not isinstance(config.cancel_stuck_fak, bool):
+        raise ConfigError(f"risk.cancel_stuck_fak must be a bool: {config.cancel_stuck_fak!r}")
     return ResolvedRisk(
         max_unmatched_usdc=threshold,
         exit_mode=exit_mode,
@@ -721,6 +728,7 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         repair_costs=repair_costs,
         repair_interval_ms=repair_interval_ms,
         unresolved_grace_ms=unresolved_grace_ms,
+        cancel_stuck_fak=config.cancel_stuck_fak,
     )
 
 
