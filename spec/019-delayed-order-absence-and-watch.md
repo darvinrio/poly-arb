@@ -273,7 +273,7 @@ human reviews this spec and explicitly authorizes it.
 | 3 | Watched spent pair: `_watching`, entered on exhaustion instead of dropping the latch, resolving only, leaving on flat | A pair exhausted while its leg is still `pending` publishes exactly one `failed` and then nothing; when the CLOB later answers `CANCELED` (or absence clears) the pair publishes exactly one `completed` with `legs=[]` and is tradable again with no restart; no order of any kind is built from a watched pair; a pair that never answers publishes nothing further until the run ends | `1e0a77c` |
 | 4 | Stuck-FAK cancel: `_cancelled`, the once-per-instrument cancel behind `risk.cancel_stuck_fak`, the log and its exposure-report leg | An anomalous `LIVE` answer on a Polymarket FAK older than the grace produces one cancel for that oid with its result logged, the leg's hold is kept until a terminal read, and no second cancel of the same instrument is attempted; `risk.cancel_stuck_fak = false` suppresses the cancel and keeps the current behaviour; the recovery is visible in `exposure_report` | `b6c72f6` |
 | 5 | Report truth: the two exhaustion variants and the unverified-basis completion note | The two shapes produce visibly different Telegram `EXPOSURE` messages (flatten-at-venue vs nothing-proven), and a completion whose basis included an unresolved leg carries the note while remaining `completed`/`flat`; `execution_report`/`exposure_report` parquet schemas are unchanged | `4d6df85` |
-| 6 | Final verification | `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; `--validate`, `--dry-run` and `--test-alert` behave as before; the operator has read the retrospective and any new `PAPERCUTS.md` entries | — |
+| 6 | Final verification | `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; `--validate`, `--dry-run` and `--test-alert` behave as before; the operator has read the retrospective and any new `PAPERCUTS.md` entries | deferred |
 
 Each row is a separate permission gate. The human reviews and commits each
 completed task before the next row begins; commit hashes are back-filled only
@@ -285,3 +285,7 @@ after the human commits. Task 1 is the hotfix and may ship on its own, with task
 - 2026-11-14 — First draft, from the 2026-11-14 22:40 incident: the hotfix veto
   is task 1, absence-with-evidence is the cure, `_watching` keeps a spent pair
   honest, and the stuck-FAK cancel closes the restart-forgets-a-live-order hole.
+- 2026-11-14 — Tasks 1-5 implemented and committed. Task 6 (final verification)
+  deferred to the operator: the four lint/type checks and `--validate` pass, but
+  `--dry-run` and `--test-alert` are left for the next operator session, and the
+  retrospective and `PAPERCUTS.md` review are the human's call.
