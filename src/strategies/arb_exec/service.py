@@ -127,6 +127,7 @@ from src.execution.client import (
     ExecutionRejection,
     OrderResolvable,
 )
+from src.execution.grid import GridError, coarsest_step, quantize_buy, quantize_sell, size_step
 from src.execution.models import Direction, OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
@@ -1760,6 +1761,32 @@ class ArbExecutionService(Publisher, Subscriber):
             tail = "nothing is proven held; no venue action: waiting for the order-status answer"
         return f"repair attempts exhausted ({used}/{total}): {tail}; {detail}"
 
+    def _pair_size_step(self, pair: ResolvedPair) -> Decimal:
+        """Return the coarsest size increment every leg of a pair accepts.
+
+        The entry planner sizes a pair on this same step, so a repair request
+        lands on the grids the entry would have used: the coarse leg is always a
+        whole number of its steps and the fine leg absorbs the difference.
+
+        Args:
+            pair: The pair whose legs are read.
+
+        Returns:
+            The coarsest step across the pair's legs.
+
+        Raises:
+            GridError: If any leg's size grid cannot be derived from its
+                configured metadata.
+        """
+        steps: list[Decimal] = []
+        for leg in pair.legs:
+            tick_size = None
+            if leg.venue == "polymarket":
+                market = self._metadata.get(leg.asset_id)
+                tick_size = None if market is None else market.tick_size
+            steps.append(size_step(leg.venue, tick_size))
+        return coarsest_step(steps)
+
     def _completion_candidates(
         self,
         pair: ResolvedPair,
@@ -1779,18 +1806,40 @@ class ArbExecutionService(Publisher, Subscriber):
         quantity at entry and missing quantity at the live ask must stay strictly
         below this pass's ladder ceiling.
 
+        Every buy is quantized onto the pair's coarsest size grid before the
+        request is built — nearest step, halves down — because a venue fill
+        quantity is not a size any other venue can accept. A quantity below one
+        step builds no order at all and is reported as dust; the residual stays
+        latched for the flatness test rather than being chased by a sub-step buy.
+
         Args:
             pair: The latched pair being completed.
             trigger_legs: The triggering attempt's leg reports by asset id.
             ceiling: This repair attempt's maximum blended completion cost.
 
         Returns:
-            The IOC buy requests for the missing legs and the refusal reasons;
-            exactly one of the two is non-empty unless the pair is already flat.
+            The IOC buy requests for the missing legs and the refusal reasons.
+            A request and a reason can both come back in the dust case: the
+            quantized legs are ordered while the sub-step remainder is recorded
+            as a written-off explanation rather than chased by another order.
         """
         missing = missing_quantities(pair, self._held)
         if not missing:
             return [], []
+        try:
+            step = self._pair_size_step(pair)
+        except GridError as exc:
+            return [], [f"pair {pair.id}: a leg's size grid is unknown ({exc}), completion refused"]
+        sized = [(leg, quantize_buy(quantity, step)) for leg, quantity in missing]
+        dust = [
+            f"{pair.id} {leg.venue} {leg.asset_id}: missing {quantity} is below one {step}"
+            " size step, dust left latched and no order built"
+            for (leg, quantity), (_, quantized) in zip(missing, sized, strict=True)
+            if quantized == 0
+        ]
+        requests_missing = [(leg, quantized) for leg, quantized in sized if quantized > 0]
+        if not requests_missing:
+            return [], dust
         unestablished = [
             leg
             for leg in trigger_legs.values()
@@ -1804,8 +1853,8 @@ class ArbExecutionService(Publisher, Subscriber):
             ]
         asks: dict[str, Decimal] = {}
         fallbacks: dict[str, Decimal] = {}
-        reasons: list[str] = []
-        for leg, quantity in missing:
+        reasons: list[str] = list(dust)
+        for leg, quantity in requests_missing:
             source = trigger_legs.get(leg.asset_id)
             if (
                 source is None
@@ -1843,8 +1892,8 @@ class ArbExecutionService(Publisher, Subscriber):
                 size=quantity,
                 notional=quantity * asks[leg.asset_id],
             )
-            for leg, quantity in missing
-        ], []
+            for leg, quantity in requests_missing
+        ], dust
 
     async def _complete(
         self, pair: ResolvedPair, requests: Sequence[PlannedLeg]
@@ -1909,6 +1958,11 @@ class ArbExecutionService(Publisher, Subscriber):
         anything is sent, so that refusal leaves the one permitted exit unspent
         and the residual is retried on a later rung rather than burned.
 
+        Every sell is floored onto the pair's coarsest size grid and clamped to
+        the held quantity, so a fractional over-held leg can never oversell into
+        a short the ledger cannot represent. A residual below one step builds no
+        order and is reported as dust.
+
         Args:
             pair: The latched pair being unwound.
             trigger_legs: The triggering attempt's leg reports by asset id.
@@ -1921,6 +1975,11 @@ class ArbExecutionService(Publisher, Subscriber):
             The sell legs that were submitted, in configured leg order.
         """
         exits: list[ExecutionLegReport] = []
+        try:
+            step = self._pair_size_step(pair)
+        except GridError as exc:
+            reasons.append(f"pair {pair.id}: a leg's size grid is unknown ({exc}), no exit built")
+            return []
         for leg, residual in zip(pair.legs, pair_residuals(pair, self._held), strict=True):
             if residual <= 0:
                 continue
@@ -1929,6 +1988,15 @@ class ArbExecutionService(Publisher, Subscriber):
             if reason is not None:
                 reasons.append(reason)
                 continue
+            size = quantize_sell(residual, step)
+            if size == 0:
+                reasons.append(
+                    f"{leg.venue} {leg.asset_id}: residual {residual} is below one {step}"
+                    " size step, dust left latched and no exit built"
+                )
+                continue
+            held = self._held.get((pair.id, leg.asset_id), Decimal(0))
+            size = min(size, held)
             book = self._fresh_book(leg.venue, leg.asset_id)
             client = None if self._clients is None else self._clients.get(leg.venue)
             if source is None or book is None or client is None:
@@ -1947,7 +2015,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     f" residual {residual} left latched"
                 )
                 continue
-            notional = residual * bid
+            notional = size * bid
             if leg.venue == "hyperliquid" and notional < HL_MIN_NOTIONAL:
                 reasons.append(
                     f"{leg.venue} {leg.asset_id}: residual notional {notional} below"
@@ -1958,7 +2026,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 venue=leg.venue,
                 asset_id=leg.asset_id,
                 price=bid,
-                size=residual,
+                size=size,
                 notional=notional,
             )
             exit_leg, transmitted = await self._place(
