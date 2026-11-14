@@ -165,6 +165,9 @@ _UNRESOLVED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"res
 _TERMINAL_RESOLVE_STATUSES: Final[frozenset[str]] = frozenset({"filled", "error"})
 """Order-status read answers that end resolution polling for one leg."""
 
+_UNVERIFIED_BASIS_ERROR: Final[str] = "completion basis included an unverified leg"
+"""Report note on a completion levelled against a leg that was once unresolved."""
+
 _INSUFFICIENT_BALANCE_MARKERS: Final[tuple[str, ...]] = (
     "insufficient margin",
     "not enough balance",
@@ -1486,11 +1489,18 @@ class ArbExecutionService(Publisher, Subscriber):
         still latched publishes one ``failed`` report. Every intermediate latched
         pass is a log line. That terminal report also carries any leg this run
         cancelled as a stuck FAK (:meth:`_cancel_witnesses`), so the cancel is a
-        reported transaction. A pair that goes flat drops its ladder state and its
-        stored trigger, so a second incident on the same pair starts again at
-        rung 1. A pair that exhausts the ladder keeps its trigger and moves to the
-        watch set instead: its remaining rungs are spent, so it is resolved but
-        never traded again until it is flat.
+        reported transaction. Its error text distinguishes a residual the venue
+        vouches for — ``operator action required: flatten pair N at the venue`` —
+        from one nothing proves held, which names no venue action and waits for
+        the order-status answer instead. A pass that levels the pair by buying the
+        missing side while the trigger had only just resolved an unresolved leg
+        keeps ``flat``/``completed`` but carries ``error`` naming that basis, so
+        the dataset and Telegram cannot read it as a fully verified hedge. A pair
+        that goes flat drops its ladder state and its stored trigger, so a second
+        incident on the same pair starts again at rung 1. A pair that exhausts
+        the ladder keeps its trigger and moves to the watch set instead: its
+        remaining rungs are spent, so it is resolved but never traded again until
+        it is flat.
 
         Args:
             trigger: The settled attempt that created the live exposure, or the
@@ -1503,6 +1513,10 @@ class ArbExecutionService(Publisher, Subscriber):
         total = len(self._risk.repair_costs)
         ceiling = self._risk.repair_costs[min(attempt, total) - 1]
         self._repair_attempts[pair.id] = attempt
+        unverified_basis = any(
+            leg.status in _UNRESOLVED_LEG_STATUSES or leg.status == "unknown"
+            for leg in trigger.legs
+        )
         trigger = await self._resolve_report(trigger)
         self._latched_trigger[pair.id] = trigger
         self._consume_provisional(trigger.pair_id, trigger.legs)
@@ -1511,11 +1525,14 @@ class ArbExecutionService(Publisher, Subscriber):
         trigger_legs = {leg.asset_id: leg for leg in trigger.legs}
         reasons: list[str] = []
         repairs: list[ExecutionLegReport] = []
+        proven: set[str] = set()
+        completion_legs: list[ExecutionLegReport] = []
         if self._risk.exit_mode == "complete_else_unwind":
             requests, refusals = self._completion_candidates(pair, trigger_legs, ceiling)
             reasons.extend(refusals)
             if requests:
                 legs, refusal = await self._complete(pair, requests)
+                completion_legs = legs
                 repairs.extend(legs)
                 apply_legs(self._held, self._cost_basis, pair.id, legs)
                 if refusal is not None:
@@ -1527,7 +1544,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     )
         exits: list[ExecutionLegReport] = []
         if not pair_is_flat(pair, self._held):
-            exits = await self._unwind(pair, trigger_legs, reasons)
+            exits = await self._unwind(pair, trigger_legs, reasons, proven)
             repairs.extend(exits)
             apply_legs(self._held, self._cost_basis, pair.id, exits)
         after = pair_exposure(pair, self._held, self._cost_basis)
@@ -1540,6 +1557,10 @@ class ArbExecutionService(Publisher, Subscriber):
         exhausted = not flat and attempt >= total
         if flat or exhausted:
             action: ExposureAction = "failed" if not flat else ("unwound" if exits else "completed")
+            if flat:
+                error = _UNVERIFIED_BASIS_ERROR if unverified_basis and completion_legs else None
+            else:
+                error = self._exhaustion_error(pair, attempt, reasons, proven=bool(proven))
             self._publish_exposure(
                 ExposureReport(
                     pair_id=pair.id,
@@ -1551,7 +1572,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     started_ts_ms=started_ms,
                     completed_ts_ms=_now_ms(),
                     legs=repairs,
-                    error=None if flat else self._exhaustion_error(pair, attempt, reasons),
+                    error=error,
                 )
             )
         else:
@@ -1641,16 +1662,29 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         )
 
-    def _exhaustion_error(self, pair: ResolvedPair, attempt: int, reasons: Sequence[str]) -> str:
+    def _exhaustion_error(
+        self,
+        pair: ResolvedPair,
+        attempt: int,
+        reasons: Sequence[str],
+        *,
+        proven: bool,
+    ) -> str:
         """Render the terminal repair report's error, naming the spent budget.
 
         Both numbers come from the configured ladder rather than a literal, so
-        the report cannot claim a budget the config no longer grants.
+        the report cannot claim a budget the config no longer grants. The tail
+        depends on the evidence: when a residual is venue-backed the operator has
+        something to flatten, and the text says so; when no leg's holding is
+        proven — the 2026-11-14 phantom — the text names no venue action and
+        points at the missing order-status answer instead, so it never reads like
+        a position the operator must close.
 
         Args:
             pair: The pair still latched after the last rung.
             attempt: The rung that just ran; the spent budget.
             reasons: Why the pass could not leave the pair flat.
+            proven: Whether any residual leg's holding the venue vouched for.
 
         Returns:
             The error text carried by the one ``failed`` report.
@@ -1658,10 +1692,11 @@ class ArbExecutionService(Publisher, Subscriber):
         total = len(self._risk.repair_costs)
         used = min(attempt, total)
         detail = "; ".join(reasons) or "unknown refusal"
-        return (
-            f"repair attempts exhausted ({used}/{total}): operator action required:"
-            f" flatten pair {pair.id} at the venue; {detail}"
-        )
+        if proven:
+            tail = f"operator action required: flatten pair {pair.id} at the venue"
+        else:
+            tail = "nothing is proven held; no venue action: waiting for the order-status answer"
+        return f"repair attempts exhausted ({used}/{total}): {tail}; {detail}"
 
     def _completion_candidates(
         self,
@@ -1803,6 +1838,7 @@ class ArbExecutionService(Publisher, Subscriber):
         pair: ResolvedPair,
         trigger_legs: Mapping[str, ExecutionLegReport],
         reasons: list[str],
+        proven: set[str],
     ) -> list[ExecutionLegReport]:
         """Sell every over-held leg whose fill the venue confirmed, once each.
 
@@ -1810,6 +1846,9 @@ class ArbExecutionService(Publisher, Subscriber):
             pair: The latched pair being unwound.
             trigger_legs: The triggering attempt's leg reports by asset id.
             reasons: Refusal reasons collected for the exposure report.
+            proven: Accumulates the asset id of every residual leg whose holding
+                the venue vouched for, so the terminal report can tell a position
+                to flatten from a hold nothing proves.
 
         Returns:
             The sell legs that were submitted, in configured leg order.
@@ -1819,7 +1858,7 @@ class ArbExecutionService(Publisher, Subscriber):
             if residual <= 0:
                 continue
             source = trigger_legs.get(leg.asset_id)
-            reason = await self._exit_refusal(pair, leg, residual, source)
+            reason = await self._exit_refusal(pair, leg, residual, source, proven)
             if reason is not None:
                 reasons.append(reason)
                 continue
@@ -1872,6 +1911,7 @@ class ArbExecutionService(Publisher, Subscriber):
         leg: ResolvedLeg,
         residual: Decimal,
         source: ExecutionLegReport | None,
+        proven: set[str],
     ) -> str | None:
         """Return why one over-held leg must not be sold, or None when it may be.
 
@@ -1882,18 +1922,24 @@ class ArbExecutionService(Publisher, Subscriber):
         ``pending`` or ``resting`` — by that venue's own position read showing a
         nonzero quantity. That read is evidence, never accounting: zero or a
         failed read proves nothing and leaves the pair latched exactly as an
-        unproven leg did before.
+        unproven leg did before. A proven residual is recorded in ``proven`` on
+        the way, whether or not the exit itself is later refused, because the
+        terminal report must name a holding the operator can flatten.
 
         Args:
             pair: The latched pair that owns the leg.
             leg: The over-held leg.
             residual: The unmatched quantity to sell.
             source: The leg's report from the triggering attempt, if present.
+            proven: Accumulates the asset id of every residual whose holding the
+                venue vouched for.
 
         Returns:
             The refusal reason carried by the exposure report, or None.
         """
-        if source is None or not await self._holding_proven(source):
+        if source is not None and await self._holding_proven(source):
+            proven.add(leg.asset_id)
+        else:
             return (
                 f"{pair.id} {leg.venue} {leg.asset_id}: no confirmed fill,"
                 f" residual {residual} left latched"
