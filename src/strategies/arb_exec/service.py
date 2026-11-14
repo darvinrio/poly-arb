@@ -47,10 +47,14 @@ deduplicated per ``(venue, asset)`` and, once it crosses
 attempt until a restart whose arm read finds every venue flat.
 
 The service also repairs a latched pair from the cached books, persistently and
-graded. Its default mode completes the missing side first: when every missing leg
-has a fresh book and the blended cost is strictly below this attempt's rung of
-``risk.repair_costs``, one IOC buy per missing leg goes through the same balance
-gate as an entry. Otherwise — or when the completion is refused or fills short —
+graded. Its default mode completes the missing side first, but only when every
+leg of the triggering attempt has an established outcome: a ``pending``,
+``resting`` or ``unknown`` leg leaves the pair's true quantity on that side
+unknown, so buying the other side would level a guess. Once the pair's legs are
+all established, completion proceeds when every missing leg has a fresh book and
+the blended cost is strictly below this attempt's rung of
+``risk.repair_costs``, and one IOC buy per missing leg goes through the same
+balance gate as an entry. Otherwise — or when the completion is refused or fills short —
 it sells the residual of a leg whose fill the venue confirmed at the live best
 bid, subject to a price floor and the venue's minimum notional, and never sells
 an ``unknown`` leg it cannot prove it owns. The first rung is the immediate pass
@@ -1453,6 +1457,8 @@ class ArbExecutionService(Publisher, Subscriber):
         """Run one graded repair pass over a latched pair and report if it matters.
 
         The default ``complete_else_unwind`` mode tries to level the pair first:
+        the triggering attempt must have established an outcome for every leg —
+        an unresolved or ``unknown`` leg vetoes the whole completion — and then
         every missing leg needs a fresh book and the blended per-contract cost
         must stay strictly below this attempt's rung of ``risk.repair_costs``.
         Before that decision, every unresolved leg with an order id is resolved
@@ -1665,12 +1671,16 @@ class ArbExecutionService(Publisher, Subscriber):
     ) -> tuple[list[PlannedLeg], list[str]]:
         """Return the buy requests that would level a pair, or why none are built.
 
-        Completion is a buy, never a sell, and only for a leg whose outcome the
-        trigger established: an ``unknown`` or unresolved missing leg is held
-        conservatively and never traded. Every missing leg needs a fresh top ask;
-        the blended per-contract cost of held quantity at entry and missing
-        quantity at the live ask must stay strictly below this pass's ladder
-        ceiling.
+        Completion is a buy, never a sell, and only for a pair whose every leg
+        the trigger established. If **any** leg of the triggering attempt is
+        ``pending``, ``resting`` or ``unknown``, the pair's true quantity on that
+        side is unknown, so buying the other side would level a guess: the whole
+        attempt is vetoed, refused as a reason and no order is built. The veto is
+        re-evaluated from the resolved trigger on every pass, so it lifts by
+        itself the moment resolution returns a terminal answer. Every missing leg
+        then needs a fresh top ask; the blended per-contract cost of held
+        quantity at entry and missing quantity at the live ask must stay strictly
+        below this pass's ladder ceiling.
 
         Args:
             pair: The latched pair being completed.
@@ -1684,6 +1694,17 @@ class ArbExecutionService(Publisher, Subscriber):
         missing = missing_quantities(pair, self._held)
         if not missing:
             return [], []
+        unestablished = [
+            leg
+            for leg in trigger_legs.values()
+            if leg.status in _UNRESOLVED_LEG_STATUSES or leg.status == "unknown"
+        ]
+        if unestablished:
+            return [], [
+                f"{pair.id} {leg.venue} {leg.asset_id}: leg outcome is not established"
+                f" ({leg.status}), pair left latched"
+                for leg in unestablished
+            ]
         asks: dict[str, Decimal] = {}
         fallbacks: dict[str, Decimal] = {}
         reasons: list[str] = []
