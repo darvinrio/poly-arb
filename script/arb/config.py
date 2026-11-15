@@ -27,6 +27,15 @@ DEFAULT_EDGE: Final = "0.01"
 DEFAULT_COOLDOWN_MS: Final = "2000"
 """Default re-arm cooldown in milliseconds when a pair omits ``cooldown_ms``."""
 
+DEFAULT_FEE_BUFFER: Final = "0.02"
+"""Default fee reserve per contract, subtracted from the target in the fire test."""
+
+MIN_COOLDOWN_MS: Final = 1000
+"""Minimum re-arm cooldown a binary complement pair may configure."""
+
+UNIT_WEIGHT: Final = Decimal(1)
+"""The only leg weight a binary ``$1`` complement pair may configure."""
+
 
 class ConfigError(Exception):
     """Raised when the arb config cannot be loaded or is malformed; the CLI exits 1."""
@@ -37,6 +46,7 @@ class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
     edge: str = DEFAULT_EDGE
     cooldown_ms: str = DEFAULT_COOLDOWN_MS
+    fee_buffer: str = DEFAULT_FEE_BUFFER
 
 
 class PolymarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -94,7 +104,12 @@ class ResolvedLeg(msgspec.Struct, frozen=True):
 
 
 class ResolvedPair(msgspec.Struct, frozen=True):
-    """A validated arb pair with ``[arb]`` defaults applied and Decimal math inputs."""
+    """A validated binary ``$1`` pair with ``[arb]`` defaults applied.
+
+    ``fee_buffer`` is the per-contract fee reserve subtracted from the target in
+    the detector's fire test; it defaults so a directly constructed pair keeps
+    working.
+    """
 
     id: int
     condition: Literal["long"]
@@ -104,6 +119,7 @@ class ResolvedPair(msgspec.Struct, frozen=True):
     edge: Decimal
     cooldown_ms: int
     legs: tuple[ResolvedLeg, ...]
+    fee_buffer: Decimal = Decimal(DEFAULT_FEE_BUFFER)
 
 
 class ResolvedArb(msgspec.Struct, frozen=True):
@@ -194,6 +210,27 @@ def _parse_non_negative(raw: str, what: str) -> Decimal:
     value = _parse_decimal(raw, what)
     if value < 0:
         raise ConfigError(f"{what} must be >= 0: {raw!r}")
+    return value
+
+
+def _parse_fee_buffer(raw: str, what: str) -> Decimal:
+    """Parse a finite fee reserve strictly between zero and one.
+
+    Args:
+        raw: Raw TOML string value.
+        what: Field description used in error messages.
+
+    Returns:
+        The parsed fee buffer.
+
+    Raises:
+        ConfigError: If the value is not a decimal, not finite, or outside
+            ``(0, 1)``: a reserve of one would leave no reachable target and a
+            negative reserve would plan a guaranteed loss.
+    """
+    value = _parse_decimal(raw, what)
+    if value <= 0 or value >= 1:
+        raise ConfigError(f"{what} must be > 0 and < 1: {raw!r}")
     return value
 
 
@@ -297,7 +334,7 @@ def _validate_leg(
 
     Raises:
         ConfigError: If the asset is malformed for its venue, not subscribed
-            on that venue, or the weight is not > 0.
+            on that venue, or the weight is not exactly one.
     """
     if leg.venue == "polymarket":
         if not (leg.asset.isascii() and leg.asset.isdigit()):
@@ -315,6 +352,12 @@ def _validate_leg(
         if asset_id not in coins:
             raise ConfigError(f"pair {pair_id} leg coin not in hyperliquid.coins: {leg.asset!r}")
     weight = _parse_positive(leg.weight, f"pair {pair_id} leg {asset_id} weight")
+    if weight != UNIT_WEIGHT:
+        raise ConfigError(
+            f"pair {pair_id} leg {asset_id} weight must be exactly {UNIT_WEIGHT}:"
+            " arb_exec supports binary $1 pairs only, got"
+            f" {leg.weight!r}"
+        )
     return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight)
 
 
@@ -322,16 +365,22 @@ def _validate_pair(
     pair: PairConfig,
     default_edge: Decimal,
     default_cooldown_ms: int,
+    default_fee_buffer: Decimal,
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> ResolvedPair:
     """Validate one pair: leg count, duplicate legs, numbers and subscription.
+
+    A pair must be a binary ``$1`` complement: ``target`` exactly one, ``edge``
+    non-negative and below the target, every leg weight exactly one and a
+    cooldown of at least one second.
 
     Args:
         pair: Raw pair from the config.
         default_edge: Validated ``[arb]`` edge, used when the pair omits ``edge``.
         default_cooldown_ms: Validated ``[arb]`` cooldown, used when the pair
             omits ``cooldown_ms``.
+        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto the pair.
         assets: Subscribed Polymarket asset ids.
         coins: Subscribed normalized Hyperliquid coins.
 
@@ -340,12 +389,19 @@ def _validate_pair(
 
     Raises:
         ConfigError: If the pair has fewer than two legs, duplicate
-            ``(venue, asset)`` legs, a malformed or non-positive number, or a
-            leg referencing an unsubscribed instrument.
+            ``(venue, asset)`` legs, a target other than one, an edge at or
+            above the target, a cooldown below one second, a non-unit weight, a
+            malformed or non-positive number, or a leg referencing an
+            unsubscribed instrument.
     """
     if len(pair.legs) < 2:
         raise ConfigError(f"pair {pair.id} needs at least 2 legs, got {len(pair.legs)}")
     target = _parse_positive(pair.target, f"pair {pair.id} target")
+    if target != UNIT_WEIGHT:
+        raise ConfigError(
+            f"pair {pair.id} target must be exactly {UNIT_WEIGHT}:"
+            f" arb_exec supports binary $1 pairs only, got {target}"
+        )
     min_size = _parse_positive(pair.min_size, f"pair {pair.id} min_size")
     max_size = _parse_positive(pair.max_size, f"pair {pair.id} max_size")
     edge = (
@@ -353,11 +409,15 @@ def _validate_pair(
         if pair.edge is not None
         else default_edge
     )
+    if edge >= target:
+        raise ConfigError(f"pair {pair.id} edge must be < target: {edge} >= {target}")
     cooldown_ms = (
         _parse_cooldown(pair.cooldown_ms, f"pair {pair.id} cooldown_ms")
         if pair.cooldown_ms is not None
         else default_cooldown_ms
     )
+    if cooldown_ms < MIN_COOLDOWN_MS:
+        raise ConfigError(f"pair {pair.id} cooldown_ms must be >= {MIN_COOLDOWN_MS}: {cooldown_ms}")
     legs: list[ResolvedLeg] = []
     seen_legs: set[tuple[Venue, str]] = set()
     for leg in pair.legs:
@@ -378,6 +438,7 @@ def _validate_pair(
         edge=edge,
         cooldown_ms=cooldown_ms,
         legs=tuple(legs),
+        fee_buffer=default_fee_buffer,
     )
 
 
@@ -385,6 +446,7 @@ def _validate_pairs(
     pairs: list[PairConfig],
     default_edge: Decimal,
     default_cooldown_ms: int,
+    default_fee_buffer: Decimal,
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> tuple[ResolvedPair, ...]:
@@ -395,6 +457,7 @@ def _validate_pairs(
         default_edge: Validated ``[arb]`` edge, used when a pair omits ``edge``.
         default_cooldown_ms: Validated ``[arb]`` cooldown, used when a pair
             omits ``cooldown_ms``.
+        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto each pair.
         assets: Subscribed Polymarket asset ids.
         coins: Subscribed normalized Hyperliquid coins.
 
@@ -413,7 +476,11 @@ def _validate_pairs(
         if pair.id in seen_ids:
             raise ConfigError(f"duplicate pair id: {pair.id}")
         seen_ids.add(pair.id)
-        out.append(_validate_pair(pair, default_edge, default_cooldown_ms, assets, coins))
+        out.append(
+            _validate_pair(
+                pair, default_edge, default_cooldown_ms, default_fee_buffer, assets, coins
+            )
+        )
     return tuple(out)
 
 
@@ -465,7 +532,13 @@ def resolve(config: ArbConfig) -> ResolvedArb:
     _warn_limits(len(assets), len(coins))
     default_edge = _parse_non_negative(config.arb.edge, "arb.edge")
     default_cooldown_ms = _parse_cooldown(config.arb.cooldown_ms, "arb.cooldown_ms")
+    default_fee_buffer = _parse_fee_buffer(config.arb.fee_buffer, "arb.fee_buffer")
     pairs = _validate_pairs(
-        config.pairs, default_edge, default_cooldown_ms, frozenset(assets), frozenset(coins)
+        config.pairs,
+        default_edge,
+        default_cooldown_ms,
+        default_fee_buffer,
+        frozenset(assets),
+        frozenset(coins),
     )
     return ResolvedArb(polymarket_assets=assets, hyperliquid_coins=coins, pairs=pairs)

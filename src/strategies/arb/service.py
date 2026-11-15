@@ -3,10 +3,11 @@
 The detector is detector-only: it holds no timers and judges no staleness —
 freshness is downstream's call via the per-leg stamps. For every book update it
 re-evaluates each pair containing that asset at top of book: the long condition
-fires when ``Σ(weight_i × ask_i) < target − edge`` and the size gate passes
-(``min_i(size_i / weight_i) ≥ min_size``). Firing is edge-triggered (false→true)
-and re-arming requires the price condition to go false again plus ``cooldown_ms``
-to have elapsed since the last fire, so one arb episode yields one alert.
+fires when ``Σ(weight_i × ask_i) < target − edge − fee_buffer`` and the size gate
+passes (``min_i(size_i / weight_i) ≥ min_size``). Firing is edge-triggered
+(false→true) and re-arming requires the price condition to go false again plus
+``cooldown_ms`` to have elapsed since the last fire, so one arb episode yields
+one alert.
 """
 
 import asyncio
@@ -132,16 +133,18 @@ class ArbDetectService(Publisher, Subscriber):
             cost += leg.weight * top.price
             sizes.append(top.size / leg.weight)
         size = min(sizes)
-        condition_met = cost < pair.target - pair.edge
+        condition_met = cost < pair.target - pair.edge - pair.fee_buffer
         size_ok = size >= pair.min_size
         armed = self._arm_if_due(index, condition_met, _now_ms())
         state = "armed" if armed else "cooldown"
         logger.debug(
-            "pair {} cost={} target={} edge={} size={} min_size={} cond={} size_ok={} state={}",
+            "pair {} cost={} target={} edge={} fee_buffer={} size={} min_size={}"
+            " cond={} size_ok={} state={}",
             pair.id,
             cost,
             pair.target,
             pair.edge,
+            pair.fee_buffer,
             size,
             pair.min_size,
             condition_met,

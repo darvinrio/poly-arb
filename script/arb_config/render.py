@@ -35,7 +35,10 @@ from script.arb_exec.config import (
     DEFAULT_CANCEL_STUCK_FAK,
     DEFAULT_EXIT_BOOK_MAX_AGE_MS,
     DEFAULT_EXIT_MODE,
+    DEFAULT_FEE_BUFFER,
     DEFAULT_MAX_EXIT_SLIPPAGE,
+    DEFAULT_MAX_PAIR_NOTIONAL,
+    DEFAULT_MAX_RUN_NOTIONAL,
     DEFAULT_MAX_UNMATCHED_DUST_USDC,
     DEFAULT_MAX_UNMATCHED_USDC,
     DEFAULT_PENDING_RESOLVE_ATTEMPTS,
@@ -338,11 +341,17 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             "[arb]",
             f'edge = "{resolved_options.arb_edge}"         # fire when cost < target - edge',
             f'cooldown_ms = "{resolved_options.arb_cooldown_ms}"  # re-arm wait, per pair',
+            f'fee_buffer = "{DEFAULT_FEE_BUFFER}"          # fee reserve per contract,'
+            " subtracted from the target and each repair ceiling",
             "",
             "[execution]",
             f'leg_notional_target = "{resolved_options.leg_notional_target}"',
             f'max_signal_age_ms = "{resolved_options.max_signal_age_ms}"',
             f'balance_refresh_ms = "{resolved_options.balance_refresh_ms}"',
+            f'max_pair_notional = "{DEFAULT_MAX_PAIR_NOTIONAL}"'
+            "   # cap on one attempt's total leg notional",
+            f'max_run_notional = "{DEFAULT_MAX_RUN_NOTIONAL}"'
+            "   # cap on a run's admitted entry/completion notional",
             "",
             "# Exposure safety. A pair holding unmatched inventory latches until an",
             "# exit leaves the venue flat; the run halts when aggregate unmatched",

@@ -8,12 +8,15 @@ walks a deeper level and never silently shrinks or grows the operator's intent.
 
 Everything that could turn a fired signal into a wrong order is a gate, and a
 gate failure raises :class:`PreflightError` instead of producing a plan: a leg
-weight other than one, a target below the operator-confirmed $1 minimum, a
-signal or leg stamp older than ``max_signal_age_ms``, a leg without a usable top
-ask, a derived quantity above the pair's ``max_size``, or a top-of-book size that
-cannot absorb the whole derived quantity at the quoted ask. The caller publishes
-the failure as a ``skipped`` report, so every gate rejection stays observable and
-no order is built for it.
+weight other than one, a pair that is not a binary ``$1`` complement, a signal
+whose own target/edge/size disagree with the pair or whose cost no longer clears
+``target - edge - fee_buffer``, a signal or leg stamp older than
+``max_signal_age_ms``, a leg without a usable top ask or top size, a duplicate
+leg, a derived quantity outside ``[min_size, max_size]``, a top-of-book size that
+cannot absorb the whole derived quantity at the quoted ask, or a plan whose total
+notional exceeds ``execution.max_pair_notional``. The caller publishes the
+failure as a ``skipped`` report, so every gate rejection stays observable and no
+order is built for it.
 
 The per-venue $1 minimum is satisfied structurally rather than by a second check:
 every leg's ask is at least the cheapest leg's ask, so every leg's notional is at
@@ -191,17 +194,31 @@ def _ceil_to_step(value: Decimal, step: Decimal) -> Decimal:
 
 
 def _check_legs_match(signal: ArbSignal, pair: ResolvedPair) -> None:
-    """Require the signal to price exactly the pair's configured legs.
+    """Require the signal to price exactly the pair's configured legs, once each.
 
     Args:
         signal: The fired arb signal.
         pair: The pair's resolved config.
 
     Raises:
-        PreflightError: If any configured leg is missing from the signal or the
-            signal carries a leg the pair does not configure.
+        PreflightError: If any configured leg is missing from the signal, the
+            signal carries a leg the pair does not configure, the leg counts
+            differ, or the signal prices the same instrument more than once.
     """
-    signalled = {_leg_key(leg.venue, leg.asset_id) for leg in signal.legs}
+    signalled: list[tuple[Venue, str]] = []
+    for leg in signal.legs:
+        key = _leg_key(leg.venue, leg.asset_id)
+        if key in signalled:
+            raise PreflightError(
+                f"fired signal prices {leg.venue} {leg.asset_id} more than once:"
+                f" pair {pair.id} configures one leg per instrument"
+            )
+        signalled.append(key)
+    if len(signal.legs) != len(pair.legs):
+        raise PreflightError(
+            f"fired signal prices {len(signal.legs)} leg(s), pair {pair.id} configures"
+            f" {len(pair.legs)}"
+        )
     configured = {_leg_key(leg.venue, leg.asset_id) for leg in pair.legs}
     for leg in pair.legs:
         if _leg_key(leg.venue, leg.asset_id) not in signalled:
@@ -214,6 +231,47 @@ def _check_legs_match(signal: ArbSignal, pair: ResolvedPair) -> None:
                 f"fired signal prices {leg.venue} {leg.asset_id}, which pair {pair.id} does not"
                 " configure as a leg"
             )
+
+
+def _check_economics(signal: ArbSignal, pair: ResolvedPair, execution: ResolvedExecution) -> None:
+    """Re-verify the signal's economics against the pair just before ordering.
+
+    The detector fired on its own copy of the pair; this gate recomputes the
+    per-contract cost from the signal legs and requires it to clear the pair's
+    fee-adjusted ceiling ``target - edge - fee_buffer``. It also requires the
+    signal's target, edge and size to agree with the pair, so a stale or
+    mismatched signal can never be sized from a different contract.
+
+    Args:
+        signal: The fired arb signal.
+        pair: The pair's resolved config.
+        execution: Validated execution settings; the notional caps it carries
+            are enforced by :func:`_check_pair_notional`.
+
+    Raises:
+        PreflightError: If the recomputed cost is not below the fee-adjusted
+            ceiling, or the signal's target, edge or size disagrees with the
+            pair.
+    """
+    cost = sum((leg.weight * leg.price for leg in signal.legs), Decimal(0))
+    ceiling = pair.target - pair.edge - pair.fee_buffer
+    if not cost.is_finite() or cost >= ceiling:
+        raise PreflightError(
+            f"pair {pair.id} signal cost {cost} is not below target {pair.target}"
+            f" - edge {pair.edge} - fee_buffer {pair.fee_buffer} = {ceiling}"
+        )
+    if signal.target != pair.target:
+        raise PreflightError(
+            f"pair {pair.id} signal targets {signal.target}, config targets {pair.target}"
+        )
+    if signal.edge != pair.edge:
+        raise PreflightError(
+            f"pair {pair.id} signal edge {signal.edge} does not match config edge {pair.edge}"
+        )
+    if not signal.size.is_finite() or signal.size < pair.min_size:
+        raise PreflightError(
+            f"pair {pair.id} signal size {signal.size} is below its min_size {pair.min_size}"
+        )
 
 
 def _check_unit_weights(signal: ArbSignal) -> None:
@@ -286,36 +344,45 @@ def _check_freshness(signal: ArbSignal, execution: ResolvedExecution, now_ms: in
 
 
 def _check_top_ask(leg: SignalLeg) -> None:
-    """Require a leg's top ask to be a usable quote.
+    """Require a leg's top ask to be a usable binary-complement price.
 
     Args:
         leg: The signal's snapshot of one leg's book top.
 
     Raises:
-        PreflightError: If the ask is not a positive finite price.
+        PreflightError: If the ask is not a finite price in ``(0, 1]``.
     """
-    if not leg.price.is_finite() or leg.price <= 0:
-        raise PreflightError(f"leg {leg.venue} {leg.asset_id} has no usable top ask: {leg.price}")
+    if not leg.price.is_finite() or leg.price <= 0 or leg.price > 1:
+        raise PreflightError(
+            f"leg {leg.venue} {leg.asset_id} has no usable top ask in (0, 1]: {leg.price}"
+        )
 
 
 def _check_max_size(pair: ResolvedPair, size: Decimal) -> None:
-    """Refuse a derived quantity the operator's ``max_size`` does not allow.
+    """Refuse a derived quantity outside the operator's ``[min_size, max_size]``.
 
     The target is the operator's instruction, so a quantity above the configured
     cap is reported rather than silently capped: a smaller order would no longer
-    reach the notional the target asks for.
+    reach the notional the target asks for. A quantity below ``min_size`` is
+    likewise reported rather than grown.
 
     Args:
         pair: The pair's resolved config.
         size: The derived per-leg quantity.
 
     Raises:
-        PreflightError: If the quantity is above the pair's ``max_size``.
+        PreflightError: If the quantity is above ``max_size`` or below
+            ``min_size``.
     """
     if size > pair.max_size:
         raise PreflightError(
             f"pair {pair.id} needs {size} per leg, above its max_size {pair.max_size}:"
             " raise max_size or lower the notional target, the order is not shrunk"
+        )
+    if size < pair.min_size:
+        raise PreflightError(
+            f"pair {pair.id} derives {size} per leg, below its min_size {pair.min_size}:"
+            " raise the notional target or lower min_size, the order is not grown"
         )
 
 
@@ -324,21 +391,53 @@ def _check_top_size(signal: ArbSignal, size: Decimal) -> None:
 
     v1 executes at the detected top of book only, so a leg that cannot absorb
     the full quantity at that price is skipped rather than partially filled or
-    repriced.
+    repriced. A non-finite or negative book size is a malformed snapshot, not an
+    empty level.
 
     Args:
         signal: The fired arb signal.
         size: The derived per-leg quantity.
 
     Raises:
-        PreflightError: If any leg's top-level size is below the quantity.
+        PreflightError: If any leg's top-level size is malformed or below the
+            quantity.
     """
     for leg in signal.legs:
+        if not leg.size.is_finite() or leg.size < 0:
+            raise PreflightError(
+                f"leg {leg.venue} {leg.asset_id} has no usable top size: {leg.size}"
+            )
         if leg.size < size:
             raise PreflightError(
                 f"leg {leg.venue} {leg.asset_id} offers {leg.size} at {leg.price},"
                 f" less than the required {size}"
             )
+
+
+def _check_pair_notional(legs: Sequence[PlannedLeg], execution: ResolvedExecution) -> None:
+    """Refuse a planned attempt whose total notional exceeds the per-pair cap.
+
+    The cap is an attempt-level limit, so a breach skips the whole attempt with
+    both numbers and the expensive leg named; the plan is never shrunk to fit.
+
+    Args:
+        legs: The planned legs, already sized and priced.
+        execution: Validated execution settings carrying the cap.
+
+    Raises:
+        PreflightError: If the summed leg notional exceeds
+            ``execution.max_pair_notional``.
+    """
+    total = sum((leg.notional for leg in legs), Decimal(0))
+    if total <= execution.max_pair_notional:
+        return
+    expensive = max(legs, key=lambda leg: leg.notional)
+    raise PreflightError(
+        f"plan total notional {total} USDC is above execution.max_pair_notional"
+        f" {execution.max_pair_notional}: expensive leg {expensive.venue}"
+        f" {expensive.asset_id} contributes {expensive.notional};"
+        " the attempt is skipped, not shrunk"
+    )
 
 
 def plan_signal(
@@ -354,12 +453,14 @@ def plan_signal(
     The quantity is ``leg_notional_target ÷ cheapest leg ask``, rounded up onto
     the coarsest grid the pair's legs accept, and used unchanged on every leg.
     Every gate runs before the quantity is applied, so a refused signal never
-    produces a half-planned order set.
+    produces a half-planned order set. The finished plan's total notional is
+    then checked against the per-attempt USDC cap; a breach skips the whole
+    attempt rather than shrinking it.
 
     Args:
         signal: The fired arb signal, priced at the top of book.
         pair: The signal's pair, resolved from the validated config.
-        execution: Validated notional target and signal-age limit.
+        execution: Validated notional target, signal-age and notional-cap limits.
         now_ms: Local epoch milliseconds the plan is being made at, used for
             the freshness gate.
         markets: Fixed Polymarket metadata per configured asset id, used to
@@ -370,14 +471,16 @@ def plan_signal(
         notional and the total outlay at the detected asks.
 
     Raises:
-        PreflightError: If any preflight gate rejects the signal.
+        PreflightError: If any preflight gate rejects the signal, including an
+            attempt whose total notional exceeds ``execution.max_pair_notional``.
     """
     _check_legs_match(signal, pair)
     _check_unit_weights(signal)
-    _check_target(execution)
-    _check_freshness(signal, execution, now_ms)
     for leg in signal.legs:
         _check_top_ask(leg)
+    _check_economics(signal, pair, execution)
+    _check_target(execution)
+    _check_freshness(signal, execution, now_ms)
     step = _common_size_step(signal.legs, markets)
     cheapest = min(signal.legs, key=lambda leg: leg.price)
     size = _ceil_to_step(execution.leg_notional_target / cheapest.price, step)
@@ -387,6 +490,7 @@ def plan_signal(
         PlannedLeg(leg.venue, leg.asset_id, leg.price, size, size * leg.price)
         for leg in signal.legs
     ]
+    _check_pair_notional(legs, execution)
     return ExecutionPlan(
         pair_id=pair.id,
         size=size,
