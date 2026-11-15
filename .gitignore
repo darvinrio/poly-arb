@@ -10,9 +10,15 @@ wheels/
 .venv
 
 # Dotenv
+/.env
 .env
 .env.*
 !.env.sample
+
+# Secrets
+/ssh
+*.pem
+*.key
 
 # Parquet
 *.parquet

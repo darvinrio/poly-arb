@@ -13,6 +13,19 @@ directory commands:
 export PYTHONPATH=$PYTHONPATH:$(pwd)
 ```
 
+secret rotation:
+```sh
+# rotate the host root password in the provider console, then switch sshd to
+# key-only authentication (PasswordAuthentication no,
+# PermitRootLogin prohibit-password) before reconnecting with the new key.
+# If this workstation was shared, rotate DOSAI_PK and lock down the wallet.
+chmod 600 .env
+
+# block the commit if a tracked file still contains a PEM key, a pw: line or a
+# 64-hex private key; only paths and rule names are printed
+uv run python script/security/scan.py
+```
+
 hyperliquid order commands:
 ```sh
 # place order
