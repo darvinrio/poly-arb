@@ -556,7 +556,9 @@ def _load_account(load: Callable[[], LocalAccount], env: str) -> LocalAccount:
         raise ArmError(f"{env} is unusable: {exc}") from None
 
 
-def _arm_polymarket(resolved: ResolvedArbExec) -> PolymarketExecutionClient:
+def _arm_polymarket(
+    resolved: ResolvedArbExec, *, allow_eoa_wallet: bool = False
+) -> PolymarketExecutionClient:
     """Build the live Polymarket client with the fixed metadata map preloaded.
 
     The signing account, Deposit Wallet and the optional L2 credential triple
@@ -566,17 +568,23 @@ def _arm_polymarket(resolved: ResolvedArbExec) -> PolymarketExecutionClient:
     read. The account/wallet type is classified and logged; only the derived
     addresses are logged, never the key, credentials or signed payload.
 
+    A plain EOA wallet is refused unless the operator passes
+    ``--allow-eoa-wallet``: the venue's Deposit Wallet path rejects those orders,
+    which would turn every armed pair into a one-sided Hyperliquid fill.
+
     Args:
         resolved: Validated config; supplies the asset set and one fixed
             metadata entry per configured asset.
+        allow_eoa_wallet: Whether to permit a plain EOA signature type.
 
     Returns:
         A client whose per-asset metadata cache covers every configured asset.
 
     Raises:
         ArmError: If a secret or the wallet address is unusable, the L2
-            credentials are partially configured, or the fixed metadata map is
-            incomplete, duplicated or on an unsupported tick.
+            credentials are partially configured, the fixed metadata map is
+            incomplete, duplicated or on an unsupported tick, or the wallet is
+            a plain EOA without the explicit override.
     """
     account = _load_account(load_account, PM_KEY_ENV)
     try:
@@ -605,6 +613,8 @@ def _arm_polymarket(resolved: ResolvedArbExec) -> PolymarketExecutionClient:
         "supplied" if credentials is not None else "derived on first use",
     )
     if signature_type == EOA_SIGNATURE_TYPE:
+        if not allow_eoa_wallet:
+            raise ArmError(f"{_EOA_WALLET_WARNING} pass --allow-eoa-wallet to override")
         logger.warning(_EOA_WALLET_WARNING)
     return client
 
@@ -624,7 +634,10 @@ def _arm_hyperliquid() -> HyperliquidExecutionClient:
 
 
 def _arm_clients(
-    resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair]
+    resolved: ResolvedArbExec,
+    pairs: Sequence[ResolvedPair],
+    *,
+    allow_eoa_wallet: bool = False,
 ) -> dict[Venue, ExecutionClient]:
     """Build one live execution client per venue the eligible pairs trade.
 
@@ -637,6 +650,7 @@ def _arm_clients(
     Args:
         resolved: Validated config; supplies the Polymarket asset metadata.
         pairs: The eligible pairs, whose legs name the venues to arm.
+        allow_eoa_wallet: Whether to permit a plain EOA Polymarket signature.
 
     Returns:
         The armed venue clients, keyed by venue.
@@ -648,7 +662,7 @@ def _arm_clients(
     venues = {leg.venue for pair in pairs for leg in pair.legs}
     clients: dict[Venue, ExecutionClient] = {}
     if "polymarket" in venues:
-        clients["polymarket"] = _arm_polymarket(resolved)
+        clients["polymarket"] = _arm_polymarket(resolved, allow_eoa_wallet=allow_eoa_wallet)
     if "hyperliquid" in venues:
         clients["hyperliquid"] = _arm_hyperliquid()
     armed = ", ".join(venue for venue in ("polymarket", "hyperliquid") if venue in clients)
@@ -678,8 +692,9 @@ def _log_arm(
     logger.warning(_ARM_BANNER)
     logger.info(
         "armed: {} pair(s) eligible, per-leg size = ceil({} / cheapest leg top ask) rounded up on"
-        " the venue size grid; polymarket TIF FAK, hyperliquid TIF Ioc; no retry, no cancel, no"
-        " sell and no compensating order is ever issued",
+        " the venue size grid; polymarket TIF FAK, hyperliquid TIF Ioc; a latched residual is"
+        " repaired by the configured completion/unwind ladder, and no retry, cancel or sell is"
+        " issued outside that ladder",
         len(pairs),
         target,
     )
@@ -694,6 +709,14 @@ def _log_arm(
             pair.min_size,
             pair.max_size,
         )
+        venues = {leg.venue for leg in pair.legs}
+        if len(venues) > 1:
+            logger.warning(
+                "armed pair {} is cross-venue: this is a basis trade on two venues resolving"
+                " the same event, not a mechanical $1 arbitrage; a wrong or divergent"
+                " resolution can pay 0 or 2",
+                pair.id,
+            )
     venues = ", ".join(venue for venue in ("polymarket", "hyperliquid") if venue in clients)
     logger.info(
         "armed venues: {}; every attempt lands in the execution_report dataset and on telegram",
@@ -707,6 +730,8 @@ def _arm_run(
     flush_rows: int,
     bucket_s: int = DEFAULT_PARTITION_S,
     flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
+    *,
+    allow_eoa_wallet: bool = False,
 ) -> None:
     """Validate every live precondition, then run the mainnet loop with real clients.
 
@@ -723,6 +748,7 @@ def _arm_run(
         flush_rows: Sink-wide buffered-row budget before a flush-all.
         bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
         flush_interval_s: Closed-bucket sweep cadence in seconds.
+        allow_eoa_wallet: Whether to permit a plain EOA Polymarket signature.
 
     Raises:
         SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
@@ -731,7 +757,7 @@ def _arm_run(
     try:
         message_id = _telegram_delivery_probe()
         logger.info("telegram delivery probe confirmed: message_id={}", message_id)
-        clients = _arm_clients(resolved, pairs)
+        clients = _arm_clients(resolved, pairs, allow_eoa_wallet=allow_eoa_wallet)
         _log_arm(resolved, pairs, clients)
         ensure_sigint()
         asyncio.run(
@@ -1065,6 +1091,12 @@ def main(argv: Sequence[str]) -> None:
         " telegram sink, all checked before any order",
     )
     parser.add_argument(
+        "--allow-eoa-wallet",
+        action="store_true",
+        help="Permit a plain EOA Polymarket signature; the venue normally rejects these"
+        " orders, so an armed run refuses the wallet without this explicit override",
+    )
+    parser.add_argument(
         "--pair",
         type=int,
         default=None,
@@ -1102,7 +1134,14 @@ def main(argv: Sequence[str]) -> None:
         )
         return
     if args.arm:
-        _arm_run(resolved, pairs, args.flush_rows, args.bucket_s, args.flush_interval_s)
+        _arm_run(
+            resolved,
+            pairs,
+            args.flush_rows,
+            args.bucket_s,
+            args.flush_interval_s,
+            allow_eoa_wallet=args.allow_eoa_wallet,
+        )
         return
     logger.info(
         "observation mode{}: feeds, detection, parquet and telegram run; no venue execution client",
