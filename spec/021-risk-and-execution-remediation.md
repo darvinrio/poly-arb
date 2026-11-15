@@ -191,7 +191,7 @@ code cannot rotate a leaked key.
   cushion (P1-12), allowance preflight (P1-23), per-asset depth reservation
   (P1-30), fixture identity/expiry (P1-28), immutable `Book` (P2-25), sink
   quantization comparison (P2-29) and analytics (P2-38).
-- **Verification:** the four-check gate passes on `f849e46`; no armed order,
+- **Verification:** the four-check gate and `--validate` pass on `f0a1292`; no armed order,
   cancel, approval or transfer was sent by this programme.
 
 ## TODO
@@ -213,7 +213,7 @@ commit exists.
 | 9 | WP-09 feed and book integrity | A stale HL snapshot is ignored; a PM out-of-order delta resubscribes; `script.info.status` shows book age | `c123212` |
 | 10 | WP-10 logging and accounting polish | Log sink is enqueued; `cloid=` appears in every relevant line; bus drops are counted | `bdc2efc` |
 | 11 | WP-11 backlog triage | Every remaining review finding is either fixed, or has a dated reason it is deferred; PM transmission phase split and metadata hardening added | `008cbc7`, `2f63e82` |
-| 12 | Final verification | `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; `--validate`, `--dry-run` and `--test-alert` behave as specified; no armed order was placed by this work | `f849e46` |
+| 12 | Final verification | `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; `--validate`, `--dry-run` and `--test-alert` behave as specified; no armed order was placed by this work | `f0a1292` |
 
 ## Backlog (WP-11)
 
