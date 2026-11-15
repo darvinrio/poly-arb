@@ -750,6 +750,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._ledger: dict[Venue, _LedgerBalance] = {}
         self._ledger_lock: asyncio.Lock = asyncio.Lock()
         self._attempt_seq: int = 0
+        self._admitted_notional: Decimal = Decimal(0)
         self._reservations: dict[int, dict[Venue, Decimal]] = {}
         self._held: dict[PositionKey, Decimal] = {}
         self._unproven: dict[PositionKey, tuple[Decimal, Decimal]] = {}
@@ -974,6 +975,37 @@ class ArbExecutionService(Publisher, Subscriber):
         )
 
     async def _execute(self, signal: ArbSignal) -> None:
+        """Run one attempt and publish an ``unknown`` report if it crashes.
+
+        A task exception must not leave the operator with no record: the
+        fail-closed wrapper turns any unexpected failure into one ``unknown``
+        execution report naming the exception, so the parquet row and Telegram
+        alert exist even when the attempt's own bookkeeping did not complete.
+
+        Args:
+            signal: The fired arb signal to act on.
+        """
+        try:
+            await self._execute_guarded(signal)
+        except Exception as exc:
+            logger.exception("execution attempt for pair {} failed", signal.pair_id)
+            now_ms = _now_ms()
+            self._publish(
+                ExecutionReport(
+                    pair_id=signal.pair_id,
+                    status="unknown",
+                    detected_ts_ms=signal.detected_ts_ms,
+                    started_ts_ms=now_ms,
+                    completed_ts_ms=now_ms,
+                    requested_size=None,
+                    cheapest_leg_notional=None,
+                    total_notional=None,
+                    legs=_leg_reports(signal, None),
+                    error=f"execution task failed: {exc!r}",
+                )
+            )
+
+    async def _execute_guarded(self, signal: ArbSignal) -> None:
         """Plan one fired signal and publish its single report for the attempt.
 
         On the armed path the planned order set is gated on venue funds and its
@@ -1012,6 +1044,19 @@ class ArbExecutionService(Publisher, Subscriber):
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
             return
+        admitted = self._admitted_notional + plan.total_notional
+        if admitted > self._execution.max_run_notional:
+            self._release_reservation(reservation)
+            self._publish(
+                self._skipped(
+                    signal,
+                    started_ms,
+                    f"run notional {admitted} would exceed execution.max_run_notional"
+                    f" {self._execution.max_run_notional}: attempt skipped",
+                )
+            )
+            return
+        self._admitted_notional = admitted
         report: ExecutionReport | None = None
         detected: ExposureReport | None = None
         try:
@@ -2395,10 +2440,18 @@ class ArbExecutionService(Publisher, Subscriber):
             total_notional=sum(notionals, Decimal(0)),
             legs=list(requests),
         )
+        admitted = self._admitted_notional + plan.total_notional
+        if admitted > self._execution.max_run_notional:
+            return [], (
+                f"pair {pair.id} completion notional {plan.total_notional} would take the"
+                f" run to {admitted}, above execution.max_run_notional"
+                f" {self._execution.max_run_notional}: completion refused"
+            )
         try:
             reservation = await self._balance_gate(self._ledger, plan)
         except PreflightError as exc:
             return [], f"pair {pair.id} completion unfunded: {exc}"
+        self._admitted_notional = admitted
         try:
             placed_pairs = [(request, self._client(request.venue)) for request in requests]
         except PreflightError as exc:
@@ -3180,7 +3233,10 @@ class ArbExecutionService(Publisher, Subscriber):
         A client rejection raised while the request is being signed is mapped to
         an ``error`` leg: the request never reached the venue, so no quantity can
         exist and the caller must not claim a latch for it. Every other failure
-        is still ``unknown``, because the order may have left the process.
+        is still ``unknown``, because the order may have left the process. The
+        breaker is re-read synchronously here, immediately before submission: a
+        buy that would add exposure after a sibling tripped it is refused as a
+        local rejection, while a sell is allowed because it reduces risk.
 
         Args:
             leg: The sized request: quantity, limit price and notional.
@@ -3194,6 +3250,21 @@ class ArbExecutionService(Publisher, Subscriber):
             transmission — false only for a local rejection, which is the one
             outcome that proves nothing left the process.
         """
+        if direction == "buy" and self._breaker_tripped:
+            refused_ms = _now_ms()
+            return (
+                _rejected_leg(
+                    leg,
+                    ExecutionRejection(
+                        "circuit breaker tripped before submission:"
+                        f" {self._breaker_reason(self._aggregate_exposure())}"
+                    ),
+                    refused_ms,
+                    refused_ms,
+                    direction,
+                ),
+                False,
+            )
         order = StandardOrder(
             venue=leg.venue,
             asset_id=leg.asset_id,
