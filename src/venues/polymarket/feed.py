@@ -17,11 +17,13 @@ from src.core.service import Publisher, ServiceMessages, Subscriber
 from src.venues.polymarket.book import ClobBookResync
 from src.venues.polymarket.models import (
     BookEvent,
-    FeedEvent,
     PriceChangeEvent,
+    PublishedFeedEvent,
     StampedBookEvent,
     StampedPriceChangeEvent,
+    StampedTickSizeChangeEvent,
     SubscribeRequest,
+    TickSizeChangeEvent,
     WireEvent,
 )
 
@@ -69,6 +71,7 @@ class ClobMarketFeed(Publisher, Subscriber):
     PUBLISHES: ServiceMessages = (
         StampedBookEvent,
         StampedPriceChangeEvent,
+        StampedTickSizeChangeEvent,
         ClobBookResync,
     )
 
@@ -117,7 +120,8 @@ class ClobMarketFeed(Publisher, Subscriber):
         """Assets that delivered data on the current connection.
 
         The market channel has no separate subscription-ack frame, so the first
-        ``book`` snapshot or ``price_change`` for an asset is its practical ack.
+        ``book`` snapshot, ``price_change`` or ``tick_size_change`` for an asset
+        is its practical ack.
 
         Returns:
             Assets seen since the current connection opened.
@@ -285,7 +289,7 @@ class ClobMarketFeed(Publisher, Subscriber):
         )
         self.publish(ClobBookResync(assets=tuple(self._asset_ids), reason=reason))
 
-    def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> FeedEvent:
+    def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> PublishedFeedEvent:
         """Copy a wire event into its stamped subclass with transport metadata.
 
         Args:
@@ -308,6 +312,18 @@ class ClobMarketFeed(Publisher, Subscriber):
                 hash=event.hash,
                 best_bid=event.best_bid,
                 best_ask=event.best_ask,
+                conn_id=self._conn_id,
+                seq_id=seq_id,
+                received_ts_ms=received_ts_ms,
+            )
+        if isinstance(event, TickSizeChangeEvent):
+            self._acked_assets.add(event.asset_id)
+            return StampedTickSizeChangeEvent(
+                asset_id=event.asset_id,
+                market=event.market,
+                old_tick_size=event.old_tick_size,
+                new_tick_size=event.new_tick_size,
+                timestamp=event.timestamp,
                 conn_id=self._conn_id,
                 seq_id=seq_id,
                 received_ts_ms=received_ts_ms,
@@ -360,9 +376,9 @@ class ClobMarketFeed(Publisher, Subscriber):
             A single decoded wire event, or an empty list for an ignored event type.
 
         Raises:
-            FeedProtocolError: If the item is malformed, a ``book`` or
-                ``price_change`` item does not decode to the documented shape,
-                or the venue reports an error.
+            FeedProtocolError: If the item is malformed, a ``book``,
+                ``price_change`` or ``tick_size_change`` item does not decode to
+                the documented shape, or the venue reports an error.
         """
         try:
             tag = msgspec.json.decode(raw, type=_EventTag)
@@ -371,7 +387,7 @@ class ClobMarketFeed(Publisher, Subscriber):
         if tag.channel == "error" or tag.event_type == "error":
             scope = f" asset={tag.asset_id[:16]}" if tag.asset_id else ""
             raise FeedProtocolError(f"venue error{scope}: {tag.message[:200]}")
-        if tag.event_type in {"book", "price_change"}:
+        if tag.event_type in {"book", "price_change", "tick_size_change"}:
             try:
                 return [msgspec.json.decode(raw, type=WireEvent)]
             except msgspec.DecodeError:
@@ -379,11 +395,11 @@ class ClobMarketFeed(Publisher, Subscriber):
         logger.debug("ignoring {} event", tag.event_type or tag.channel or "unknown")
         return []
 
-    def _log_event(self, event: FeedEvent) -> None:
+    def _log_event(self, event: PublishedFeedEvent) -> None:
         """Log a decoded feed event with its transport stamps.
 
         Args:
-            event: Stamped book snapshot or price change event.
+            event: Stamped book snapshot, price change or tick size change event.
         """
         stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
         if isinstance(event, BookEvent):
@@ -401,6 +417,15 @@ class ClobMarketFeed(Publisher, Subscriber):
                 for change in event.price_changes
             )
             logger.info("price_change {} ts={} {}", stamp, event.timestamp, changes)
+        else:
+            logger.warning(
+                "tick_size_change {} asset={} ts={} {} -> {}",
+                stamp,
+                event.asset_id,
+                event.timestamp,
+                event.old_tick_size,
+                event.new_tick_size,
+            )
 
 
 def _parse_ms(raw: str) -> int:
