@@ -20,6 +20,10 @@ wheels/
 *.pem
 *.key
 
+# Runtime state and synthetic self-test output
+/data/runtime/
+/data/_test/
+
 # Parquet
 *.parquet
 

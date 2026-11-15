@@ -119,9 +119,12 @@ attempts have published their reports.
 """
 
 import asyncio
+import json
+import os
 import time
 from collections.abc import Mapping, Sequence
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Final
 
 from loguru import logger
@@ -183,6 +186,9 @@ from src.venues.hyperliquid.execution import MIN_NOTIONAL as HL_MIN_NOTIONAL
 
 _ID_PREVIEW_CHARS: Final = 16
 """Logged id prefix length; full ids stay in the report, logs stay scannable."""
+
+STATUS_PATH: Final[Path] = Path("data/runtime/status.json")
+"""Atomic run-state snapshot read by ``script.info.status``; never authoritative."""
 
 _UNKNOWN: Final[str] = "-"
 """Logged placeholder for a quantity a refused report never derived."""
@@ -810,6 +816,7 @@ class ArbExecutionService(Publisher, Subscriber):
         """
         await self._seed_ledger()
         await self._seed_positions()
+        self._write_status()
         maintenance = self._start_maintenance()
         repairs = self._start_repair_loop()
         books = asyncio.create_task(self._book_loop(), name="arb-exec:books")
@@ -1088,10 +1095,62 @@ class ArbExecutionService(Publisher, Subscriber):
         finally:
             if reservation is not None:
                 await self._settle(ledger, report, reservation)
+            self._write_status()
         if report is not None and detected is not None:
             self._latched_trigger[report.pair_id] = report
             self._repair_attempts[report.pair_id] = 1
             await self._repair(report, attempt=1)
+
+    def _write_status(self) -> None:
+        """Write the current run state to an atomically replaced status file.
+
+        The snapshot is advisory: it is built from the in-memory ledger and the
+        cached books, and ``script.info.status`` reads it without touching a
+        venue. A write failure is logged and never affects trading.
+        """
+        now_ms = _now_ms()
+        pairs: list[dict[str, object]] = []
+        for pair in self._pairs.values():
+            pairs.append(
+                {
+                    "pair_id": pair.id,
+                    "exposure": str(_report_value(self._pair_exposure_value(pair))),
+                    "unproven": self._has_unproven(pair.id),
+                    "exit_fence": self._exit_fence[pair.id].status
+                    if pair.id in self._exit_fence
+                    else None,
+                    "watching": pair.id in self._watching,
+                    "repair_attempt": self._repair_attempts.get(pair.id),
+                }
+            )
+        books = [
+            {
+                "venue": venue,
+                "asset_id": asset_id,
+                "age_ms": max(0, now_ms - book.received_ts_ms),
+            }
+            for (venue, asset_id), book in self._books.items()
+        ]
+        payload: dict[str, object] = {
+            "ts_ms": now_ms,
+            "breaker_tripped": self._breaker_tripped,
+            "breaker_total": None
+            if self._breaker_total is None
+            else str(_report_value(self._breaker_total)),
+            "aggregate_exposure": str(_report_value(self._aggregate_exposure())),
+            "inflight_pairs": sorted(
+                pair_id for pair_id, task in self._inflight.items() if not task.done()
+            ),
+            "pairs": pairs,
+            "books": books,
+        }
+        try:
+            STATUS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATUS_PATH.with_name(".status.json.tmp")
+            tmp.write_text(json.dumps(payload, sort_keys=True))
+            os.replace(tmp, STATUS_PATH)
+        except OSError as exc:
+            logger.warning("status snapshot write failed: {!r}", exc)
 
     def _aggregate_exposure(self) -> Decimal:
         """Value the run's unmatched exposure by instrument, confirmed plus unproven.
@@ -3149,6 +3208,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     )
                 finally:
                     self._repairing.discard(pair_id)
+                    self._write_status()
 
     def _start_maintenance(self) -> asyncio.Task[None] | None:
         """Start the ledger's TTL maintenance loop for an armed, seeded run.
