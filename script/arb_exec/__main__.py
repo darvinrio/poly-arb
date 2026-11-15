@@ -789,8 +789,9 @@ def _arm_run(
         SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
             clean stop.
     """
-    lock_fd = _acquire_instance_lock()
+    lock_fd: int | None = None
     try:
+        lock_fd = _acquire_instance_lock()
         message_id = _telegram_delivery_probe()
         logger.info("telegram delivery probe confirmed: message_id={}", message_id)
         clients = _arm_clients(resolved, pairs, allow_eoa_wallet=allow_eoa_wallet)
@@ -814,7 +815,8 @@ def _arm_run(
     except KeyboardInterrupt:
         logger.info("stopped by user")
     finally:
-        os.close(lock_fd)
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 def _synthetic_signal(pair: ResolvedPair) -> ArbSignal:
