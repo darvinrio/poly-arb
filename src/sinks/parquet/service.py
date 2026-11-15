@@ -17,6 +17,7 @@ time key separately — one hive scan rejects mixed ``hour``/``bucket`` keys.
 """
 
 import asyncio
+import os
 import re
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -53,11 +54,21 @@ buffered rows) to a small multiple instead of a simultaneous spike.
 _ASSET_FIELDS: tuple[str, ...] = ("asset_id", "coin")
 """Model field names consulted in order for the partition asset key."""
 
-_STAMP_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp", "detected_ts_ms")
+_STAMP_FIELDS: tuple[str, ...] = (
+    "timestamp_ms",
+    "time",
+    "timestamp",
+    "detected_ts_ms",
+    "trigger_detected_ts_ms",
+    "started_ts_ms",
+)
 """Model field names consulted in order for the partition bucket; string ms or int ms.
 
 ``detected_ts_ms`` covers signal-style events whose only stamp is the local
-detection time (e.g. ``ArbSignal``), which otherwise sit in the epoch bucket.
+detection time (e.g. ``ArbSignal``), ``trigger_detected_ts_ms`` covers an
+exposure report's originating signal and ``started_ts_ms`` is the fallback for
+the repair action itself. Without these an ``ExposureReport`` has no usable
+stamp and lands in the epoch bucket.
 """
 
 _RECEIVED_FIELD: str = "received_ts_ms"
@@ -195,7 +206,12 @@ def _venue(event: msgspec.Struct) -> str | None:
 def _write_parquet(
     rows: list[dict[str, object]], schema: dict[str, pl.DataType], path: Path
 ) -> None:
-    """Write buffered rows to a parquet file; runs in a worker thread.
+    """Write buffered rows atomically; runs in a worker thread.
+
+    A crash mid-write must never leave a truncated ``part-*.parquet`` that the
+    next run treats as a valid part. The frame is written to a sibling ``.tmp``
+    file, fsynced, atomically renamed into place, and the directory entry is
+    fsynced so the rename survives a power loss.
 
     Args:
         rows: Column dicts matching the schema.
@@ -203,7 +219,20 @@ def _write_parquet(
         path: Destination parquet path.
     """
     path.parent.mkdir(parents=True, exist_ok=True)
-    pl.DataFrame(rows, schema=schema).write_parquet(path)
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        pl.DataFrame(rows, schema=schema).write_parquet(tmp)
+        with tmp.open("rb") as file:
+            os.fsync(file.fileno())
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 class ParquetSink(Subscriber):
@@ -243,11 +272,14 @@ class ParquetSink(Subscriber):
                 the timer sweep.
 
         Raises:
-            ValueError: If ``bucket_s`` or ``flush_interval_s`` is not positive.
+            ValueError: If ``flush_rows`` is not positive, ``bucket_s`` is below
+                one minute, or ``flush_interval_s`` is not positive.
         """
         super().__init__(bus)
-        if bucket_s <= 0:
-            raise ValueError(f"bucket_s must be positive, got {bucket_s}")
+        if flush_rows <= 0:
+            raise ValueError(f"flush_rows must be positive, got {flush_rows}")
+        if bucket_s < 60:
+            raise ValueError(f"bucket_s must be at least 60 seconds, got {bucket_s}")
         if flush_interval_s <= 0:
             raise ValueError(f"flush_interval_s must be positive, got {flush_interval_s}")
         self._out_dir = out_dir
@@ -327,19 +359,38 @@ class ParquetSink(Subscriber):
         now_ms = int(datetime.now(UTC).timestamp() * 1000)
         return _bucket_label(now_ms, self._bucket_s)
 
-    async def shutdown(self) -> None:
-        """Flush all partial partitions and await pending writes; idempotent.
+    async def drain(self) -> None:
+        """Consume every event already queued, then flush all buffered rows.
 
-        Called after the run task is cancelled, so no new events arrive; the
-        buffers hold every row that the row cap or a bucket sweep had not yet
-        flushed.
+        ``run_all`` cancels the sink's ``run`` task before it calls this, so the
+        queue may still hold reports published by a service that was awaiting an
+        in-flight venue answer. Draining here is what puts the final
+        ``ExecutionReport``/``ExposureReport`` into parquet instead of a dead
+        queue.
         """
+        while True:
+            try:
+                event = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            for key, config in self._route(event):
+                await self._flush(key, config)
         for key in list(self._buffers):
             config = self._registry[key[0]]
             await self._flush(key, config)
         for task in list(self._pending.values()):
             await task
         self._pending.clear()
+
+    async def shutdown(self) -> None:
+        """Drain queued events, flush partial partitions and await pending writes.
+
+        Idempotent. Called after the run task is cancelled, so no new events
+        arrive from the bus; the queue may still hold events published by a
+        service that was shutting down, and the buffers hold every row that the
+        row cap or a bucket sweep had not yet flushed.
+        """
+        await self.drain()
         self._buffers.clear()
 
     def _route(self, event: object) -> list[tuple[_PartitionKey, _ModelConfig]]:
