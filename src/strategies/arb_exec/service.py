@@ -121,7 +121,7 @@ attempts have published their reports.
 import asyncio
 import time
 from collections.abc import Mapping, Sequence
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Final
 
 from loguru import logger
@@ -147,7 +147,6 @@ from src.execution.client import (
 from src.execution.grid import (
     GridError,
     coarsest_step,
-    price_decimals,
     quantize_buy,
     quantize_sell,
     size_step,
@@ -242,9 +241,14 @@ class _LedgerBalance(Struct, frozen=True):
 
     ``balance`` is the venue's last adopted trading balance; the in-flight
     reservations are held separately on the service, keyed by attempt.
+    ``version`` is bumped by every local cash adjustment, so a balance read
+    issued before an adjustment can be recognized as a possibly stale
+    pre-adjustment snapshot and discarded instead of overwriting the adjusted
+    estimate.
     """
 
     balance: Decimal
+    version: int = 0
 
 
 def _now_ms() -> int:
@@ -282,14 +286,22 @@ def _report_value(value: Decimal | None) -> Decimal | None:
 
     Returns:
         The value quantized to the sink's six decimals, or the value itself when
-        it is already that coarse, or None.
+        it is already that coarse, cannot be quantized, or None.
     """
     if value is None:
         return None
     exponent = value.as_tuple().exponent
     if isinstance(exponent, int) and exponent >= -_REPORT_DECIMALS:
         return value
-    return value.quantize(_REPORT_QUANTUM)
+    try:
+        return value.quantize(_REPORT_QUANTUM)
+    except InvalidOperation:
+        logger.warning(
+            "report value {} cannot be quantized to {} decimals; publishing it unchanged",
+            value,
+            _REPORT_DECIMALS,
+        )
+        return value
 
 
 def _oid_text(oid: int | str | None) -> str | None:
@@ -584,7 +596,7 @@ def _insufficient_evidence(leg: ExecutionLegReport) -> bool:
 
 
 def _log_report(report: ExecutionReport, note: str = "") -> None:
-    """Log one published report with its size, notionals, legs, oids and error.
+    """Log one published report with its size, notionals, legs, ids and error.
 
     Args:
         report: The report being published: planned, skipped or attempted.
@@ -593,7 +605,8 @@ def _log_report(report: ExecutionReport, note: str = "") -> None:
     legs_log = ", ".join(
         f"{leg.venue}:{leg.asset_id[:_ID_PREVIEW_CHARS]} ask={leg.price} size="
         f"{_text(leg.requested_size)} notional={_text(leg.requested_notional)} {leg.status}"
-        f" oid={_text(leg.oid_text)} filled={_text(leg.filled_size)}"
+        f" oid={_text(leg.oid_text)} cloid={_text(leg.client_order_id)}"
+        f" filled={_text(leg.filled_size)}"
         f"@{_text(leg.avg_price)}"
         for leg in report.legs
     )
@@ -627,7 +640,7 @@ def _exposure_status(report_status: ExecutionReportStatus) -> ExposureStatus:
 
 
 def _log_exposure(report: ExposureReport) -> None:
-    """Log one exposure report with its action, values and exit legs.
+    """Log one exposure report with its action, values, ids and exit legs.
 
     Args:
         report: The exposure report being published.
@@ -636,6 +649,7 @@ def _log_exposure(report: ExposureReport) -> None:
         f"{leg.venue}:{leg.asset_id[:_ID_PREVIEW_CHARS]} {leg.direction}"
         f" size={_text(leg.requested_size)} filled={_text(leg.filled_size)}"
         f"@{_text(leg.avg_price)} status={leg.status}"
+        f" oid={_text(leg.oid_text)} cloid={_text(leg.client_order_id)}"
         for leg in report.legs
     )
     error_log = "" if report.error is None else f" error={report.error}"
@@ -757,6 +771,8 @@ class ArbExecutionService(Publisher, Subscriber):
         self._cost_basis: dict[PositionKey, Decimal] = {}
         self._pair_exposure: dict[int, Decimal] = {}
         self._breaker_tripped: bool = False
+        self._breaker_total: Decimal | None = None
+        self._breaker_tripped_ts_ms: int | None = None
         self._books: dict[tuple[Venue, str], Book] = {}
         self._exit_fence: dict[int, ExecutionLegReport] = {}
         self._cancelled: set[tuple[Venue, str]] = set()
@@ -842,7 +858,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 balance = await client.available_balance()
             except Exception as exc:
                 raise BalanceSeedError(f"{venue} balance seed failed: {exc}") from None
-            ledger[venue] = _LedgerBalance(balance=balance)
+            ledger[venue] = _LedgerBalance(balance=balance, version=0)
             logger.info("armed {}: seeded USDC balance {}", venue, balance)
         self._ledger = ledger
 
@@ -1086,13 +1102,18 @@ class ArbExecutionService(Publisher, Subscriber):
         Sibling pairs that hold the same instrument are additive: two pairs
         holding 8 each are 16, not 8. An unproven hold whose pair or leg cannot
         be resolved is still counted in the total, so no exposure is silently
-        dropped.
+        dropped. A pair already flat within the dust tolerance contributes
+        nothing: its valued residual is not tradable exposure, and its unproven
+        cost — which would keep it non-flat — is counted exactly once by the
+        unproven loop.
 
         Returns:
             The summed exposure per venue-native instrument, in USDC.
         """
         per_key: dict[tuple[Venue, str], Decimal] = {}
         for pair in self._pairs.values():
+            if self._pair_is_flat(pair):
+                continue
             for key, value in leg_exposures(pair, self._held, self._cost_basis).items():
                 per_key[key] = per_key.get(key, Decimal(0)) + value
         unowned = Decimal(0)
@@ -1120,16 +1141,28 @@ class ArbExecutionService(Publisher, Subscriber):
     def _breaker_reason(self, total: Decimal) -> str:
         """Render the circuit breaker's refusal text.
 
+        The text reports the aggregate and timestamp captured when the breaker
+        tripped, plus the current aggregate. It never renders a comparison of
+        the current value against the threshold: a repair that reduced exposure
+        after the trip must not read as ``0 >= 20``.
+
         Args:
             total: Current aggregate exposure in USDC, summed by instrument.
 
         Returns:
             The reason carried by every halted or skipped attempt.
         """
+        tripped_total = total if self._breaker_total is None else self._breaker_total
+        tripped_at = (
+            "an unknown time"
+            if self._breaker_tripped_ts_ms is None
+            else time.strftime("%H:%M:%S", time.localtime(self._breaker_tripped_ts_ms / 1000))
+        )
         return (
-            f"circuit breaker: unmatched exposure {_report_value(total)}"
-            f" >= {self._risk.max_unmatched_usdc}"
-            " USDC across pairs: trading halted until the venues confirm flat"
+            f"circuit breaker: tripped at {_report_value(tripped_total)} USDC at {tripped_at}"
+            f" (current {_report_value(total)}) against threshold"
+            f" {self._risk.max_unmatched_usdc} USDC across pairs:"
+            " trading halted until the venues confirm flat"
         )
 
     def _pair_latch_reason(self, pair: ResolvedPair) -> str:
@@ -1758,9 +1791,11 @@ class ArbExecutionService(Publisher, Subscriber):
         if total < self._risk.max_unmatched_usdc:
             return None
         self._breaker_tripped = True
+        self._breaker_total = total
+        self._breaker_tripped_ts_ms = _now_ms()
         reason = self._breaker_reason(total)
         logger.error(reason)
-        now_ms = _now_ms()
+        now_ms = self._breaker_tripped_ts_ms
         return ExposureReport(
             pair_id=detected.pair_id,
             trigger_detected_ts_ms=signal.detected_ts_ms,
@@ -2722,10 +2757,9 @@ class ArbExecutionService(Publisher, Subscriber):
     def _publish_exposure(self, report: ExposureReport) -> None:
         """Publish one exposure report on the bus and log its summary.
 
-        Quantized like every other published report: the exposure values, the
-        legs' money and each fill's average price at its market's scale, so
-        Telegram and the parquet row agree and no long quotient reaches an
-        operator.
+        Quantized like every other published report: the exposure values and the
+        legs' money and fill prices at the sink's scale, so Telegram and the
+        parquet row agree and no long quotient reaches an operator.
 
         Args:
             report: The detected, repaired or halted exposure report.
@@ -2746,8 +2780,8 @@ class ArbExecutionService(Publisher, Subscriber):
             leg: The leg report about to be published.
 
         Returns:
-            A copy of the leg with its money at the sink's scale and its average
-            price at the venue's own price scale.
+            A copy of the leg with its money and average price at the sink's
+            scale.
         """
         return structs.replace(
             leg,
@@ -2759,33 +2793,21 @@ class ArbExecutionService(Publisher, Subscriber):
         )
 
     def _report_avg_price(self, leg: ExecutionLegReport) -> Decimal | None:
-        """Quantize one fill's average price at its market's price scale.
+        """Publish one fill's average price at the sink's six-decimal scale.
 
-        A Polymarket fill's average is a quotient of collateral and shares, so it
-        is published on the market's tick scale (two decimals at a ``0.01``
-        tick). Hyperliquid has no fixed price scale and already reports its own
-        average, which is only capped at the sink's six decimals.
+        The average is a quotient of collateral and shares, so it is not bounded
+        by the market's tick. Publishing it at the market's tick would make
+        Telegram and parquet describe the same fill with different numbers;
+        :func:`_report_value` puts both at the sink's scale instead. The
+        ledger's internal precision is untouched.
 
         Args:
             leg: The leg whose average price is being rendered.
 
         Returns:
-            The average price at the market's scale, or None when it is unknown.
+            The average price at the sink's scale, or None when it is unknown.
         """
-        value = leg.avg_price
-        if value is None:
-            return None
-        tick_size = None
-        if leg.venue == "polymarket":
-            market = self._metadata.get(leg.asset_id)
-            tick_size = None if market is None else market.tick_size
-        try:
-            decimals = price_decimals(leg.venue, tick_size)
-        except GridError:
-            decimals = None
-        if decimals is None:
-            return _report_value(value)
-        return value.quantize(Decimal(1).scaleb(-decimals))
+        return _report_value(leg.avg_price)
 
     def _plan(self, signal: ArbSignal, now_ms: int) -> ExecutionPlan:
         """Run the equal-quantity planner and its preflight gates for one signal.
@@ -2936,7 +2958,12 @@ class ArbExecutionService(Publisher, Subscriber):
         A refresh failure — a transport problem or a malformed body — keeps the
         last known value and logs a warning: the ledger is never moved against
         a venue it could not hear from, and a failed refresh must never fail the
-        attempt that triggered it.
+        attempt that triggered it. The venue's ledger version is captured before
+        the read is issued. When a local cash adjustment lands while the read is
+        in flight, the answer may be a pre-adjustment snapshot, so it is
+        discarded at INFO and the adjusted estimate stands. The maintenance loop
+        and the settle refresh share this rule, so neither can overwrite a newer
+        adjustment.
 
         Args:
             ledger: The armed run's per-venue balance ledger.
@@ -2952,6 +2979,8 @@ class ArbExecutionService(Publisher, Subscriber):
                 venue,
             )
             return
+        entry = ledger.get(venue)
+        version = None if entry is None else entry.version
         try:
             value = await client.available_balance()
         except Exception as exc:
@@ -2962,7 +2991,22 @@ class ArbExecutionService(Publisher, Subscriber):
                 exc,
             )
             return
-        ledger[venue] = _LedgerBalance(balance=value)
+        current = ledger.get(venue)
+        current_version = None if current is None else current.version
+        if current_version != version:
+            logger.info(
+                "{}: discarded stale {} balance {} (ledger version {} changed during the"
+                " read); keeping the adjusted estimate {}",
+                context,
+                venue,
+                value,
+                version,
+                None if current is None else current.balance,
+            )
+            return
+        ledger[venue] = _LedgerBalance(
+            balance=value, version=0 if current is None else current.version
+        )
         logger.info("{}: adopted {} balance {}", context, venue, value)
 
     async def _settle(
@@ -3005,7 +3049,9 @@ class ArbExecutionService(Publisher, Subscriber):
         TTL sweep. An ``unknown`` buy is charged its full request, and only a
         confirmed sell is credited, matching the exposure ledger's conservative
         treatment. Every venue the legs name is an armed client the seed already
-        read, so the ledger always holds its balance.
+        read, so the ledger always holds its balance. Each adjusted venue's
+        ledger version is bumped, which makes any balance read issued before
+        that adjustment discard itself when it returns.
 
         Args:
             ledger: The armed run's per-venue balance ledger.
@@ -3028,7 +3074,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 )
                 continue
             adjusted = entry.balance - flow
-            ledger[venue] = _LedgerBalance(balance=adjusted)
+            ledger[venue] = _LedgerBalance(balance=adjusted, version=entry.version + 1)
             logger.info(
                 "ledger: pair {} moved {} on {}, estimated balance {} until the venue answers",
                 pair_id,
@@ -3352,7 +3398,7 @@ class ArbExecutionService(Publisher, Subscriber):
 
         The report is quantized to the sink's scale on the way out, so the
         published event, its log line and the parquet row carry the same figures;
-        every fill's average price is quantized at its market's own price scale.
+        every fill's average price is quantized at the sink's scale too.
 
         Args:
             report: The planned, skipped or attempted report for one fired signal.

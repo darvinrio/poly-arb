@@ -327,7 +327,8 @@ def format_report(event: ExecutionReport) -> str:
     Returns:
         The message text: pair id, status, size, notionals and the attempt
         error on the header, then each leg's venue, asset preview, status,
-        price, request, fill numbers, normalized order id and own error.
+        price, request, fill numbers, normalized order id, client order id and
+        own error.
     """
     header = (
         f"EXEC pair {event.pair_id} {event.status}: size={_text(event.requested_size)} "
@@ -338,10 +339,11 @@ def format_report(event: ExecutionReport) -> str:
     legs = []
     for leg in event.legs:
         oid = leg.oid_text or _NO_VALUE
+        cloid = leg.client_order_id or _NO_VALUE
         line = (
             f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.status} price={_text(leg.price)} "
             f"size={_text(leg.requested_size)} notional={_text(leg.requested_notional)} "
-            f"filled={_text(leg.filled_size)}@{_text(leg.avg_price)} oid={oid}"
+            f"filled={_text(leg.filled_size)}@{_text(leg.avg_price)} oid={oid} cloid={cloid}"
         )
         legs.append(line if leg.error is None else f"{line} error={leg.error}")
     return "\n".join([header, *legs])
@@ -356,7 +358,7 @@ def format_exposure(event: ExposureReport) -> str:
     Returns:
         The message text: pair id, action, status, exposure before/after and the
         repair error on the header, then each exit leg's venue, asset preview,
-        direction, status and fill numbers.
+        direction, status, fill numbers, order id and client order id.
     """
     header = (
         f"EXPOSURE pair {event.pair_id} {event.action}/{event.status}:"
@@ -368,6 +370,7 @@ def format_exposure(event: ExposureReport) -> str:
         f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.direction} {leg.status}"
         f" price={_text(leg.price)} size={_text(leg.requested_size)}"
         f" filled={_text(leg.filled_size)}@{_text(leg.avg_price)}"
+        f" oid={leg.oid_text or _NO_VALUE} cloid={leg.client_order_id or _NO_VALUE}"
         for leg in event.legs
     ]
     return "\n".join([header, *legs])
