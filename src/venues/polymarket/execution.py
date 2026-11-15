@@ -106,7 +106,6 @@ from src.venues.polymarket.signing import (
     ProtocolVersion,
     UnsignedOrder,
     compute_limit_order_amounts,
-    compute_market_order_amounts,
     current_timestamp_ms,
     generate_salt,
     is_v2_position_id,
@@ -382,9 +381,13 @@ def build_signed_order(
     :class:`~src.execution.client.ExecutionRejection`: the CLOB never saw the
     request and no share can exist.
 
-    A cost-averaged price market order (``ioc`` → FAK) is signed from its
-    collateral side, at the market-order amount grids; every other order is
-    signed with the limit-order contract.
+    Every order is signed with the limit-order contract, including a FAK:
+    ``makerAmount`` is the share quantity and ``takerAmount`` is the collateral
+    bound at the limit price. A FAK built from a USDC market amount lets the
+    venue derive a larger share count from a better price, which leaves a
+    fractional naked residual against an integrally sized hedge. Signing the
+    shares instead makes the requested size the maximum fill on both sides; the
+    FAK time-in-force still cancels whatever does not match immediately.
 
     Args:
         order: The standardized limit order.
@@ -413,10 +416,7 @@ def build_signed_order(
         validate_price_on_tick_grid(order.price, tick_size, "price")
         order_type, post_only = resolve_tif(order.tif)
         side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
-        compute_amounts = (
-            compute_market_order_amounts if order_type == "FAK" else compute_limit_order_amounts
-        )
-        maker_amount, taker_amount = compute_amounts(
+        maker_amount, taker_amount = compute_limit_order_amounts(
             price=order.price, size=order.size, side=side, tick_size=tick_size
         )
     except ExecutionError as exc:
