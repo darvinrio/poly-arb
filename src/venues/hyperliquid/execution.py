@@ -706,6 +706,77 @@ def parse_spot_positions(body: Any, coins: Sequence[str]) -> dict[str, Decimal]:
     return held
 
 
+def parse_all_spot_positions(body: Any) -> dict[str, Decimal]:
+    """Parse every nonzero outcome balance in a ``spotClearinghouseState`` body.
+
+    Unlike :func:`parse_spot_positions`, this read is not narrowed to requested
+    coins: it reports the account's whole outcome inventory so an arm gate can
+    refuse an account that holds something the run never configured. The spot
+    wallet's ``balances`` list mixes USDC with every outcome token, so the USDC
+    entry is skipped and each remaining nonzero total is keyed by its numeric
+    encoding in the normalized ``#<encoding>`` form — the venue writes the same
+    balance as ``+<encoding>``. Parsing fails closed: an unreadable nonzero coin
+    and two entries for one encoding with different totals are errors rather
+    than silently omitted holdings.
+
+    Args:
+        body: Decoded ``POST /info`` JSON body for ``type``
+            ``spotClearinghouseState``. The numeric fields arrive as decimal
+            strings per the exchange's convention.
+
+    Returns:
+        Held quantity per nonzero outcome coin, keyed ``#<encoding>``. Empty for
+        a flat account.
+
+    Raises:
+        ExecutionError: If the body is not a mapping, is an error response,
+            lacks a ``balances`` list, a nonzero entry's coin has no parseable
+            encoding, two entries disagree on one encoding's total, or any
+            entry's ``total`` is missing, malformed, non-finite or negative.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected spotClearinghouseState body shape: {body!r}")
+    if "error" in body:
+        raise ExecutionError(f"spotClearinghouseState rejected the request: {body['error']!r}")
+    balances = body.get("balances")
+    if not isinstance(balances, list):
+        raise ExecutionError(f"missing balances list in spotClearinghouseState: {balances!r}")
+    nonzero: dict[int, tuple[str, Decimal]] = {}
+    for entry in balances:
+        if not isinstance(entry, dict):
+            continue
+        coin = entry.get("coin")
+        if coin == "USDC":
+            continue
+        raw = entry.get("total")
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise ExecutionError(f"missing numeric total in spot balance for {coin!r}: {raw!r}")
+        try:
+            total = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ExecutionError(f"malformed total in spot balance for {coin!r}: {raw!r}") from exc
+        if not total.is_finite():
+            raise ExecutionError(f"non-finite total in spot balance for {coin!r}: {raw!r}")
+        if total < 0:
+            raise ExecutionError(f"negative total in spot balance for {coin!r}: {raw!r}")
+        encoding = _coin_encoding(coin)
+        if encoding is None:
+            if total != 0:
+                raise ExecutionError(f"unreadable nonzero spot balance coin={coin!r} total={total}")
+            continue
+        if total == 0:
+            continue
+        previous = nonzero.get(encoding)
+        if previous is not None and previous[1] != total:
+            raise ExecutionError(
+                f"conflicting spot balances for encoding {encoding}:"
+                f" {previous[0]!r} total={previous[1]}, {coin!r} total={total}"
+            )
+        nonzero[encoding] = (coin, total)
+        logger.info("hyperliquid spot balance coin={} encoding={} total={}", coin, encoding, total)
+    return {f"#{encoding}": total for encoding, (_coin, total) in nonzero.items()}
+
+
 class HlExecutionConfig(Struct):
     """Transport configuration for :class:`HyperliquidExecutionClient`.
 
@@ -729,7 +800,9 @@ class HyperliquidExecutionClient:
     nothing. It also answers
     :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — an
-    unsigned info read of the account's available spot USDC.
+    unsigned info read of the account's available spot USDC — and
+    :meth:`open_positions`/:meth:`all_positions`, the held-inventory reads over
+    the same spot wallet, the latter returning every nonzero outcome balance.
     """
 
     def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:
@@ -967,6 +1040,32 @@ class HyperliquidExecutionClient:
             INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
         )
         return parse_spot_positions(body, asset_ids)
+
+    async def all_positions(self) -> Mapping[str, Decimal]:
+        """Fetch every nonzero outcome balance the account holds.
+
+        One unsigned ``POST /info`` request with ``type``
+        ``spotClearinghouseState``, the same read :meth:`open_positions` makes,
+        but answering the whole spot wallet rather than the requested coins: the
+        ``balances`` list mixes USDC with every outcome token the account holds,
+        and each nonzero non-USDC entry is reported under its normalized
+        ``#<encoding>`` key. The arm gate uses this to refuse an account holding
+        an unconfigured outcome, not just a configured one. The result is never
+        cached; each call re-reads the venue.
+
+        Returns:
+            Held quantity per nonzero outcome coin, keyed ``#<encoding>``; empty
+            for a flat account.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed spotClearinghouseState payload,
+                including an unreadable nonzero balance.
+        """
+        body = await self._post(
+            INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
+        )
+        return parse_all_spot_positions(body)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

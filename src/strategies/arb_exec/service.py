@@ -51,10 +51,10 @@ at no more than ``risk.max_unmatched_dust_usdc`` is the exception, and only when
 nothing about the pair is unresolved: two venue grids that never meet leave no
 quantity worth trading, so such a pair is written off in one log line, unlatched
 and reported flat, and the dust itself stays at the venue. Aggregate exposure
-values confirmed holdings per ``(venue, asset)`` and adds the unproven cost, and
-once it crosses ``risk.max_unmatched_usdc`` it trips a run-wide breaker that
-refuses every armed attempt until a restart whose arm read finds every venue
-flat.
+sums confirmed holdings per ``(venue, asset)`` and adds the unproven cost by the
+same instrument, and once it crosses ``risk.max_unmatched_usdc`` it trips a
+run-wide breaker that refuses every armed attempt until a restart whose arm read
+finds every venue flat.
 
 The service also repairs a latched pair from the cached books, persistently and
 graded. Its default mode completes the missing side first, but only when every
@@ -72,7 +72,8 @@ rung is the immediate pass after the attempt settles; a repair loop re-resolves
 and re-prices every latched pair once per ``repair_interval_ms``, so a bounced
 completion is retried at a refreshed touch under a slightly worse ceiling. The
 ladder's length is the attempt budget, and when it is spent the pair is left to
-the operator with one ``failed`` report naming the exhausted budget. Exhaustion
+the operator with one ``failed`` report naming the exhausted budget and, when a
+holding is proven, the instrument that keeps it latched. Exhaustion
 stops trading, not resolving: the spent pair moves to a watch set that keeps
 re-reading its order ids and applying terminal answers — never pricing,
 completing or unwinding — so a late venue answer can clear it and unlatch it
@@ -137,6 +138,7 @@ from src.common.models import Book, Venue
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages, Subscriber
 from src.execution.client import (
+    AccountPositions,
     ExecutionClient,
     ExecutionError,
     ExecutionRejection,
@@ -155,12 +157,12 @@ from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
     UNPROVEN_LEG_STATUSES,
     PositionKey,
-    aggregate_exposure,
     apply_legs,
     apply_legs_split,
     completion_cost,
     entry_price,
     exposure_owner,
+    leg_exposures,
     missing_quantities,
     pair_exposure,
     pair_is_flat,
@@ -667,8 +669,9 @@ class ArbExecutionService(Publisher, Subscriber):
     without clients for observation mode, or with one
     :class:`~src.execution.client.ExecutionClient` per leg venue to place the
     planned orders; it closes the clients it owns when it shuts down. An armed
-    run also reads every configured instrument's held quantity at start and
-    refuses to trade unless every one of them is zero.
+    run also reads the account's holdings at start — every instrument the venue
+    can report, not only the configured ones — and refuses to trade unless the
+    account is flat.
 
     Settled attempts also update the split exposure ledger and publish an
     ``ExposureReport`` when a pair is left unmatched. Confirmed quantity is the
@@ -718,11 +721,13 @@ class ArbExecutionService(Publisher, Subscriber):
                 and no order is built. The service owns and closes whatever it
                 is given, and seeds the armed ledger from these clients when
                 :meth:`run` starts.
-            polymarket_assets: Every configured Polymarket asset, whose held
-                quantity an armed run reads and requires to be zero before it
-                trades. Empty falls back to the assets named by ``pairs``.
-            hyperliquid_coins: Every configured Hyperliquid outcome coin, read
-                and required to be zero exactly like ``polymarket_assets``.
+            polymarket_assets: Every configured Polymarket asset. An armed run
+                reads the whole account through a client's ``all_positions``
+                when it has one; this list is the fallback for a client that
+                only answers per-asset reads. Empty falls back to the assets
+                named by ``pairs``.
+            hyperliquid_coins: Every configured Hyperliquid outcome coin, used
+                as the per-asset fallback exactly like ``polymarket_assets``.
             risk: Validated exposure-safety limits; ``None`` uses the default
                 breaker threshold, which keeps a directly constructed service
                 (tests, prototypes) conservative without changing the TOML.
@@ -766,12 +771,12 @@ class ArbExecutionService(Publisher, Subscriber):
     async def run(self) -> None:
         """Seed the armed ledger, require a flat account, then pump events.
 
-        An armed run reads every client's account-level balance and every
-        configured instrument's held quantity once before any signal is
-        consumed, so the gate can never judge an unseeded venue and no attempt
-        can trade over inventory. A failed read refuses the run with
-        :class:`BalanceSeedError` or :class:`ExposureSeedError`; a nonzero
-        position refuses it with :class:`ExposureNotFlatError`. The signal queue
+        An armed run reads every client's account-level balance and the venue's
+        whole held inventory once before any signal is consumed, so the gate can
+        never judge an unseeded venue and no attempt can trade over inventory.
+        A failed read refuses the run with :class:`BalanceSeedError` or
+        :class:`ExposureSeedError`; any nonzero position refuses it with
+        :class:`ExposureNotFlatError`. The signal queue
         is type-filtered to ``ArbSignal``, so no other bus traffic reaches the
         execution pump. Each signal is dispatched to its own task, so a pair
         waiting on a venue round trip never delays another pair's signal — and
@@ -784,7 +789,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Raises:
             BalanceSeedError: If any armed venue's balance read fails.
             ExposureSeedError: If any armed venue's position read fails.
-            ExposureNotFlatError: If any configured instrument is not flat.
+            ExposureNotFlatError: If any account holding is not flat.
         """
         await self._seed_ledger()
         await self._seed_positions()
@@ -841,14 +846,16 @@ class ArbExecutionService(Publisher, Subscriber):
         self._ledger = ledger
 
     def _venue_assets(self, venue: Venue) -> tuple[str, ...]:
-        """Return every instrument of one venue this run must see flat.
+        """Return the per-asset fallback instruments of one venue.
 
-        The configured subscription lists are authoritative; when a caller did
-        not supply them, the union of the eligible pairs' own legs stands in, so
-        an armed service still reads every instrument it could trade.
+        This list is only read for a client that does not implement
+        :class:`~src.execution.client.AccountPositions`. The configured
+        subscription lists come first; when a caller did not supply them, the
+        union of the eligible pairs' own legs stands in, so a fallback read still
+        covers every instrument the run could trade.
 
         Args:
-            venue: The venue whose configured instruments are returned.
+            venue: The venue whose fallback instruments are returned.
 
         Returns:
             Venue-native asset ids in first-appearance order, without duplicates.
@@ -864,41 +871,58 @@ class ArbExecutionService(Publisher, Subscriber):
         return tuple(seen)
 
     async def _seed_positions(self) -> None:
-        """Read every configured instrument and require the account to be flat.
+        """Read the account's held inventory and require it to be flat.
 
         One read per armed venue, off the order path, before the pump consumes a
-        signal. Every requested asset's quantity is logged, so the operator can
-        confirm the venue's position form and scaling against the configured
-        asset ids. A read that fails for any reason refuses the whole run — an
-        armed run that cannot see what it holds must not trade — and any nonzero
-        quantity refuses it until the operator flattens at the venue. Adopting
-        an existing position is deferred, so v1 has no seed valuation.
+        signal. A client that implements :class:`AccountPositions` answers the
+        venue's whole account, so a nonzero holding the run never configured
+        still refuses it; only a client without that seam falls back to the
+        configured instrument list. Every nonzero balance is logged with its
+        venue, asset and quantity, so the operator can confirm the venue's
+        position form and scaling. A read that fails for any reason refuses the
+        whole run — an armed run that cannot see what it holds must not trade —
+        and any nonzero quantity refuses it until the operator flattens at the
+        venue. USDC is the trading balance, not a held outcome, and the position
+        parsers already exclude it. Adopting an existing position is deferred, so
+        v1 has no seed valuation.
 
         Raises:
-            ExposureSeedError: If any venue's position read fails or omits a
-                requested asset.
-            ExposureNotFlatError: If any configured instrument is nonzero.
+            ExposureSeedError: If any venue's position read fails or a fallback
+                read omits a requested asset.
+            ExposureNotFlatError: If any account holding is nonzero.
         """
         if self._clients is None:
             return
         for venue, client in self._clients.items():
-            assets = self._venue_assets(venue)
-            if not assets:
-                continue
-            try:
-                positions = await client.open_positions(assets)
-            except Exception as exc:
-                raise ExposureSeedError(f"{venue} position seed failed: {exc}") from None
             held: tuple[str, Decimal] | None = None
-            for asset in assets:
-                quantity = positions.get(asset)
-                if quantity is None:
-                    raise ExposureSeedError(
-                        f"{venue} position seed failed: no quantity returned for {asset}"
-                    )
-                logger.info("armed {}: position {} = {}", venue, asset, quantity)
-                if quantity != 0 and held is None:
-                    held = (asset, quantity)
+            if isinstance(client, AccountPositions):
+                try:
+                    account = await client.all_positions()
+                except Exception as exc:
+                    raise ExposureSeedError(f"{venue} position seed failed: {exc}") from None
+                for asset, quantity in account.items():
+                    if quantity == 0:
+                        continue
+                    logger.info("armed {}: position {} = {}", venue, asset, quantity)
+                    if held is None:
+                        held = (asset, quantity)
+            else:
+                assets = self._venue_assets(venue)
+                if not assets:
+                    continue
+                try:
+                    positions = await client.open_positions(assets)
+                except Exception as exc:
+                    raise ExposureSeedError(f"{venue} position seed failed: {exc}") from None
+                for asset in assets:
+                    quantity = positions.get(asset)
+                    if quantity is None:
+                        raise ExposureSeedError(
+                            f"{venue} position seed failed: no quantity returned for {asset}"
+                        )
+                    logger.info("armed {}: position {} = {}", venue, asset, quantity)
+                    if quantity != 0 and held is None:
+                        held = (asset, quantity)
             if held is not None:
                 asset, quantity = held
                 raise ExposureNotFlatError(
@@ -1009,25 +1033,50 @@ class ArbExecutionService(Publisher, Subscriber):
             await self._repair(report, attempt=1)
 
     def _aggregate_exposure(self) -> Decimal:
-        """Value the run's unmatched exposure across confirmed and unproven.
+        """Value the run's unmatched exposure by instrument, confirmed plus unproven.
 
-        Confirmed residuals are deduplicated per naked instrument by
-        :func:`aggregate_exposure`; unproven costs are summed on top because an
-        unsettled buy is exposure the breaker must see. Instrument-level
-        deduplication of unproven holdings is deferred to the account-level
-        work, so a conservative sum is the honest figure here.
+        Every pair's confirmed residual is summed into its ``(venue, asset)``
+        instrument, and every unproven buy's cost is added to the same
+        instrument because an unsettled buy is exposure the breaker must see.
+        Sibling pairs that hold the same instrument are additive: two pairs
+        holding 8 each are 16, not 8. An unproven hold whose pair or leg cannot
+        be resolved is still counted in the total, so no exposure is silently
+        dropped.
 
         Returns:
-            The deduplicated confirmed exposure plus every unproven cost.
+            The summed exposure per venue-native instrument, in USDC.
         """
-        confirmed = aggregate_exposure(self._pairs.values(), self._held, self._cost_basis)
-        return confirmed + sum((cost for _quantity, cost in self._unproven.values()), Decimal(0))
+        per_key: dict[tuple[Venue, str], Decimal] = {}
+        for pair in self._pairs.values():
+            for key, value in leg_exposures(pair, self._held, self._cost_basis).items():
+                per_key[key] = per_key.get(key, Decimal(0)) + value
+        unowned = Decimal(0)
+        for (pair_id, asset), (_quantity, cost) in self._unproven.items():
+            pair = self._pairs.get(pair_id)
+            venue = (
+                None
+                if pair is None
+                else next((leg.venue for leg in pair.legs if leg.asset_id == asset), None)
+            )
+            if venue is None:
+                logger.warning(
+                    "aggregate exposure: unproven cost {} on pair {} asset {} has no"
+                    " configured leg; counted without an instrument",
+                    cost,
+                    pair_id,
+                    asset,
+                )
+                unowned += cost
+                continue
+            key = (venue, asset)
+            per_key[key] = per_key.get(key, Decimal(0)) + cost
+        return sum(per_key.values(), Decimal(0)) + unowned
 
     def _breaker_reason(self, total: Decimal) -> str:
         """Render the circuit breaker's refusal text.
 
         Args:
-            total: Current deduplicated aggregate exposure in USDC.
+            total: Current aggregate exposure in USDC, summed by instrument.
 
         Returns:
             The reason carried by every halted or skipped attempt.
@@ -1757,9 +1806,10 @@ class ArbExecutionService(Publisher, Subscriber):
         ``pending``/``resting`` leg whose venue's own position read reports at
         least the residual. An ``unknown`` leg is held as unproven but never
         traded, because the service cannot prove it owns the position. Each sell
-        is one IOC limit at the live best bid, floored at the leg's entry price
-        minus ``risk.max_exit_slippage`` and skipped when the venue's minimum
-        notional cannot be met. An exit is fenced per pair, not per run: a sell
+        is one IOC limit at the live best bid, floored at the marginal lot's
+        entry price — the larger of the pair average and the triggering fill's
+        average — minus ``risk.max_exit_slippage``, and skipped when the venue's
+        minimum notional cannot be met. An exit is fenced per pair, not per run: a sell
         whose venue answer is ``pending``, ``resting`` or ``unknown`` records a
         per-pair fence that refuses further completion and exit submissions until
         the venue answers, while a confirmed fill is applied and a confirmed
@@ -1777,9 +1827,10 @@ class ArbExecutionService(Publisher, Subscriber):
         terminal report also carries any leg this run cancelled as a stuck FAK
         (:meth:`_cancel_witnesses`), so the cancel is a reported transaction. Its
         error text distinguishes a residual the venue vouches for — ``operator
-        action required: flatten pair N at the venue`` — from one nothing proves
-        held, which names no venue action and waits for the order-status answer
-        instead. A pass that levels the pair by buying the missing side while the
+        action required: flatten <quantity> of <asset> on <venue>`` — from one
+        nothing proves held, which names no owner and no venue action, and waits
+        for the order-status answer instead. A pass that levels the pair by buying
+        the missing side while the
         trigger had only just resolved an unresolved leg keeps
         ``flat``/``completed`` but carries ``error`` naming that basis, so the
         dataset and Telegram cannot read it as a fully verified hedge. A pair
@@ -2031,6 +2082,32 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         )
 
+    def _confirmed_owner(self, pair: ResolvedPair) -> tuple[Venue, str, Decimal] | None:
+        """Return the first confirmed holding that keeps a pair latched.
+
+        The unmatched residual is preferred over a merely held leg because it is
+        the quantity the operator would have to flatten; when the pair holds
+        confirmed quantity with no residual — an unproven sibling leg can keep it
+        latched — the first nonzero confirmed leg is named instead.
+
+        Args:
+            pair: The pair still latched after the last rung.
+
+        Returns:
+            ``(venue, asset, quantity)`` for the first over-held confirmed leg,
+            else the first leg with confirmed quantity, or None when the pair
+            holds nothing confirmed.
+        """
+        residuals = pair_residuals(pair, self._held)
+        for leg, residual in zip(pair.legs, residuals, strict=True):
+            if residual > 0:
+                return leg.venue, leg.asset_id, residual
+        for leg in pair.legs:
+            quantity = self._held.get((pair.id, leg.asset_id), Decimal(0))
+            if quantity > 0:
+                return leg.venue, leg.asset_id, quantity
+        return None
+
     def _exhaustion_error(
         self,
         pair: ResolvedPair,
@@ -2044,10 +2121,11 @@ class ArbExecutionService(Publisher, Subscriber):
         Both numbers come from the configured ladder rather than a literal, so
         the report cannot claim a budget the config no longer grants. The tail
         depends on the evidence: when a residual is venue-backed the operator has
-        something to flatten, and the text says so; when no leg's holding is
-        proven — the 2026-11-14 phantom — the text names no venue action and
-        points at the missing order-status answer instead, so it never reads like
-        a position the operator must close.
+        something to flatten, and the text names its venue, asset and quantity;
+        when no leg's holding is proven — the 2026-11-14 phantom — the text names
+        no owner and no venue action, and points at the missing order-status
+        answer instead, so it never reads like a position the operator must
+        close.
 
         Args:
             pair: The pair still latched after the last rung.
@@ -2062,7 +2140,15 @@ class ArbExecutionService(Publisher, Subscriber):
         used = min(attempt, total)
         detail = "; ".join(reasons) or "unknown refusal"
         if proven:
-            tail = f"operator action required: flatten pair {pair.id} at the venue"
+            owner = self._confirmed_owner(pair)
+            if owner is None:
+                tail = f"operator action required: flatten pair {pair.id} at the venue"
+            else:
+                venue, asset, quantity = owner
+                tail = (
+                    f"operator action required: flatten {_report_value(quantity)} of"
+                    f" {asset} on {venue} (pair {pair.id}) at the venue"
+                )
         else:
             tail = "nothing is proven held; no venue action: waiting for the order-status answer"
         return f"repair attempts exhausted ({used}/{total}): {tail}; {detail}"
@@ -2355,7 +2441,11 @@ class ArbExecutionService(Publisher, Subscriber):
         Every sell is floored onto the pair's coarsest size grid and clamped to
         the confirmed held quantity, so a fractional over-held leg can never
         oversell into a short the ledger cannot represent. A residual below one
-        step builds no order and is reported as dust.
+        step builds no order and is reported as dust. The price floor is the
+        marginal lot's basis: the larger of the pair's blended entry price and
+        the triggering attempt's own fill price when it has one, so the sell is
+        bounded by what the quantity actually being sold cost, not only by the
+        pair average that a smaller prior lot can drag down.
 
         Args:
             pair: The latched pair being unwound.
@@ -2411,11 +2501,12 @@ class ArbExecutionService(Publisher, Subscriber):
             bid = book.bids[0].price
             fallback = source.avg_price if source.avg_price is not None else source.price
             entry = entry_price(pair.id, leg.asset_id, self._held, self._cost_basis, fallback)
-            floor = entry - self._risk.max_exit_slippage
+            marginal = entry if source.avg_price is None else max(entry, source.avg_price)
+            floor = marginal - self._risk.max_exit_slippage
             if bid < floor:
                 reasons.append(
-                    f"{leg.venue} {leg.asset_id}: bid {bid} below exit floor {floor},"
-                    f" residual {_report_value(residual)} left latched"
+                    f"{leg.venue} {leg.asset_id}: bid {bid} below marginal entry floor"
+                    f" {floor}, residual {_report_value(residual)} left latched"
                 )
                 continue
             notional = size * bid

@@ -22,8 +22,9 @@ ledger immediately after an attempt resolves, before any further ``await``, so a
 signal dispatched while a repair is running cannot slip past the latch.
 
 A pair's own numbers are never copied onto a sibling pair that trades the same
-instrument. The aggregate breaker therefore deduplicates by ``(venue, asset)``
-before summing: one naked token is counted once, however many pairs name it.
+instrument. Exposure is therefore aggregated by instrument, by summing: two
+sibling pairs each holding 8 of the same naked token are 16 of that instrument's
+risk, not 8, and the breaker must see the whole position.
 """
 
 from collections.abc import Iterable, Mapping
@@ -537,12 +538,14 @@ def aggregate_exposure(
     cost_basis: Mapping[PositionKey, Decimal],
     fallback_prices: Mapping[str, Decimal] | None = None,
 ) -> Decimal:
-    """Value the run's unmatched exposure, counting one instrument once.
+    """Value the run's unmatched exposure by instrument, by summing.
 
-    Two sibling pairs can hold a residual on the same venue instrument. Summing
-    their pair exposures would double count one naked position, so the breaker
-    takes the largest exposure each distinct ``(venue, asset)`` names and sums
-    those.
+    Two sibling pairs can hold a residual on the same venue instrument, and both
+    residuals are real: liquidating one pair's 8 does not reduce the other
+    pair's 8. The breaker therefore adds every pair's residual for one
+    ``(venue, asset)`` rather than taking the largest. Two sibling pairs holding
+    8 of the same naked token are 16 of that instrument, not 8. Each leg is still
+    counted once per pair.
 
     Args:
         pairs: The run's resolved pairs.
@@ -551,12 +554,12 @@ def aggregate_exposure(
         fallback_prices: Optional price per asset for a leg without a basis.
 
     Returns:
-        The deduplicated aggregate exposure in USDC.
+        The summed exposure per venue-native instrument, in USDC.
     """
     per_key: dict[tuple[Venue, str], Decimal] = {}
     for pair in pairs:
         for key, value in leg_exposures(pair, held, cost_basis, fallback_prices).items():
-            per_key[key] = max(per_key.get(key, ZERO), value)
+            per_key[key] = per_key.get(key, ZERO) + value
     return sum(per_key.values(), ZERO)
 
 

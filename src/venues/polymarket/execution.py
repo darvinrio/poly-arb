@@ -37,8 +37,11 @@ The same transport serves two account reads. The signed L2
 balance — the balance duty
 :class:`~src.execution.client.ExecutionClient` puts on every client. Held
 inventory is the public profile Data API's keyset-paginated ``GET /v2/positions``
-read by :meth:`PolymarketExecutionClient.open_positions` through
-:mod:`src.venues.polymarket.positions`.
+read by :meth:`PolymarketExecutionClient.open_positions` and
+:meth:`PolymarketExecutionClient.all_positions` through
+:mod:`src.venues.polymarket.positions`; the latter returns the whole open book
+rather than the requested tokens, subject to that endpoint's 0.1-share dust floor
+and archived-market exclusion.
 
 A third signed read, ``GET /data/order/{orderID}``, backs
 :meth:`PolymarketExecutionClient.resolve_order`, the optional
@@ -1037,6 +1040,8 @@ class PolymarketExecutionClient:
     :class:`~src.execution.client.ExecutionClient` puts on every client — a
     signed L2 read of the wallet's USDC balance — and :meth:`open_positions`,
     the inventory duty, answered by one public profile Data API positions walk.
+    :meth:`all_positions` is the same walk returned whole, so the arm gate can
+    refuse unconfigured holdings as well as configured ones.
     """
 
     def __init__(
@@ -1546,6 +1551,38 @@ class PolymarketExecutionClient:
             timeout_s=self._config.timeout_s,
         )
         return {asset_id: held.get(token_id, Decimal(0)) for asset_id, token_id in resolved}
+
+    async def all_positions(self) -> Mapping[str, Decimal]:
+        """Fetch every open position the profile Data API reports for the wallet.
+
+        One public, unauthenticated, keyset-paginated ``GET /v2/positions`` walk
+        for the Deposit Wallet, returned directly as ``token_id`` to
+        ``current_size`` in shares. The arm gate uses this to refuse inventory
+        the run did not configure, not only the assets its own lists name.
+
+        The answer is not a complete account proof. The endpoint applies a
+        0.1-share ``TOKENS`` dust floor and excludes archived markets, so a
+        holding below that floor or in an archived market is absent here even
+        though the shares exist; a zero or missing token is not proof of no dust.
+        The endpoint is also a server-side index, so a very fresh fill may not
+        appear yet. The gate therefore refuses only what this read can see, and
+        an operator must still flatten at the venue before arming. The result is
+        never cached; each call re-reads the venue.
+
+        Returns:
+            Held shares per ``token_id`` for every open position the endpoint
+            lists; a token it omits is absent rather than present as zero.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a non-JSON
+                body, contradictory pagination or a malformed position payload.
+        """
+        return await fetch_positions(
+            self._transport(),
+            self._wallet.lower(),
+            base_url=self._config.data_api_base_url,
+            timeout_s=self._config.timeout_s,
+        )
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
