@@ -210,13 +210,15 @@ publishes `unknown` with the traceback text.
 have no hash check; no PONG deadline; the file log is synchronous and huge.
 
 **Change.** Track `last_applied_time` per HL coin and ignore an older snapshot;
-validate PM `hash` on snapshots and force a resubscribe on mismatch; require a
-PONG within two intervals; log a feed-health line per minute; `setup_logging`
-uses `enqueue=True` and a run id, and hot-path book lines move to DEBUG.
+track the venue timestamp per PM asset and ignore an out-of-order delta (the
+delta `hash` is the order hash, not the book-content hash, so equality against a
+snapshot is not a valid check); reject a crossed book; require a PONG within two
+intervals; log a feed-health line per minute; `setup_logging` uses
+`enqueue=True` and a run id, and hot-path book lines move to DEBUG.
 
 **Acceptance.** A 1-second-old snapshot does not move `timestamp_ms` backwards;
-a hash mismatch reconnects; log volume falls without losing `EXEC`/`EXPOSURE`
-lines.
+an out-of-order delta or crossed book forces a resubscribe; log volume falls
+without losing `EXEC`/`EXPOSURE` lines.
 
 ## Plan 13 — Status command and control surface (`P1-18`, `P1-20`)
 

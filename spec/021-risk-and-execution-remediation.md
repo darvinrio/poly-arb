@@ -175,6 +175,25 @@ code cannot rotate a leaked key.
 | WP-10 | P1-14, P2-1, P2-2, P2-12, P2-14, P2-24, P2-25, P2-26, P2-27, P2-29 | Async log sink with run id; safe Decimal formatting; 6-dp average; cloid in logs; provisional drop log; bus dead-letter; frozen Book; UTF-16 truncation; redacted Telegram URL | Log volume drops without losing alert-relevant lines; every report log carries `cloid=`; a dropped bus event increments a counter |
 | WP-11 | Remaining P1/P2 | Backlog table below | Each row has its own acceptance note before implementation |
 
+## Implementation status (2026-11-15)
+
+- **Closed:** P0-1, P0-2, P0-3, P0-4, P0-5, P0-6, P0-8, P0-9, P0-10, P0-11,
+  P0-13, P0-14, P0-15, P0-16; P1-1, P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-10,
+  P1-13, P1-14, P1-16, P1-20, P1-21, P1-22, P1-25 (adapter emits the event; the
+  execution service does not yet consume it), P1-26 (archive/dust parameters),
+  P1-27, P1-29 (config and EOA), P1-31, P1-32, P1-34; selected P2 items.
+- **Labelled, not solved:** P0-7 cross-venue outcome identity. The arm banner now
+  warns that a cross-venue pair is a basis trade; no runtime resolution-source
+  proof exists yet.
+- **Deliberately deferred:** the order registry / durable journal (P1-9,
+  P1-24), Hyperliquid `orderStatus` resolution and nonce persistence (P1-4),
+  live venue probes for `reduce_only`/minimum notional (P1-11), entry price
+  cushion (P1-12), allowance preflight (P1-23), per-asset depth reservation
+  (P1-30), fixture identity/expiry (P1-28), immutable `Book` (P2-25), sink
+  quantization comparison (P2-29) and analytics (P2-38).
+- **Verification:** the four-check gate passes on `f849e46`; no armed order,
+  cancel, approval or transfer was sent by this programme.
+
 ## TODO
 
 Each row is a permission gate. Commit hashes are back-filled only after the
@@ -183,18 +202,18 @@ commit exists.
 | # | Task | Verifiable end state (human criterion) | Commit |
 |---|---|---|---|
 | 0 | Review and approve this spec and the work-package order | Human confirms the proven/unproven split, the exit/completion fences, the notional caps, and that cross-venue identity remains a labelled gap rather than a claimed guarantee | `af8d91a` (review commit) |
-| 1 | WP-01 venue parsing and transmission classification | `uv run python -c` against the recorded HL and PM bodies prints `40.0`, `filled`, and `absent` for the four defects; `uv run ruff check .` and `uv run ty check` pass | pending |
-| 2 | WP-02 proven versus unproven quantity and exit fences | The pair-5 shape from the 2026-11-14 log no longer publishes `completed/flat`; an unproven leg equal to a confirmed fill stays `detected/unknown`; a confirmed zero-fill sell allows the next rung | pending |
-| 3 | WP-03 risk caps, fees and config proof | `--validate` rejects `target=2.0`, non-unit weights and a 1.50 repair rung; an oversized plan is skipped with `max_pair_notional` named; the detector quote includes `fee_buffer` | pending |
-| 4 | WP-04 account-level exposure and exit ownership | Sibling holdings sum; an unconfigured live holding refuses arm; a marginal exit floor uses the marginal basis | pending |
-| 5 | WP-05 Polymarket share-denominated FAK | A 7-share PM FAK cannot fill 7.225807; the residual is zero or the order is rejected before transmission | pending |
-| 6 | WP-06 shutdown and parquet durability | Ctrl-C mid-attempt writes the final report; a truncated parquet part is never visible; an `_execute` exception publishes `unknown` | pending |
-| 7 | WP-07 alert delivery and controls | `--arm` refuses on a bad bot token; SIGTERM flushes; `script.info.status` prints the run state; `--test-alert` uses `data/_test/` | pending |
-| 8 | WP-08 secrets | `ssh` is gone from the tree and ignored; `.env` is `600`; the scan rejects a committed credential | pending |
-| 9 | WP-09 feed and book integrity | A stale HL snapshot is ignored; a PM hash mismatch resubscribes; `script.info.status` shows book age | pending |
-| 10 | WP-10 logging and accounting polish | Log sink is enqueued; `cloid=` appears in every relevant line; bus drops are counted | pending |
-| 11 | WP-11 backlog triage | Every remaining review finding is either fixed, or has a dated reason it is deferred | pending |
-| 12 | Final verification | `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; `--validate`, `--dry-run` and `--test-alert` behave as specified; no armed order was placed by this work | pending |
+| 1 | WP-01 venue parsing and transmission classification | `uv run python -c` against the recorded HL and PM bodies prints `40.0`, `filled`, and `absent` for the four defects; `uv run ruff check .` and `uv run ty check` pass | `5919086` |
+| 2 | WP-02 proven versus unproven quantity and exit fences | The pair-5 shape from the 2026-11-14 log no longer publishes `completed/flat`; an unproven leg equal to a confirmed fill stays `detected/unknown`; a confirmed zero-fill sell allows the next rung | `a4aa393` |
+| 3 | WP-03 risk caps, fees and config proof | `--validate` rejects `target=2.0`, non-unit weights and a 1.50 repair rung; an oversized plan is skipped with `max_pair_notional` named; the detector quote includes `fee_buffer` | `b20949d` |
+| 4 | WP-04 account-level exposure and exit ownership | Sibling holdings sum; an unconfigured live holding refuses arm; a marginal exit floor uses the marginal basis | `6b108ac` |
+| 5 | WP-05 Polymarket share-denominated FAK | A 7-share PM FAK cannot fill 7.225807; the residual is zero or the order is rejected before transmission | `e1d47a5` |
+| 6 | WP-06 shutdown and parquet durability | Ctrl-C mid-attempt writes the final report; a truncated parquet part is never visible; an `_execute` exception publishes `unknown` | `898559c`, `19bc5dd`, `9c0f9d6` |
+| 7 | WP-07 alert delivery and controls | `--arm` refuses on a bad bot token; SIGTERM flushes; `script.info.status` prints the run state; `--test-alert` uses `data/_test/` | `b244bb8`, `a97297f`, `476d7bb`, `f849e46` |
+| 8 | WP-08 secrets | `ssh` is gone from the tree and ignored; `.env` is `600`; the scan rejects a committed credential | `49f8577` |
+| 9 | WP-09 feed and book integrity | A stale HL snapshot is ignored; a PM out-of-order delta resubscribes; `script.info.status` shows book age | `c123212` |
+| 10 | WP-10 logging and accounting polish | Log sink is enqueued; `cloid=` appears in every relevant line; bus drops are counted | `bdc2efc` |
+| 11 | WP-11 backlog triage | Every remaining review finding is either fixed, or has a dated reason it is deferred; PM transmission phase split and metadata hardening added | `008cbc7`, `2f63e82` |
+| 12 | Final verification | `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, `uv run ty check` all pass; `--validate`, `--dry-run` and `--test-alert` behave as specified; no armed order was placed by this work | `f849e46` |
 
 ## Backlog (WP-11)
 
@@ -224,7 +243,7 @@ each needs its own acceptance note before code:
 |---|---|
 | `execution.max_pair_notional` | `"25"` USDC per attempt (new; default) |
 | `execution.max_run_notional` | `"100"` USDC per run (new; default) |
-| `risk.fee_buffer` | `"0.02"` USDC per contract (new; default) |
+| `arb.fee_buffer` | `"0.02"` USDC per contract (new; default; mirrored onto each resolved pair and the risk ladder cap) |
 | `risk.max_unmatched_dust_usdc` | `"0.10"` (unchanged) |
 | `risk.max_unmatched_usdc` | `"20"` (unchanged) |
 | `risk.repair_costs` | existing ladders; every rung must be `<= 1.0` and is capped at `1.0 - fee_buffer` |
@@ -289,3 +308,10 @@ atomic and reviewable.
   account-level risk, PM order model, durability, alerting, secrets, feeds,
   polish. Cross-venue outcome identity is explicitly left as a labelled gap;
   this programme does not claim to solve it with config hashing.
+- 2026-11-15 — Execution log. WP-01/02/03/04/05/08/09/10 and the shutdown,
+  alert, status and arm-hardening slices of WP-06/07 are committed. A review
+  correction was applied to WP-09: Polymarket `price_change.hash` is the order
+  hash, not the book-content hash, so delta continuity is checked by venue
+  timestamp and crossed-book validation instead of hash equality. PM
+  transmission phases were split in `008cbc7`; the remaining adapter gaps are in
+  the implementation-status list above.
