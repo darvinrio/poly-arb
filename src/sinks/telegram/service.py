@@ -49,6 +49,50 @@ RETRY_AFTER_FALLBACK_SECONDS: Final[float] = 5.0
 RETRY_AFTER_MAX_SECONDS: Final[float] = 60.0
 """Upper clamp on a server-provided ``retry_after`` so one response cannot stall the pump."""
 
+PROBE_MESSAGE: Final[str] = "poly-arb arm probe: telegram delivery confirmed"
+"""Nonce sent by :func:`probe_delivery`; its message id is returned to the caller."""
+
+
+def probe_delivery() -> str:
+    """Send one nonce message and require a real Bot API success.
+
+    Configured credentials are not delivery. An armed run checks this before it
+    builds a venue client: a wrong, revoked or rotated token, a wrong chat id or
+    a network outage must refuse the run rather than leave the only live alert
+    channel silently dead.
+
+    Returns:
+        The Bot API ``message_id`` of the delivered probe.
+
+    Raises:
+        RuntimeError: If the request fails, the status is not 2xx, the body is
+            not JSON, or the Bot API does not answer ``{"ok": true}``.
+    """
+    try:
+        response = httpx.post(
+            f"https://api.telegram.org/bot{API_TOKEN}/sendMessage",
+            json={"chat_id": CHAT_ID, "text": PROBE_MESSAGE},
+            timeout=HTTP_TIMEOUT,
+        )
+    except httpx.HTTPError as exc:
+        raise RuntimeError(f"telegram delivery probe failed: {exc!r}") from None
+    if not response.is_success:
+        raise RuntimeError(
+            f"telegram delivery probe returned HTTP {response.status_code}: {response.text[:200]}"
+        )
+    try:
+        body = response.json()
+    except ValueError:
+        raise RuntimeError("telegram delivery probe returned a non-JSON body") from None
+    if not isinstance(body, dict) or body.get("ok") is not True:
+        raise RuntimeError(f"telegram delivery probe was not accepted: {body!r}")
+    result = body.get("result")
+    message_id = result.get("message_id") if isinstance(result, dict) else None
+    if message_id is None:
+        raise RuntimeError(f"telegram delivery probe carried no message id: {body!r}")
+    return str(message_id)
+
+
 type EventFormatter = Callable[..., str]
 """Sync formatter called with its event type; its return string is the message text.
 

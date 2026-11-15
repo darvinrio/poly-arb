@@ -84,14 +84,27 @@ class Subscriber(Service):
         return self.bus.subscribe(event_types)
 
 
+def _raise_keyboard_interrupt(_signum: int, _frame: object) -> None:
+    """Turn a termination signal into the runner's normal interrupt path.
+
+    Args:
+        _signum: Signal number delivered by the OS.
+        _frame: Interpreter frame, unused.
+    """
+    raise KeyboardInterrupt
+
+
 def ensure_sigint() -> None:
-    """Restore the default SIGINT handler when the process inherited SIG_IGN.
+    """Install graceful SIGINT and SIGTERM handlers.
 
     Non-interactive parents (backgrounded shells, some supervisors) start
     children with SIGINT set to ignore; without this, Ctrl-C never reaches
-    the runner and the sink's shutdown flush never runs.
+    the runner and the sink's shutdown flush never runs. SIGTERM is handled the
+    same way so a supervisor's stop request flushes the report instead of
+    killing the process between the venue answer and the parquet write.
     """
     signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
 
 
 async def run_all(services: Sequence[Service]) -> None:

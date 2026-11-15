@@ -474,6 +474,32 @@ def _telegram_available() -> bool:
     return True
 
 
+def _telegram_delivery_probe() -> str:
+    """Require the configured Telegram sink to prove it can deliver a message.
+
+    Configured credentials are not delivery. The probe sends one nonce through
+    the same Bot API endpoint the sink uses and returns the ``message_id`` only
+    when the Bot API answers HTTP 2xx with ``{"ok": true}``. An armed run calls
+    this before it builds a venue client, so a revoked token or a wrong chat id
+    refuses the run instead of leaving it without an alert channel.
+
+    Returns:
+        The delivered probe's Bot API ``message_id``.
+
+    Raises:
+        ArmError: If the sink is unconfigured, the request fails or the Bot API
+            rejects the message.
+    """
+    if not _telegram_available():
+        raise ArmError(_ARM_TELEGRAM_HINT)
+    from src.sinks.telegram.service import probe_delivery
+
+    try:
+        return probe_delivery()
+    except RuntimeError as exc:
+        raise ArmError(str(exc)) from None
+
+
 def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
     """Wire the telegram sink for signals and reports, or None when unconfigured.
 
@@ -681,10 +707,10 @@ def _arm_run(
 ) -> None:
     """Validate every live precondition, then run the mainnet loop with real clients.
 
-    Nothing is armed and no order is built until the pair selection, the
-    telegram sink, both venues' secrets, the account/wallet type and the fixed
-    Polymarket metadata have all been accepted; the first failure exits 1 with
-    the reason. The execution service then seeds its own ledger from those
+    Nothing is armed and no order is built until the pair selection, a real
+    Telegram delivery probe, both venues' secrets, the account/wallet type and
+    the fixed Polymarket metadata have all been accepted; the first failure
+    exits 1 with the reason. The execution service then seeds its own ledger from those
     clients at the start of the run and refuses the run, with the same exit,
     when a venue's balance cannot be read or a configured instrument is not flat.
 
@@ -699,10 +725,9 @@ def _arm_run(
         SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
             clean stop.
     """
-    if not _telegram_available():
-        logger.error("--arm refused before any order: {}", _ARM_TELEGRAM_HINT)
-        raise SystemExit(1)
     try:
+        message_id = _telegram_delivery_probe()
+        logger.info("telegram delivery probe confirmed: message_id={}", message_id)
         clients = _arm_clients(resolved, pairs)
         _log_arm(resolved, pairs, clients)
         ensure_sigint()
@@ -1067,6 +1092,7 @@ def main(argv: Sequence[str]) -> None:
         _self_test(
             resolved,
             args.flush_rows,
+            out_dir=DATA_DIR / "_test" / time.strftime("%Y%m%d-%H%M%S"),
             bucket_s=args.bucket_s,
             flush_interval_s=args.flush_interval_s,
             pairs=pairs,
