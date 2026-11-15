@@ -48,7 +48,9 @@ type are.
 
 import argparse
 import asyncio
+import fcntl
 import importlib
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -537,6 +539,38 @@ def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
     return TelegramService(bus, handlers)
 
 
+def _acquire_instance_lock() -> int:
+    """Take the run-wide single-instance lock, refusing a second armed process.
+
+    Two processes sharing the same venue keys have independent balance and
+    exposure ledgers, so each can pass its own gate and double every order. The
+    lock is held for the process lifetime and released by the OS on exit.
+
+    Returns:
+        The open lock file descriptor.
+
+    Raises:
+        ArmError: If another process already holds the lock or it cannot be
+            created.
+    """
+    path = DATA_DIR / "runtime" / "arb_exec.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise ArmError(f"cannot create the single-instance lock {path}: {exc}") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise ArmError(
+            f"another armed arb_exec already holds {path}:"
+            " two processes with the same venue keys would double every order"
+        ) from exc
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
 def _load_account(load: Callable[[], LocalAccount], env: str) -> LocalAccount:
     """Load one venue's signing account, naming its env var when it is unusable.
 
@@ -735,12 +769,13 @@ def _arm_run(
 ) -> None:
     """Validate every live precondition, then run the mainnet loop with real clients.
 
-    Nothing is armed and no order is built until the pair selection, a real
-    Telegram delivery probe, both venues' secrets, the account/wallet type and
-    the fixed Polymarket metadata have all been accepted; the first failure
-    exits 1 with the reason. The execution service then seeds its own ledger from those
-    clients at the start of the run and refuses the run, with the same exit,
-    when a venue's balance cannot be read or a configured instrument is not flat.
+    Nothing is armed and no order is built until the single-instance lock, the
+    pair selection, a real Telegram delivery probe, both venues' secrets, the
+    account/wallet type and the fixed Polymarket metadata have all been
+    accepted; the first failure exits 1 with the reason. The execution service
+    then seeds its own ledger from those clients at the start of the run and
+    refuses the run, with the same exit, when a venue's balance cannot be read
+    or a configured instrument is not flat.
 
     Args:
         resolved: Validated arb-execution configuration.
@@ -754,6 +789,7 @@ def _arm_run(
         SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
             clean stop.
     """
+    lock_fd = _acquire_instance_lock()
     try:
         message_id = _telegram_delivery_probe()
         logger.info("telegram delivery probe confirmed: message_id={}", message_id)
@@ -777,6 +813,8 @@ def _arm_run(
         raise SystemExit(1) from None
     except KeyboardInterrupt:
         logger.info("stopped by user")
+    finally:
+        os.close(lock_fd)
 
 
 def _synthetic_signal(pair: ResolvedPair) -> ArbSignal:

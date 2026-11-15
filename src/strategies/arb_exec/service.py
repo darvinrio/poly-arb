@@ -1685,7 +1685,14 @@ class ArbExecutionService(Publisher, Subscriber):
             pair_id: The pair whose unproven holds are dropped.
         """
         for key in [key for key in self._unproven if key[0] == pair_id]:
-            self._unproven.pop(key, None)
+            quantity, cost = self._unproven.pop(key, (Decimal(0), Decimal(0)))
+            logger.debug(
+                "pair {} {}: dropping unproven hold {} at cost {} after a flat pass",
+                pair_id,
+                key[1],
+                quantity,
+                cost,
+            )
 
     def _has_unproven(self, pair_id: int) -> bool:
         """Report whether one pair holds any unsettled buy quantity.
@@ -2132,6 +2139,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     self._log_dust_write_off(pair, dust)
                 self._watching.discard(pair.id)
                 self._latched_trigger.pop(pair.id, None)
+                self._pair_exposure.pop(pair.id, None)
                 self._drop_unproven(pair.id)
             else:
                 self._watching.add(pair.id)
@@ -2204,6 +2212,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._watching.discard(pair.id)
         self._repair_attempts.pop(pair.id, None)
         self._latched_trigger.pop(pair.id, None)
+        self._pair_exposure.pop(pair.id, None)
         self._drop_unproven(pair.id)
         now_ms = _now_ms()
         self._publish_exposure(

@@ -13,6 +13,28 @@ directory commands:
 export PYTHONPATH=$PYTHONPATH:$(pwd)
 ```
 
+incident runbook:
+```sh
+# 1. stop the armed process (Ctrl-C or SIGTERM); do not restart it yet
+# 2. read the advisory snapshot: no venue connection is opened
+uv run python -m script.info.status
+
+# 3. find the last EXEC/EXPOSURE line for the pair. Every leg now prints its
+#    oid and cloid; an `unknown` leg is the one to reconcile first.
+grep -E "EXEC pair <id>|EXPOSURE pair <id>" logs/arb_exec/*.log | tail -20
+
+# 4. read the venue positions read-only. A non-flat account refuses the next arm.
+uv run python -m script.info.balances
+uv run python -m script.info.polymarket
+
+# 5. flatten the named instrument at the venue UI, then re-run step 4 until the
+#    whole account is flat. `--arm` refuses any nonzero holding, configured or not.
+# 6. only then re-arm: uv run python -m script.arb_exec <config.toml> --arm
+
+# Never place a manual hedge from this repository without stating venue, asset,
+# direction, size and price first. A transaction must end with `tx made`.
+```
+
 secret rotation:
 ```sh
 # rotate the host root password in the provider console, then switch sshd to
