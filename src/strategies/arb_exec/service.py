@@ -183,6 +183,7 @@ from src.strategies.arb_exec.models import (
 )
 from src.strategies.arb_exec.plan import ExecutionPlan, PlannedLeg, PreflightError, plan_signal
 from src.venues.hyperliquid.execution import MIN_NOTIONAL as HL_MIN_NOTIONAL
+from src.venues.hyperliquid.feed import normalize_coin
 
 _ID_PREVIEW_CHARS: Final = 16
 """Logged id prefix length; full ids stay in the report, logs stay scannable."""
@@ -324,6 +325,35 @@ def _oid_text(oid: int | str | None) -> str | None:
         The id as text, or None when the venue supplied none.
     """
     return None if oid is None else str(oid)
+
+
+def _instrument_key(venue: Venue, asset_id: str) -> str:
+    """Return the comparison form of one venue-native instrument id.
+
+    The two sources of an id disagree only in spelling: configured Hyperliquid
+    coins are canonical ``#<encoding>`` after config resolution while a venue
+    holding may arrive as ``+<encoding>`` or a bare encoding, and Polymarket ids
+    are decimal strings on both sides. Normalizing both sides through this key
+    lets the seed gate match a holding to the instrument it configures without
+    depending on which form either side happened to use.
+
+    Args:
+        venue: Venue that owns the instrument id.
+        asset_id: Instrument id as the config or the venue spelled it.
+
+    Returns:
+        The canonical ``#<encoding>`` form for Hyperliquid and the stripped
+        decimal form for Polymarket.
+
+    Raises:
+        ExecutionError: If a Hyperliquid id is not a usable outcome encoding.
+    """
+    if venue == "hyperliquid":
+        try:
+            return normalize_coin(asset_id)
+        except ValueError as exc:
+            raise ExecutionError(f"unusable hyperliquid outcome id {asset_id!r}: {exc}") from None
+    return asset_id.strip()
 
 
 def _leg_status(result: OrderResult, size: Decimal) -> ExecutionLegStatus:
@@ -743,11 +773,13 @@ class ArbExecutionService(Publisher, Subscriber):
                 :meth:`run` starts.
             polymarket_assets: Every configured Polymarket asset. An armed run
                 reads the whole account through a client's ``all_positions``
-                when it has one; this list is the fallback for a client that
-                only answers per-asset reads. Empty falls back to the assets
-                named by ``pairs``.
+                when it has one, but refuses only a holding on one of these
+                assets; this list is also the instruments a client without that
+                seam is asked about. Empty falls back to the assets named by
+                ``pairs``.
             hyperliquid_coins: Every configured Hyperliquid outcome coin, used
-                as the per-asset fallback exactly like ``polymarket_assets``.
+                as the refusal scope and per-asset fallback exactly like
+                ``polymarket_assets``.
             risk: Validated exposure-safety limits; ``None`` uses the default
                 breaker threshold, which keeps a directly constructed service
                 (tests, prototypes) conservative without changing the TOML.
@@ -798,8 +830,9 @@ class ArbExecutionService(Publisher, Subscriber):
         whole held inventory once before any signal is consumed, so the gate can
         never judge an unseeded venue and no attempt can trade over inventory.
         A failed read refuses the run with :class:`BalanceSeedError` or
-        :class:`ExposureSeedError`; any nonzero position refuses it with
-        :class:`ExposureNotFlatError`. The signal queue
+        :class:`ExposureSeedError`; a nonzero holding in an instrument this run
+        configures refuses it with :class:`ExposureNotFlatError`, while inventory
+        on any other instrument is only logged. The signal queue
         is type-filtered to ``ArbSignal``, so no other bus traffic reaches the
         execution pump. Each signal is dispatched to its own task, so a pair
         waiting on a venue round trip never delays another pair's signal — and
@@ -812,7 +845,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Raises:
             BalanceSeedError: If any armed venue's balance read fails.
             ExposureSeedError: If any armed venue's position read fails.
-            ExposureNotFlatError: If any account holding is not flat.
+            ExposureNotFlatError: If a configured instrument's holding is not flat.
         """
         await self._seed_ledger()
         await self._seed_positions()
@@ -870,16 +903,17 @@ class ArbExecutionService(Publisher, Subscriber):
         self._ledger = ledger
 
     def _venue_assets(self, venue: Venue) -> tuple[str, ...]:
-        """Return the per-asset fallback instruments of one venue.
+        """Return the instruments this run configures on one venue.
 
-        This list is only read for a client that does not implement
-        :class:`~src.execution.client.AccountPositions`. The configured
-        subscription lists come first; when a caller did not supply them, the
-        union of the eligible pairs' own legs stands in, so a fallback read still
-        covers every instrument the run could trade.
+        The returned set is both the scope the arm gate refuses a nonzero
+        holding on and the list a client without
+        :class:`~src.execution.client.AccountPositions` is asked about. The
+        configured subscription lists come first; when a caller did not supply
+        them, the union of the eligible pairs' own legs stands in, so the scope
+        still covers every instrument the run could trade.
 
         Args:
-            venue: The venue whose fallback instruments are returned.
+            venue: The venue whose configured instruments are returned.
 
         Returns:
             Venue-native asset ids in first-appearance order, without duplicates.
@@ -895,29 +929,36 @@ class ArbExecutionService(Publisher, Subscriber):
         return tuple(seen)
 
     async def _seed_positions(self) -> None:
-        """Read the account's held inventory and require it to be flat.
+        """Read the account's held inventory and require this run's instruments flat.
 
         One read per armed venue, off the order path, before the pump consumes a
         signal. A client that implements :class:`AccountPositions` answers the
-        venue's whole account, so a nonzero holding the run never configured
-        still refuses it; only a client without that seam falls back to the
-        configured instrument list. Every nonzero balance is logged with its
-        venue, asset and quantity, so the operator can confirm the venue's
-        position form and scaling. A read that fails for any reason refuses the
-        whole run — an armed run that cannot see what it holds must not trade —
-        and any nonzero quantity refuses it until the operator flattens at the
-        venue. USDC is the trading balance, not a held outcome, and the position
-        parsers already exclude it. Adopting an existing position is deferred, so
-        v1 has no seed valuation.
+        venue's whole account: every nonzero balance is logged with its venue,
+        asset and quantity so the operator can confirm the venue's position form
+        and scaling, but only a holding in an instrument this run configures
+        refuses the arm. The same key may serve other strategies or manual
+        trading, so inventory on instruments this run cannot trade must not block
+        it; a leftover in an instrument it *can* trade still does, because the
+        repair path reads the account position for exactly that instrument and
+        would otherwise treat another holder's shares as its own hedge. A client
+        without that seam falls back to the configured instrument list. A read
+        that fails for any reason refuses the whole run — an armed run that
+        cannot see what it holds must not trade — and a nonzero configured
+        quantity refuses it until the operator flattens at the venue. USDC is the
+        trading balance, not a held outcome, and the position parsers already
+        exclude it. Adopting an existing position is deferred, so v1 has no seed
+        valuation.
 
         Raises:
             ExposureSeedError: If any venue's position read fails or a fallback
                 read omits a requested asset.
-            ExposureNotFlatError: If any account holding is nonzero.
+            ExposureNotFlatError: If a configured instrument's holding is nonzero.
         """
         if self._clients is None:
             return
         for venue, client in self._clients.items():
+            configured = self._venue_assets(venue)
+            watched = {_instrument_key(venue, asset) for asset in configured}
             held: tuple[str, Decimal] | None = None
             if isinstance(client, AccountPositions):
                 try:
@@ -928,17 +969,16 @@ class ArbExecutionService(Publisher, Subscriber):
                     if quantity == 0:
                         continue
                     logger.info("armed {}: position {} = {}", venue, asset, quantity)
-                    if held is None:
+                    if _instrument_key(venue, asset) in watched and held is None:
                         held = (asset, quantity)
             else:
-                assets = self._venue_assets(venue)
-                if not assets:
+                if not configured:
                     continue
                 try:
-                    positions = await client.open_positions(assets)
+                    positions = await client.open_positions(configured)
                 except Exception as exc:
                     raise ExposureSeedError(f"{venue} position seed failed: {exc}") from None
-                for asset in assets:
+                for asset in configured:
                     quantity = positions.get(asset)
                     if quantity is None:
                         raise ExposureSeedError(

@@ -174,18 +174,29 @@ instrument, so sibling pairs undercount.
 
 - Add `open_positions(None)`/`all_positions()` to both clients: read the whole
   account, return every nonzero instrument.
-- `_seed_positions` reads the whole account and refuses on any nonzero
-  non-USDC balance, naming the instrument. An operator may pass
-  `--ignore-position venue:asset` (recorded in the log and arm banner) to adopt
-  a known old position explicitly.
+- `_seed_positions` reads the whole account and logs every nonzero balance, but
+  refuses only a holding in an instrument this config trades. One key may serve
+  other strategies or manual trading, so inventory on an instrument this run
+  cannot trade must not block it; a leftover in an instrument it *can* trade
+  still does, because the repair path reads the account position for exactly
+  that instrument. `--ignore-position venue:asset` stays deferred: the scoped
+  refusal makes it unnecessary for unrelated inventory, and an adoption path for
+  a same-instrument leftover belongs with the order journal.
 - `aggregate_exposure` sums per `(venue, asset)`.
 - `_holding_proven(leg, residual)` requires `held >= residual`.
 - Exits are serialized per instrument with an in-flight set; the run-wide
   `_exited` ban is removed.
 
 **Acceptance.** With two sibling pairs each holding 8 of one token, the breaker
-reports 16; a live unconfigured holding refuses arm; a position read of 5 does
+reports 16; a live holding on an unconfigured instrument is logged and does not
+refuse arm, while a holding on a configured one does; a position read of 5 does
 not prove a residual of 8.
+
+**Decision (2026-11-15).** The first draft refused any nonzero balance in the
+whole account. Arming `eng_v_esp.toml` was blocked by a leftover DRAW-YES from
+`unl_geo_hun.toml`, which made "this key is used by exactly one config" an
+undocumented precondition of the gate. The refusal is now scoped to the
+instruments the run configures; the whole-account read is kept for the log.
 
 ## Plan 11 — Shutdown drain and atomic parquet (`P0-10`, `P1-13`, `P1-16`)
 
