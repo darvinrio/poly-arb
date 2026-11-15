@@ -36,67 +36,78 @@ re-adopts every armed venue's balance on the configured TTL, so an operator
 top-up becomes visible without an attempt. Balance reads happen only on those
 triggers, never on the order path.
 
-The armed path also keeps an exposure ledger from the venues' own confirmed
-fill numbers. A one-leg fill, a short fill or an unresolved submission leaves a
-pair with an unmatched residual; the ledger values it at the leg's average
-entry price, latches the pair, and reports it as an ``ExposureReport`` so the
+The armed path also keeps a split exposure ledger. Confirmed quantity — the
+venues' own filled sizes — is the only tradable inventory; every buy the venue
+has not settled (``pending``, ``resting`` or ``unknown``) is held separately at
+its whole requested size and limit price. An unproven quantity only ever adds
+exposure: it can never cancel a confirmed fill. A one-leg fill, a short fill or
+an unresolved submission therefore leaves a pair with an unmatched residual; the
+ledger values the confirmed residual at the leg's average entry price plus the
+unproven cost, latches the pair, and reports it as an ``ExposureReport`` so the
 exposure reaches Telegram and parquet as well as the log. A pair's latch clears
-only when its residual reaches zero, never on a timer. A residual valued at no
-more than ``risk.max_unmatched_dust_usdc`` is the exception: two venue grids that
-never meet leave no quantity worth trading, so such a pair is written off in one
-log line, unlatched and reported flat, and the dust itself stays at the venue.
-Aggregate exposure is
-deduplicated per ``(venue, asset)`` and, once it crosses
-``risk.max_unmatched_usdc``, trips a run-wide breaker that refuses every armed
-attempt until a restart whose arm read finds every venue flat.
+only when its confirmed residual reaches zero, it holds no unproven quantity and
+it has no non-terminal submission — never on a timer. A confirmed residual valued
+at no more than ``risk.max_unmatched_dust_usdc`` is the exception, and only when
+nothing about the pair is unresolved: two venue grids that never meet leave no
+quantity worth trading, so such a pair is written off in one log line, unlatched
+and reported flat, and the dust itself stays at the venue. Aggregate exposure
+values confirmed holdings per ``(venue, asset)`` and adds the unproven cost, and
+once it crosses ``risk.max_unmatched_usdc`` it trips a run-wide breaker that
+refuses every armed attempt until a restart whose arm read finds every venue
+flat.
 
 The service also repairs a latched pair from the cached books, persistently and
 graded. Its default mode completes the missing side first, but only when every
-leg of the triggering attempt has an established outcome: a ``pending``,
-``resting`` or ``unknown`` leg leaves the pair's true quantity on that side
-unknown, so buying the other side would level a guess. Once the pair's legs are
-all established, completion proceeds when every missing leg has a fresh book and
-the blended cost is strictly below this attempt's rung of
-``risk.repair_costs``, and one IOC buy per missing leg goes through the same
-balance gate as an entry. Otherwise — or when the completion is refused or fills short —
-it sells the residual of a leg whose fill the venue confirmed at the live best
-bid, subject to a price floor and the venue's minimum notional, and never sells
-an ``unknown`` leg it cannot prove it owns. The first rung is the immediate pass
-after the attempt settles; a repair loop re-resolves and re-prices every latched
-pair once per ``repair_interval_ms``, so a bounced completion is retried at a
-refreshed touch under a slightly worse ceiling. The ladder's length is the
-attempt budget, and when it is spent the pair is left to the operator with one
-``failed`` report naming the exhausted budget. Exhaustion stops trading, not
-resolving: the spent pair moves to a watch set that keeps re-reading its order
-ids and applying terminal answers — never pricing, completing or unwinding — so a
-late venue answer can clear it and unlatch it without a restart. There is one
-exit submission per ``(venue, asset)`` per run and no retry of a sell; a partial
-completion or sell reduces the residual and consumes its rung. The repair legs
-get their own ``ExposureReport`` — only when a pass leaves the pair flat or is the
-terminal rung — and credit or charge the balance ledger when the venue confirms
-them. Adopting an existing position remains deferred.
+leg of the triggering attempt has an established outcome and the pair holds no
+unproven quantity: a ``pending``, ``resting`` or ``unknown`` leg leaves the
+pair's true quantity on that side unknown, so buying the other side would level
+a guess. Once the pair's legs are all established, completion proceeds when
+every missing leg has a fresh book and the blended cost is strictly below this
+attempt's rung of ``risk.repair_costs``, and one IOC buy per missing leg goes
+through the same balance gate as an entry. Otherwise — or when the completion is
+refused or fills short — it sells the residual of a leg whose fill the venue
+confirmed at the live best bid, subject to a price floor and the venue's minimum
+notional, and never sells an ``unknown`` leg it cannot prove it owns. The first
+rung is the immediate pass after the attempt settles; a repair loop re-resolves
+and re-prices every latched pair once per ``repair_interval_ms``, so a bounced
+completion is retried at a refreshed touch under a slightly worse ceiling. The
+ladder's length is the attempt budget, and when it is spent the pair is left to
+the operator with one ``failed`` report naming the exhausted budget. Exhaustion
+stops trading, not resolving: the spent pair moves to a watch set that keeps
+re-reading its order ids and applying terminal answers — never pricing,
+completing or unwinding — so a late venue answer can clear it and unlatch it
+without a restart. An exit is fenced per pair, not per run: a sell whose venue
+answer is ``pending``, ``resting`` or ``unknown`` records a per-pair exit fence
+that refuses further completion and exit submissions until the venue answers,
+while a confirmed fill is applied to the ledger and a confirmed non-fill
+releases the fence, so a zero-fill sell no longer burns the episode's only
+exit. A partial completion or sell reduces the residual and consumes its rung.
+The repair legs get their own ``ExposureReport`` — when a pass leaves the pair
+flat, leaves an unproven quantity, or is the terminal rung — and credit or charge
+the balance ledger when the venue confirms them, including a fence fill resolved
+on a later pass. Adopting an existing position remains deferred.
 
 Failures are reported, never retried or cancelled — with one exception. A leg the
 client refuses *before* transmission — an off-grid size, an unsupported
 time-in-force, a malformed asset id — is reported as ``error`` and contributes
 nothing to the ledger, because the venue never saw the request; only a failure
 raised after submission (a transport timeout, a non-200, a venue error) is
-``unknown`` and held conservatively. Every
-order this service submits is immediate-or-cancel, so a venue answer that leaves
+``unknown`` and held as unproven. Every order this service submits is
+immediate-or-cancel, so a venue answer that leaves
 a leg ``LIVE`` (resolved to ``resting``) is an anomaly: after
 ``risk.unresolved_grace_ms`` the run cancels that order once per
 ``(venue, asset)`` per run behind ``risk.cancel_stuck_fak``, logs the result and
-keeps the provisional hold, because a cancel does not prove no fill. A leg whose
+keeps the unproven hold, because a cancel does not prove no fill. A leg whose
 submission outcome could not be established is ``unknown`` and keeps the client
 order id it was sent with, and a leg that filled while another did not leaves the
 exposure visible as a ``partial`` pair and latched. A venue that answered ``pending`` or
 ``resting`` is re-read from that venue's own order-status endpoint before the
 attempt is published and again at the top of every repair pass, so a delayed leg
 becomes a real holding or a proven non-fill before any repair decides; while it
-stays unresolved its whole request is held, and the exact provisional
-contribution is recorded so a terminal answer replaces it with the venue's own
+stays unresolved its whole request stays in the unproven map, and only a
+terminal venue answer moves it into the confirmed ledger at the venue's own
 numbers. An order the venue holds no record of is an *absence* rather than a
-failed read, and absence clears that provisional hold only when two witnesses
+failed read, and absence clears that unproven hold only when two witnesses
 agree — the leg is older than ``risk.unresolved_grace_ms`` and the venue's own
 position read reports zero — so a delayed order that is still matching is never
 cleared on one negative answer. One attempt per pair is in
@@ -142,11 +153,11 @@ from src.execution.grid import (
 from src.execution.models import Direction, OrderResult, StandardOrder
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb_exec.exposure import (
-    PROVISIONAL_LEG_STATUSES,
+    UNPROVEN_LEG_STATUSES,
     PositionKey,
     aggregate_exposure,
     apply_legs,
-    apply_report,
+    apply_legs_split,
     completion_cost,
     entry_price,
     exposure_owner,
@@ -154,8 +165,8 @@ from src.strategies.arb_exec.exposure import (
     pair_exposure,
     pair_is_flat,
     pair_residuals,
-    provisional_hold,
-    release_hold,
+    unproven_hold,
+    unproven_value,
 )
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
@@ -182,7 +193,11 @@ _FILLED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"filled"
 """Leg statuses that mean the venue filled some or all of the requested quantity."""
 
 _UNRESOLVED_LEG_STATUSES: Final[frozenset[ExecutionLegStatus]] = frozenset({"resting", "pending"})
-"""Leg statuses a venue may still resolve later; an IOC/FAK order should not reach them."""
+"""Leg statuses a venue may still resolve later; an IOC/FAK order should not reach them.
+
+``unknown`` is unproven too, but it carries no order id to resolve, so it is not
+in this set: only a venue position read or a fresh answer can clear it.
+"""
 
 _REPORT_QUANTUM: Final[Decimal] = Decimal("0.000001")
 """Report precision: the parquet sink's six-decimal scale, applied before publishing."""
@@ -294,10 +309,13 @@ def _oid_text(oid: int | str | None) -> str | None:
 def _leg_status(result: OrderResult, size: Decimal) -> ExecutionLegStatus:
     """Map one venue order result onto its leg status.
 
-    A venue ``filled`` whose own fill numbers come back short of the requested
-    quantity is a ``partial`` fill: the equal-quantity contract of the pair is
-    already broken by the venue, so the report must show it rather than round it
-    away. Every other venue status is carried through unchanged.
+    A venue ``filled`` answer without a filled size is not a fill the ledger may
+    adopt: the quantity is unproven, so the leg is reported ``unknown`` and held
+    conservatively at its request (``P2-15``). A ``filled`` whose own fill
+    numbers come back short of the requested quantity is a ``partial`` fill: the
+    equal-quantity contract of the pair is already broken by the venue, so the
+    report must show it rather than round it away. Every other venue status is
+    carried through unchanged.
 
     Args:
         result: The venue's per-order result.
@@ -308,8 +326,11 @@ def _leg_status(result: OrderResult, size: Decimal) -> ExecutionLegStatus:
     """
     if result.status == "error":
         return "error"
-    if result.status == "filled" and result.filled_size is not None and result.filled_size < size:
-        return "partial"
+    if result.status == "filled":
+        if result.filled_size is None:
+            return "unknown"
+        if result.filled_size < size:
+            return "partial"
     return result.status
 
 
@@ -649,17 +670,22 @@ class ArbExecutionService(Publisher, Subscriber):
     run also reads every configured instrument's held quantity at start and
     refuses to trade unless every one of them is zero.
 
-    Settled attempts also update the exposure ledger and publish an
-    ``ExposureReport`` when a pair is left unmatched. A latched pair refuses
-    every later signal until its residual is zero, and the global breaker
-    refuses every pair once aggregate unmatched exposure crosses its threshold.
+    Settled attempts also update the split exposure ledger and publish an
+    ``ExposureReport`` when a pair is left unmatched. Confirmed quantity is the
+    only tradable inventory; an unsettled buy is held as unproven and adds
+    exposure without ever levelling a confirmed leg. A latched pair refuses
+    every later signal until its confirmed residual is zero or dust, it holds no
+    unproven quantity and no exit is non-terminal, and the global breaker refuses
+    every pair once aggregate exposure crosses its threshold.
     A latched pair is repaired from the cached books through the
     ``risk.repair_costs`` ladder: by default the missing leg is completed when
     the blended cost stays below the current rung, otherwise the confirmed
     over-held leg is sold at the live bid. The first rung runs immediately after
     the attempt settles; a repair loop re-resolves and re-prices every latched
     pair on ``repair_interval_ms`` until the ladder is spent, and the terminal
-    pass publishes one ``failed`` report naming the exhausted budget.
+    pass publishes one ``failed`` report naming the exhausted budget. A
+    non-terminal completion or exit keeps the pair latched instead of certifying
+    it flat.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal, Book)
@@ -721,13 +747,13 @@ class ArbExecutionService(Publisher, Subscriber):
         self._attempt_seq: int = 0
         self._reservations: dict[int, dict[Venue, Decimal]] = {}
         self._held: dict[PositionKey, Decimal] = {}
+        self._unproven: dict[PositionKey, tuple[Decimal, Decimal]] = {}
         self._cost_basis: dict[PositionKey, Decimal] = {}
         self._pair_exposure: dict[int, Decimal] = {}
         self._breaker_tripped: bool = False
         self._books: dict[tuple[Venue, str], Book] = {}
-        self._exited: set[tuple[Venue, str]] = set()
+        self._exit_fence: dict[int, ExecutionLegReport] = {}
         self._cancelled: set[tuple[Venue, str]] = set()
-        self._provisional: dict[PositionKey, tuple[Decimal, Decimal]] = {}
         self._repair_attempts: dict[int, int] = {}
         self._latched_trigger: dict[int, ExecutionReport] = {}
         self._watching: set[int] = set()
@@ -983,12 +1009,19 @@ class ArbExecutionService(Publisher, Subscriber):
             await self._repair(report, attempt=1)
 
     def _aggregate_exposure(self) -> Decimal:
-        """Value the run's unmatched exposure, one naked instrument at a time.
+        """Value the run's unmatched exposure across confirmed and unproven.
+
+        Confirmed residuals are deduplicated per naked instrument by
+        :func:`aggregate_exposure`; unproven costs are summed on top because an
+        unsettled buy is exposure the breaker must see. Instrument-level
+        deduplication of unproven holdings is deferred to the account-level
+        work, so a conservative sum is the honest figure here.
 
         Returns:
-            The deduplicated aggregate across every configured pair.
+            The deduplicated confirmed exposure plus every unproven cost.
         """
-        return aggregate_exposure(self._pairs.values(), self._held, self._cost_basis)
+        confirmed = aggregate_exposure(self._pairs.values(), self._held, self._cost_basis)
+        return confirmed + sum((cost for _quantity, cost in self._unproven.values()), Decimal(0))
 
     def _breaker_reason(self, total: Decimal) -> str:
         """Render the circuit breaker's refusal text.
@@ -1014,7 +1047,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Returns:
             The reason naming the exposure, its venue and its asset.
         """
-        exposure = pair_exposure(pair, self._held, self._cost_basis)
+        exposure = self._pair_exposure_value(pair)
         owner = exposure_owner(pair, self._held, self._cost_basis)
         if owner is None:
             return (
@@ -1155,7 +1188,7 @@ class ArbExecutionService(Publisher, Subscriber):
         ``(venue, asset)`` per run: the set is claimed before the cancel is sent,
         so a failed cancel is not retried either.
 
-        The provisional hold is deliberately untouched. A cancel that arrives
+        The unproven hold is deliberately untouched. A cancel that arrives
         after the match changes nothing, so only a terminal status read or an
         absence clear may release the hold; this routine just closes the window
         in which a phantom can fill. ``risk.cancel_stuck_fak = false`` disables
@@ -1260,7 +1293,7 @@ class ArbExecutionService(Publisher, Subscriber):
     async def _absent_leg(
         self, leg: ExecutionLegReport, client: ExecutionClient, result: OrderResult
     ) -> ExecutionLegReport:
-        """Clear a provisional hold only when absence is old enough and corroborated.
+        """Clear an unproven hold only when absence is old enough and corroborated.
 
         A venue's own "no record of this order" is a negative claim, and the run
         cannot afford to act on one unverified read: Polymarket's ``delayed``
@@ -1278,7 +1311,7 @@ class ArbExecutionService(Publisher, Subscriber):
         other way — the order did fill or is filling — so the quantity is
         logged with its size and the leg stays unresolved, leaving the pair
         latched for the operator. Neither branch ever builds an order: clearing
-        only removes the provisional hold, and the resolved ``error`` leg is what
+        only removes the unproven hold, and the resolved ``error`` leg is what
         lets the regular flat-pass rules unlatch the pair.
 
         Args:
@@ -1345,7 +1378,7 @@ class ArbExecutionService(Publisher, Subscriber):
         )
         logger.info(
             "absent {} {} oid={}: no order record and {} holding 0 after {}ms;"
-            " clearing the provisional hold",
+            " clearing the unproven hold",
             leg.venue,
             leg.asset_id,
             leg.oid_text,
@@ -1400,59 +1433,180 @@ class ArbExecutionService(Publisher, Subscriber):
                 return result
         return result
 
-    def _record_provisional(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
-        """Record the hold each unresolved buy contributed to the ledger.
+    def _record_unproven(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
+        """Log the unproven hold each leg left in the split ledger.
+
+        The hold itself is accumulated by :func:`apply_legs_split` in the same
+        synchronous step that applies the legs; this helper only makes the
+        recorded quantity visible, so an operator can trace an unproven latch
+        back to the leg that created it.
 
         Args:
             pair_id: The pair that owns the legs.
-            legs: The legs just applied to the ledger.
+            legs: The legs just applied to the split ledger.
         """
         for leg in legs:
-            contribution = provisional_hold(leg)
-            if contribution is None:
+            hold = unproven_hold(leg)
+            if hold is None:
                 continue
-            self._provisional[(pair_id, leg.asset_id)] = contribution
+            quantity, cost = hold
+            logger.debug(
+                "pair {} {} {}: unproven hold {} at cost {} (status {})",
+                pair_id,
+                leg.venue,
+                leg.asset_id,
+                quantity,
+                cost,
+                leg.status,
+            )
 
-    def _consume_provisional(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
-        """Replace each resolved provisional hold with the venue's real fill.
+    def _consume_unproven(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
+        """Move a terminal leg's unproven hold into the confirmed ledger.
 
-        The entry is popped in the same synchronous step that re-applies the
-        resolved contribution, so it is consumed exactly once and no ``await`` can
-        observe the half-reversed ledger. A leg that is still unresolved consumes
-        nothing, which keeps a second ``resting`` answer from subtracting a
-        position that is really there.
+        Only a terminal venue answer consumes a hold: a leg that is still
+        ``pending``, ``resting`` or ``unknown`` consumes nothing, so a second
+        unresolved answer cannot double count. The hold is popped and the
+        terminal leg is applied to ``held`` and ``cost_basis`` in the same
+        synchronous step, before any ``await``. Nothing is subtracted from
+        ``held``: the unproven quantity was never part of it.
 
         Args:
             pair_id: The pair that owns the legs.
             legs: The legs whose terminal status is being applied.
         """
         for leg in legs:
-            if leg.status in _UNRESOLVED_LEG_STATUSES or leg.status == "unknown":
+            if leg.status in UNPROVEN_LEG_STATUSES:
                 continue
             key = (pair_id, leg.asset_id)
-            entry = self._provisional.pop(key, None)
+            entry = self._unproven.pop(key, None)
             if entry is None:
                 continue
-            quantity, cost = entry
-            release_hold(self._held, self._cost_basis, key, quantity, cost)
+            quantity, _cost = entry
+            logger.debug(
+                "pair {} {} {}: cleared unproven hold {} after terminal {}",
+                pair_id,
+                leg.venue,
+                leg.asset_id,
+                quantity,
+                leg.status,
+            )
             apply_legs(self._held, self._cost_basis, pair_id, [leg])
 
-    def _drop_provisional(self, pair_id: int) -> None:
-        """Forget every provisional entry for a pair that is now flat.
+    def _drop_unproven(self, pair_id: int) -> None:
+        """Forget every unproven entry for a pair that is flat and settled.
 
         Args:
-            pair_id: The pair whose provisional holds are dropped.
+            pair_id: The pair whose unproven holds are dropped.
         """
-        for key in [key for key in self._provisional if key[0] == pair_id]:
-            self._provisional.pop(key, None)
+        for key in [key for key in self._unproven if key[0] == pair_id]:
+            self._unproven.pop(key, None)
+
+    def _has_unproven(self, pair_id: int) -> bool:
+        """Report whether one pair holds any unsettled buy quantity.
+
+        Args:
+            pair_id: The pair being checked.
+
+        Returns:
+            True when the pair has a nonzero unproven quantity.
+        """
+        return any(
+            quantity > 0 and owner == pair_id
+            for (owner, _asset), (quantity, _cost) in self._unproven.items()
+        )
+
+    def _pair_exposure_value(self, pair: ResolvedPair) -> Decimal:
+        """Value one pair's confirmed residual plus its unproven cost.
+
+        Args:
+            pair: The resolved pair being valued.
+
+        Returns:
+            The pair's confirmed unmatched exposure plus every unproven buy.
+        """
+        return pair_exposure(pair, self._held, self._cost_basis) + unproven_value(
+            pair, self._unproven
+        )
+
+    def _apply_legs(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
+        """Apply one leg set through the confirmed/unproven split.
+
+        This is the split application path for every newly applied leg set: a
+        confirmed fill lands in ``held``, an unsettled buy lands in ``unproven``,
+        and a confirmed sell reduces ``held`` without touching either unproven
+        entry.
+
+        Args:
+            pair_id: The pair that owns the legs.
+            legs: The settled, repair or exit leg reports to apply.
+        """
+        apply_legs_split(self._held, self._unproven, self._cost_basis, pair_id, legs)
+        self._record_unproven(pair_id, legs)
+
+    async def _resolve_exit_fence(self, pair_id: int) -> None:
+        """Resolve a stored exit submission and settle it into its ledger.
+
+        The fence is released only by a terminal venue answer. A confirmed fill
+        is applied to the confirmed ledger and its cash flow to the balance
+        ledger in the same step, because the pass that submitted the sell
+        settled it as ``unknown`` and charged nothing then. A terminal non-fill
+        releases the fence and allows the next completion or rung. A leg that is
+        still unresolved keeps the fence and the pair latched.
+
+        Args:
+            pair_id: The pair whose exit fence is resolved.
+        """
+        fence = self._exit_fence.get(pair_id)
+        if fence is None:
+            return
+        resolved = await self._resolve_leg(fence)
+        if resolved.status in UNPROVEN_LEG_STATUSES:
+            self._exit_fence[pair_id] = resolved
+            return
+        if resolved.status in _FILLED_LEG_STATUSES:
+            self._apply_legs(pair_id, [resolved])
+            await self._apply_cash(self._ledger, pair_id, [resolved])
+        self._exit_fence.pop(pair_id, None)
+        logger.info(
+            "pair {} exit {} {} oid={} resolved terminal {}: fence released",
+            pair_id,
+            resolved.venue,
+            resolved.asset_id,
+            _text(resolved.oid_text),
+            resolved.status,
+        )
+
+    def _unproven_reasons(self, pair: ResolvedPair) -> list[str]:
+        """Render why each unproven instrument keeps a pair latched.
+
+        Args:
+            pair: The latched pair being reported.
+
+        Returns:
+            One reason per instrument with a nonzero unproven quantity.
+        """
+        reasons: list[str] = []
+        for leg in pair.legs:
+            entry = self._unproven.get((pair.id, leg.asset_id))
+            if entry is None or entry[0] <= 0:
+                continue
+            reasons.append(
+                f"{pair.id} {leg.venue} {leg.asset_id}: {entry[0]} unproven,"
+                " no completion or exit built"
+            )
+        if not reasons:
+            reasons.append(f"pair {pair.id}: unproven quantity keeps the pair latched")
+        return reasons
 
     def _detect_exposure(self, report: ExecutionReport) -> ExposureReport | None:
-        """Apply one settled attempt to the ledger and report any exposure left.
+        """Apply one settled attempt to the split ledger and report exposure.
 
         The ledger is updated synchronously as soon as the attempt resolves, so
         the pair is latched before any later ``await`` can dispatch a sibling
-        signal. Buys accumulate; an error leg changes nothing; an unresolved leg
-        is held conservatively at its whole requested quantity.
+        signal. A confirmed fill accumulates in ``held``; an unsettled buy
+        accumulates in ``unproven``, where it adds exposure and can never level
+        the other leg. A pair with any unproven quantity stays latched and is
+        reported ``unknown`` even when the trigger status is ``error``.
 
         Args:
             report: The settled attempt.
@@ -1464,18 +1618,24 @@ class ArbExecutionService(Publisher, Subscriber):
         if pair is None:
             return None
         before = self._pair_exposure.get(pair.id, Decimal(0))
-        apply_report(self._held, self._cost_basis, report)
-        self._record_provisional(report.pair_id, report.legs)
-        after = pair_exposure(pair, self._held, self._cost_basis)
+        self._apply_legs(report.pair_id, report.legs)
+        after = self._pair_exposure_value(pair)
         self._pair_exposure[pair.id] = after
-        if pair_is_flat(pair, self._held):
+        has_unproven = self._has_unproven(pair.id)
+        if pair_is_flat(
+            pair,
+            self._held,
+            self._cost_basis,
+            self._risk.max_unmatched_dust_usdc,
+            unproven=self._unproven,
+        ):
             return None
         now_ms = _now_ms()
         return ExposureReport(
             pair_id=report.pair_id,
             trigger_detected_ts_ms=report.detected_ts_ms,
             action="detected",
-            status=_exposure_status(report.status),
+            status="unknown" if has_unproven else _exposure_status(report.status),
             exposure_before=before,
             exposure_after=after,
             started_ts_ms=now_ms,
@@ -1548,71 +1708,95 @@ class ArbExecutionService(Publisher, Subscriber):
 
         Args:
             trigger: The settled attempt that created the live exposure.
-            legs: The exit submissions made for it, possibly empty.
+            legs: The exit or completion submissions made for it, possibly empty.
 
         Returns:
-            ``flat`` when the pair holds no residual, ``unknown`` when any
-            outcome is unestablished, else ``partial``.
+            ``unknown`` when any outcome is unestablished, else ``partial``.
         """
         unestablished = trigger.status == "unknown" or any(
-            leg.status == "unknown" for leg in trigger.legs
+            leg.status in UNPROVEN_LEG_STATUSES for leg in trigger.legs
         )
-        if unestablished or any(leg.status == "unknown" for leg in legs):
+        if unestablished or any(leg.status in UNPROVEN_LEG_STATUSES for leg in legs):
             return "unknown"
         return "partial"
 
     async def _repair(self, trigger: ExecutionReport, attempt: int) -> None:
         """Run one graded repair pass over a latched pair and report if it matters.
 
+        The pass first resolves uncertainty, in this order: the stored exit fence,
+        if any, against its venue; the trigger's unresolved legs with an order id;
+        and every terminal trigger leg's unproven hold, which moves into the
+        confirmed ledger at the venue's own numbers. A fence that resolves filled
+        is applied as a confirmed sell and has its cash flow settled into the
+        balance ledger, because the pass that submitted it settled it as
+        ``unknown``. The resolved legs replace the trigger stored for the next
+        pass, so a ``resting`` order is resolved again rather than reported
+        forever.
+
+        While the pair holds any unproven quantity, or its exit fence is still
+        non-terminal, no completion and no exit is built: the pass publishes one
+        ``detected``/``unknown`` report with its before/after values and reasons
+        and keeps the latch, or on the terminal rung publishes ``failed``/
+        ``unknown`` with the exhausted budget. It never publishes flat. A flat
+        pair therefore has confirmed residuals only, no unproven quantity and no
+        non-terminal submission.
+
         The default ``complete_else_unwind`` mode tries to level the pair first:
         the triggering attempt must have established an outcome for every leg —
         an unresolved or ``unknown`` leg vetoes the whole completion — and then
         every missing leg needs a fresh book and the blended per-contract cost
         must stay strictly below this attempt's rung of ``risk.repair_costs``.
-        Before that decision, every unresolved leg with an order id is resolved
-        against its venue and any provisional hold it contributed is replaced by
-        the resolved answer; the resolved legs replace the trigger stored for the
-        next pass, so a ``resting`` order is resolved again rather than reported
-        forever. The completion buys pass the same balance gate as an entry and
-        reserve their own notional, so a repair is never exempt from funding.
-        When completion is impossible, unaffordable, rejected or short, the
-        over-held side is sold instead.
+        The completion buys pass the same balance gate as an entry and reserve
+        their own notional, so a repair is never exempt from funding. When
+        completion is impossible, unaffordable, rejected or short, the over-held
+        side is sold instead. A completion leg the venue leaves ``pending``,
+        ``resting`` or ``unknown`` is unproven, so the same pass cannot declare
+        the pair flat and the next pass resolves nothing it cannot see.
 
         Only a leg whose holding is proven is sold: a confirmed fill, or a
-        ``pending``/``resting`` leg its venue's own position read reports as held.
-        An ``unknown`` leg is held conservatively but never traded, because the
-        service cannot prove it owns the position. Each sell is one IOC limit at
-        the live best bid, floored at the leg's entry price minus
-        ``risk.max_exit_slippage`` and skipped when the venue's minimum notional
-        cannot be met. There is at most one exit submission per ``(venue, asset)``
-        per run, so the ladder can repeat a completion buy but never a second
-        sell. Confirmed repairs are applied to the ledger synchronously, so the
-        pair becomes tradable again only after the venue's fill makes it flat.
+        ``pending``/``resting`` leg whose venue's own position read reports at
+        least the residual. An ``unknown`` leg is held as unproven but never
+        traded, because the service cannot prove it owns the position. Each sell
+        is one IOC limit at the live best bid, floored at the leg's entry price
+        minus ``risk.max_exit_slippage`` and skipped when the venue's minimum
+        notional cannot be met. An exit is fenced per pair, not per run: a sell
+        whose venue answer is ``pending``, ``resting`` or ``unknown`` records a
+        per-pair fence that refuses further completion and exit submissions until
+        the venue answers, while a confirmed fill is applied and a confirmed
+        non-fill releases the fence, so a zero-fill sell no longer burns the
+        episode's only exit. Confirmed repairs are applied to the ledger
+        synchronously, so the pair becomes tradable again only after the venue's
+        fill makes it flat.
 
         A pass reports only when it changes what the operator can do: leaving the
         pair flat publishes its one ``ExposureReport``, and the terminal rung
-        still latched publishes one ``failed`` report. Every intermediate latched
-        pass is a log line. That terminal report also carries any leg this run
-        cancelled as a stuck FAK (:meth:`_cancel_witnesses`), so the cancel is a
-        reported transaction. Its error text distinguishes a residual the venue
-        vouches for — ``operator action required: flatten pair N at the venue`` —
-        from one nothing proves held, which names no venue action and waits for
-        the order-status answer instead. A pass that levels the pair by buying the
-        missing side while the trigger had only just resolved an unresolved leg
-        keeps ``flat``/``completed`` but carries ``error`` naming that basis, so
-        the dataset and Telegram cannot read it as a fully verified hedge. A pair
+        still latched publishes one ``failed`` report. Every other latched pass is
+        a log line, except a pass blocked by an unproven quantity or a
+        non-terminal exit fence, which publishes ``detected``/``unknown`` so the
+        unresolved exposure stays visible. That
+        terminal report also carries any leg this run cancelled as a stuck FAK
+        (:meth:`_cancel_witnesses`), so the cancel is a reported transaction. Its
+        error text distinguishes a residual the venue vouches for — ``operator
+        action required: flatten pair N at the venue`` — from one nothing proves
+        held, which names no venue action and waits for the order-status answer
+        instead. A pass that levels the pair by buying the missing side while the
+        trigger had only just resolved an unresolved leg keeps
+        ``flat``/``completed`` but carries ``error`` naming that basis, so the
+        dataset and Telegram cannot read it as a fully verified hedge. A pair
         that goes flat drops its ladder state and its stored trigger, so a second
         incident on the same pair starts again at rung 1. A pair that exhausts
         the ladder keeps its trigger and moves to the watch set instead: its
         remaining rungs are spent, so it is resolved but never traded again until
         it is flat.
 
-        A residual that no venue grid can trade is not chased. When the pair is
-        not exactly flat but its residual is worth no more than
+        A confirmed residual that no venue grid can trade is not chased. When the
+        pair is not exactly flat but its residual is worth no more than
         ``risk.max_unmatched_dust_usdc``, no completion or unwind is built for
         it, one log line names what is being written off and it is published as
         ``completed``/``flat`` with the real ``exposure_after``, exactly like an
-        exactly-flat pass. The dust itself is left at the venue.
+        exactly-flat pass. A dust write-off requires no unproven quantity and no
+        non-terminal exit, so it can never forget a live hold. The dust itself is
+        left at the venue.
 
         Args:
             trigger: The settled attempt that created the live exposure, or the
@@ -1625,62 +1809,114 @@ class ArbExecutionService(Publisher, Subscriber):
         total = len(self._risk.repair_costs)
         ceiling = self._risk.repair_costs[min(attempt, total) - 1]
         self._repair_attempts[pair.id] = attempt
-        unverified_basis = any(
-            leg.status in _UNRESOLVED_LEG_STATUSES or leg.status == "unknown"
-            for leg in trigger.legs
-        )
+        unverified_basis = any(leg.status in UNPROVEN_LEG_STATUSES for leg in trigger.legs)
         trigger = await self._resolve_report(trigger)
         self._latched_trigger[pair.id] = trigger
-        self._consume_provisional(trigger.pair_id, trigger.legs)
+        await self._resolve_exit_fence(pair.id)
+        self._consume_unproven(trigger.pair_id, trigger.legs)
         started_ms = _now_ms()
-        before = pair_exposure(pair, self._held, self._cost_basis)
+        before = self._pair_exposure_value(pair)
+        if self._has_unproven(pair.id):
+            after = self._pair_exposure_value(pair)
+            self._pair_exposure[pair.id] = after
+            reasons = self._unproven_reasons(pair)
+            exhausted_unproven = attempt >= total
+            proven_held = any(
+                leg.status in _FILLED_LEG_STATUSES
+                and leg.filled_size is not None
+                and leg.filled_size > 0
+                for leg in trigger.legs
+            )
+            self._publish_exposure(
+                ExposureReport(
+                    pair_id=pair.id,
+                    trigger_detected_ts_ms=trigger.detected_ts_ms,
+                    action="failed" if exhausted_unproven else "detected",
+                    status="unknown",
+                    exposure_before=before,
+                    exposure_after=after,
+                    started_ts_ms=started_ms,
+                    completed_ts_ms=_now_ms(),
+                    legs=self._cancel_witnesses(trigger),
+                    error=(
+                        self._exhaustion_error(pair, attempt, reasons, proven=proven_held)
+                        if exhausted_unproven
+                        else "; ".join(reasons)
+                    ),
+                )
+            )
+            if exhausted_unproven:
+                self._repair_attempts.pop(pair.id, None)
+                self._watching.add(pair.id)
+                logger.info(
+                    "pair {} exhausted its ladder with unproven quantity; watching its"
+                    " order ids without trading",
+                    pair.id,
+                )
+            return
         trigger_legs = {leg.asset_id: leg for leg in trigger.legs}
         reasons: list[str] = []
         repairs: list[ExecutionLegReport] = []
         proven: set[str] = set()
         completion_legs: list[ExecutionLegReport] = []
         if self._risk.exit_mode == "complete_else_unwind":
-            requests, refusals = self._completion_candidates(pair, trigger_legs, ceiling)
-            reasons.extend(refusals)
-            if requests:
-                legs, refusal = await self._complete(pair, requests)
-                completion_legs = legs
-                repairs.extend(legs)
-                apply_legs(self._held, self._cost_basis, pair.id, legs)
-                if refusal is not None:
-                    reasons.append(refusal)
-                elif not self._pair_is_flat(pair):
-                    reasons.append(
-                        f"pair {pair.id} completion left residual"
-                        f" {_report_value(pair_exposure(pair, self._held, self._cost_basis))}"
-                        " USDC latched"
-                    )
+            if pair.id in self._exit_fence:
+                reasons.append(
+                    f"pair {pair.id}: an exit is not terminal"
+                    f" ({self._exit_fence[pair.id].status}); completion refused"
+                )
+            else:
+                requests, refusals = self._completion_candidates(pair, trigger_legs, ceiling)
+                reasons.extend(refusals)
+                if requests:
+                    legs, refusal = await self._complete(pair, requests)
+                    completion_legs = legs
+                    repairs.extend(legs)
+                    self._apply_legs(pair.id, legs)
+                    if refusal is not None:
+                        reasons.append(refusal)
+                    elif not self._pair_is_flat(pair):
+                        reasons.append(
+                            f"pair {pair.id} completion left residual"
+                            f" {_report_value(self._pair_exposure_value(pair))} USDC latched"
+                        )
         exits: list[ExecutionLegReport] = []
         if not self._pair_is_flat(pair):
             exits = await self._unwind(pair, trigger_legs, reasons, proven)
             repairs.extend(exits)
-            apply_legs(self._held, self._cost_basis, pair.id, exits)
-        after = pair_exposure(pair, self._held, self._cost_basis)
+            self._apply_legs(pair.id, exits)
+        after = self._pair_exposure_value(pair)
         self._pair_exposure[pair.id] = after
         dust = self._dust_write_off(pair, after)
-        flat = dust is not None or pair_is_flat(pair, self._held)
+        flat = dust is not None or self._pair_is_flat(pair)
         if not flat and not reasons:
             reasons.append(f"residual {_report_value(after)} USDC left latched")
         if not flat:
             repairs.extend(self._cancel_witnesses(trigger))
+        blocked = self._has_unproven(pair.id) or pair.id in self._exit_fence
         exhausted = not flat and attempt >= total
-        if flat or exhausted:
-            action: ExposureAction = "failed" if not flat else ("unwound" if exits else "completed")
+        if flat or exhausted or blocked:
+            if flat:
+                action: ExposureAction = "unwound" if exits else "completed"
+            elif exhausted:
+                action = "failed"
+            else:
+                action = "detected"
             if flat:
                 error = _UNVERIFIED_BASIS_ERROR if unverified_basis and completion_legs else None
-            else:
+            elif exhausted:
                 error = self._exhaustion_error(pair, attempt, reasons, proven=bool(proven))
+            else:
+                error = "; ".join(reasons) or "unproven quantity keeps the pair latched"
+            status = "flat" if flat else self._exit_status(trigger, repairs)
+            if not flat and blocked:
+                status = "unknown"
             self._publish_exposure(
                 ExposureReport(
                     pair_id=pair.id,
                     trigger_detected_ts_ms=trigger.detected_ts_ms,
                     action=action,
-                    status="flat" if flat else self._exit_status(trigger, repairs),
+                    status=status,
                     exposure_before=before,
                     exposure_after=after,
                     started_ts_ms=started_ms,
@@ -1706,7 +1942,7 @@ class ArbExecutionService(Publisher, Subscriber):
                     self._log_dust_write_off(pair, dust)
                 self._watching.discard(pair.id)
                 self._latched_trigger.pop(pair.id, None)
-                self._drop_provisional(pair.id)
+                self._drop_unproven(pair.id)
             else:
                 self._watching.add(pair.id)
                 logger.info(
@@ -1725,17 +1961,19 @@ class ArbExecutionService(Publisher, Subscriber):
         and cancel, and an absent record may become provable once the grace
         elapses. Each ``risk.repair_interval_ms`` tick therefore re-runs
         resolution — and with it the absence rule — over the stored trigger and
-        applies any terminal answer to the ledger through the same provisional
-        swap a repair pass uses. Nothing else happens: no completion candidates,
-        no unwind, no cash movement, so a watched pair cannot trade.
+        the stored exit fence, and applies any terminal answer to the split
+        ledger the same way a repair pass does. A confirmed fence fill is also
+        settled into the balance ledger. Nothing else happens: no completion
+        candidates, no unwind, so a watched pair cannot trade.
 
-        Leaving is the only report. Resolution that leaves the pair exactly flat,
-        or with a residual the dust tolerance accepts, publishes one
-        ``completed`` report with no legs — the same shape a phantom that never
-        filled produces on a normal flat pass — and a dust residual also gets its
-        one write-off log line. The pair keeps the latch
-        :meth:`_blocked_reason` reads, so a market that moves back inside the edge
-        is still refused until the venue answers.
+        Leaving is the only report, and it requires the same invariant a repair
+        pass does: confirmed residuals flat (or dust), no unproven quantity and no
+        non-terminal exit fence. Such a pair publishes one ``completed`` report
+        with no legs — the same shape a phantom that never filled produces on a
+        normal flat pass — and a dust residual also gets its one write-off log
+        line. A pair that still holds an unproven quantity or an unresolved exit
+        keeps the latch :meth:`_blocked_reason` reads, so a market that moves back
+        inside the edge is still refused until the venue answers.
 
         Args:
             trigger: The stored trigger of the exhausted pair, as last resolved.
@@ -1745,15 +1983,25 @@ class ArbExecutionService(Publisher, Subscriber):
             self._watching.discard(trigger.pair_id)
             self._latched_trigger.pop(trigger.pair_id, None)
             return
-        before = pair_exposure(pair, self._held, self._cost_basis)
+        before = self._pair_exposure_value(pair)
+        fenced_before = pair.id in self._exit_fence
         resolved = await self._resolve_report(trigger)
-        changed = resolved is not trigger
         self._latched_trigger[pair.id] = resolved
-        self._consume_provisional(pair.id, resolved.legs)
-        after = pair_exposure(pair, self._held, self._cost_basis)
+        await self._resolve_exit_fence(pair.id)
+        changed = resolved is not trigger or fenced_before != (pair.id in self._exit_fence)
+        self._consume_unproven(pair.id, resolved.legs)
+        after = self._pair_exposure_value(pair)
         self._pair_exposure[pair.id] = after
+        if self._has_unproven(pair.id) or pair.id in self._exit_fence:
+            message = "watch pair {}: still {} USDC latched with an unresolved quantity"
+            latched = _report_value(after)
+            if changed:
+                logger.info(message, pair.id, latched)
+            else:
+                logger.debug(message, pair.id, latched)
+            return
         dust = self._dust_write_off(pair, after)
-        if dust is None and not pair_is_flat(pair, self._held):
+        if dust is None and not self._pair_is_flat(pair):
             message = "watch pair {}: still {} USDC latched after resolution"
             latched = _report_value(after)
             if changed:
@@ -1766,7 +2014,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._watching.discard(pair.id)
         self._repair_attempts.pop(pair.id, None)
         self._latched_trigger.pop(pair.id, None)
-        self._drop_provisional(pair.id)
+        self._drop_unproven(pair.id)
         now_ms = _now_ms()
         self._publish_exposure(
             ExposureReport(
@@ -1848,38 +2096,55 @@ class ArbExecutionService(Publisher, Subscriber):
     def _pair_is_flat(self, pair: ResolvedPair) -> bool:
         """Report whether a pair is flat, exactly or within the dust tolerance.
 
-        This is the tradability test: a pair holding a residual worth no more
-        than ``risk.max_unmatched_dust_usdc`` no longer blocks its own next
-        signal, because no venue grid can trade the remainder away.
+        This is the tradability test: a pair holding a confirmed residual worth
+        no more than ``risk.max_unmatched_dust_usdc`` no longer blocks its own
+        next signal, because no venue grid can trade the remainder away. The
+        tolerance never absorbs an unproven quantity, and a non-terminal exit
+        submission is not flat either: either one keeps the pair latched.
 
         Args:
             pair: The pair whose flatness is being judged.
 
         Returns:
-            True when the residual is zero, or valued at entry prices at or
-            below the configured dust tolerance.
+            True when the confirmed residual is zero, or valued at entry prices
+            at or below the configured dust tolerance, and the pair holds no
+            unproven quantity and no non-terminal exit submission.
         """
-        return pair_is_flat(pair, self._held, self._cost_basis, self._risk.max_unmatched_dust_usdc)
+        if pair.id in self._exit_fence:
+            return False
+        return pair_is_flat(
+            pair,
+            self._held,
+            self._cost_basis,
+            self._risk.max_unmatched_dust_usdc,
+            unproven=self._unproven,
+        )
 
     def _dust_write_off(self, pair: ResolvedPair, exposure: Decimal) -> Decimal | None:
-        """Return the residual a dust write-off accepts, if this pass is one.
+        """Return the confirmed residual a dust write-off accepts, if this pass is one.
 
         Only a pair that is *not* exactly flat but is flat within the tolerance
         is written off; an exactly flat pair needs no line and a larger residual
-        stays latched for repair. The value returned is the same valued residual
-        the report publishes, so the log line and the dataset agree.
+        stays latched for repair. An unproven quantity or a non-terminal exit
+        fence vetoes the write-off entirely: a dust line must never forget a live
+        hold while its phantom quantity stays behind. The value returned is the
+        same valued residual the report publishes, so the log line and the
+        dataset agree.
 
         Args:
             pair: The pair whose residual is being judged.
-            exposure: The pair's residual valued at entry prices, in USDC.
+            exposure: The pair's confirmed residual valued at entry prices, in
+                USDC.
 
         Returns:
-            The value to write off, or None when the residual is exact zero or
-            above the configured tolerance.
+            The value to write off, or None when the residual is exact zero,
+            above the configured tolerance, or the pair is still unresolved.
         """
+        if self._has_unproven(pair.id) or pair.id in self._exit_fence:
+            return None
         if exposure <= 0 or exposure > self._risk.max_unmatched_dust_usdc:
             return None
-        if pair_is_flat(pair, self._held) or not self._pair_is_flat(pair):
+        if pair_is_flat(pair, self._held, unproven=self._unproven) or not self._pair_is_flat(pair):
             return None
         return exposure
 
@@ -1916,10 +2181,12 @@ class ArbExecutionService(Publisher, Subscriber):
         """Return the buy requests that would level a pair, or why none are built.
 
         Completion is a buy, never a sell, and only for a pair whose every leg
-        the trigger established. If **any** leg of the triggering attempt is
-        ``pending``, ``resting`` or ``unknown``, the pair's true quantity on that
-        side is unknown, so buying the other side would level a guess: the whole
-        attempt is vetoed, refused as a reason and no order is built. The veto is
+        the trigger established and which holds no unproven quantity. If **any**
+        leg of the triggering attempt is ``pending``, ``resting`` or ``unknown``,
+        the pair's true quantity on that side is unknown, so buying the other
+        side would level a guess: the whole attempt is vetoed, refused as a
+        reason and no order is built. A non-terminal exit fence vetoes it too, so
+        a completion can never be stacked on an ambiguous sell. The veto is
         re-evaluated from the resolved trigger on every pass, so it lifts by
         itself the moment resolution returns a terminal answer. Every missing leg
         then needs a fresh top ask; the blended per-contract cost of held
@@ -1943,6 +2210,13 @@ class ArbExecutionService(Publisher, Subscriber):
             quantized legs are ordered while the sub-step remainder is recorded
             as a written-off explanation rather than chased by another order.
         """
+        if self._has_unproven(pair.id):
+            return [], self._unproven_reasons(pair)
+        fence = self._exit_fence.get(pair.id)
+        if fence is not None:
+            return [], [
+                f"pair {pair.id}: an exit is not terminal ({fence.status}), completion refused"
+            ]
         missing = missing_quantities(pair, self._held)
         if not missing:
             return [], []
@@ -1961,9 +2235,7 @@ class ArbExecutionService(Publisher, Subscriber):
         if not requests_missing:
             return [], dust
         unestablished = [
-            leg
-            for leg in trigger_legs.values()
-            if leg.status in _UNRESOLVED_LEG_STATUSES or leg.status == "unknown"
+            leg for leg in trigger_legs.values() if leg.status in UNPROVEN_LEG_STATUSES
         ]
         if unestablished:
             return [], [
@@ -1976,11 +2248,7 @@ class ArbExecutionService(Publisher, Subscriber):
         reasons: list[str] = list(dust)
         for leg, quantity in requests_missing:
             source = trigger_legs.get(leg.asset_id)
-            if (
-                source is None
-                or source.status in _UNRESOLVED_LEG_STATUSES
-                or source.status == "unknown"
-            ):
+            if source is None or source.status in UNPROVEN_LEG_STATUSES:
                 reasons.append(
                     f"{pair.id} {leg.venue} {leg.asset_id}: missing leg has no established"
                     f" outcome, {_report_value(quantity)} left uncompleted"
@@ -2070,18 +2338,24 @@ class ArbExecutionService(Publisher, Subscriber):
         reasons: list[str],
         proven: set[str],
     ) -> list[ExecutionLegReport]:
-        """Sell every over-held leg whose fill the venue confirmed, once each.
+        """Sell every over-held confirmed leg that a venue can prove it holds.
 
-        The pair's single exit latch is claimed when the sell is accepted for
-        transmission, never when it is merely built: a client that refuses the
-        request locally (an off-grid size, an unsupported venue) raises before
-        anything is sent, so that refusal leaves the one permitted exit unspent
-        and the residual is retried on a later rung rather than burned.
+        No sell is built while the pair holds an unproven quantity or already has
+        a non-terminal exit fence: an ambiguous buy or sell must be resolved
+        before another state-changing call, so the pair stays latched instead. A
+        lockout here is a refusal reason, not a spent rung.
+
+        A transmitted sell whose answer is ``pending``, ``resting`` or
+        ``unknown`` records that leg as the pair's exit fence. The fence is
+        released only by a terminal venue answer on a later pass — a confirmed
+        fill is applied, a confirmed non-fill simply allows the next rung — so a
+        zero-fill sell no longer burns the episode's only exit. A local rejection
+        before transmission builds no fence and no quantity.
 
         Every sell is floored onto the pair's coarsest size grid and clamped to
-        the held quantity, so a fractional over-held leg can never oversell into
-        a short the ledger cannot represent. A residual below one step builds no
-        order and is reported as dust.
+        the confirmed held quantity, so a fractional over-held leg can never
+        oversell into a short the ledger cannot represent. A residual below one
+        step builds no order and is reported as dust.
 
         Args:
             pair: The latched pair being unwound.
@@ -2094,6 +2368,15 @@ class ArbExecutionService(Publisher, Subscriber):
         Returns:
             The sell legs that were submitted, in configured leg order.
         """
+        if self._has_unproven(pair.id):
+            reasons.extend(self._unproven_reasons(pair))
+            return []
+        fence = self._exit_fence.get(pair.id)
+        if fence is not None:
+            reasons.append(
+                f"pair {pair.id}: an exit is not terminal ({fence.status}), no second exit built"
+            )
+            return []
         exits: list[ExecutionLegReport] = []
         try:
             step = self._pair_size_step(pair)
@@ -2156,9 +2439,20 @@ class ArbExecutionService(Publisher, Subscriber):
                 direction="sell",
                 reduce_only=leg.venue == "hyperliquid",
             )
-            if transmitted:
-                self._exited.add((leg.venue, leg.asset_id))
-            else:
+            if transmitted and exit_leg.status in UNPROVEN_LEG_STATUSES:
+                self._exit_fence[pair.id] = exit_leg
+                logger.info(
+                    "pair {} {} {}: exit {} oid={} is not terminal; fencing further"
+                    " completion and exits until the venue answers",
+                    pair.id,
+                    leg.venue,
+                    leg.asset_id,
+                    exit_leg.status,
+                    _text(exit_leg.oid_text),
+                )
+                exits.append(exit_leg)
+                break
+            if not transmitted:
                 reasons.append(
                     f"{leg.venue} {leg.asset_id}: exit refused before transmission"
                     f" ({exit_leg.error}), residual {residual} left latched"
@@ -2177,15 +2471,17 @@ class ArbExecutionService(Publisher, Subscriber):
         """Return why one over-held leg must not be sold, or None when it may be.
 
         The checks are the structural mitigations around the run's riskiest
-        submission: only a proven holding is sold, only one exit is submitted per
-        instrument per run, and only a fresh book can price it. A holding is
-        proven by the leg's own confirmed fill, or — for a leg the venue answered
-        ``pending`` or ``resting`` — by that venue's own position read showing a
-        nonzero quantity. That read is evidence, never accounting: zero or a
-        failed read proves nothing and leaves the pair latched exactly as an
-        unproven leg did before. A proven residual is recorded in ``proven`` on
-        the way, whether or not the exit itself is later refused, because the
-        terminal report must name a holding the operator can flatten.
+        submission: only a proven holding is sold and only a fresh book can price
+        it. A holding is proven by the leg's own confirmed fill, or — for a leg
+        the venue answered ``pending`` or ``resting`` — by that venue's own
+        position read covering at least the residual being sold. That read is
+        evidence, never accounting: a short or failed read proves nothing and
+        leaves the pair latched. There is no run-wide "already exited" ban any
+        more: exits are serialized per pair by the exit fence, so a confirmed
+        non-fill can be retried on the next rung. A proven residual is recorded
+        in ``proven`` on the way, whether or not the exit itself is later
+        refused, because the terminal report must name a holding the operator can
+        flatten.
 
         Args:
             pair: The latched pair that owns the leg.
@@ -2198,17 +2494,12 @@ class ArbExecutionService(Publisher, Subscriber):
         Returns:
             The refusal reason carried by the exposure report, or None.
         """
-        if source is not None and await self._holding_proven(source):
+        if source is not None and await self._holding_proven(source, residual):
             proven.add(leg.asset_id)
         else:
             return (
                 f"{pair.id} {leg.venue} {leg.asset_id}: no confirmed fill,"
                 f" residual {residual} left latched"
-            )
-        if (leg.venue, leg.asset_id) in self._exited:
-            return (
-                f"{pair.id} {leg.venue} {leg.asset_id}: an exit was already submitted"
-                f" this run, residual {residual} left latched"
             )
         book = self._fresh_book(leg.venue, leg.asset_id)
         if book is None:
@@ -2223,33 +2514,34 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         return None
 
-    async def _holding_proven(self, leg: ExecutionLegReport) -> bool:
-        """Report whether the venue itself proves this leg holds the instrument.
+    async def _holding_proven(self, leg: ExecutionLegReport, residual: Decimal) -> bool:
+        """Report whether the venue itself proves this leg holds the residual.
 
         A confirmed fill is evidence enough. A leg the venue answered ``pending``
-        or ``resting`` is held conservatively at its whole request, so it may be
-        sold only when that venue's own open-position read reports a nonzero
-        quantity for the exact instrument. The read is account-wide per
-        ``(venue, asset)`` rather than per pair, so a nonzero figure proves *a*
-        holding — possibly a sibling pair's — and is used only to permit selling
-        the quantity the ledger already attributes to this pair. It is
-        one-directional: nonzero proves a holding, while zero only fails to prove
-        one — the endpoint applies a dust floor and drops archived markets — so a
-        zero or failed read leaves the pair latched. This is a repair-path read
-        only: it never rewrites the ledger, because local accounting stays
-        authoritative for ordinary fills and the read happens after the attempt
-        settled, on a pair already proven unmatched.
+        or ``resting`` may be sold only when that venue's own open-position read
+        reports at least the residual being sold for the exact instrument. The
+        read is account-wide per ``(venue, asset)`` rather than per pair, so it
+        can prove *a* holding — possibly a sibling pair's; requiring it to cover
+        the residual is a floor, not attribution, and the account-level work
+        tightens that later. It is one-directional: coverage proves a holding,
+        while a short, zero or failed read only fails to prove one — the endpoint
+        applies a dust floor and drops archived markets — so anything less than
+        the residual leaves the pair latched. An ``unknown`` leg is never traded.
+        This is a repair-path read only: it never rewrites the ledger, because
+        local accounting stays authoritative for ordinary fills and the read
+        happens after the attempt settled, on a pair already proven unmatched.
 
         Args:
             leg: The triggering attempt's leg report for the over-held leg.
+            residual: The unmatched quantity the sell would submit.
 
         Returns:
-            True when a confirmed fill or a nonzero venue holding vouches for the
-            position; False when nothing does.
+            True when a confirmed fill or a venue holding at least ``residual``
+            vouches for the position; False when nothing does.
         """
         if leg.status in _FILLED_LEG_STATUSES:
             return True
-        if leg.status not in PROVISIONAL_LEG_STATUSES:
+        if leg.status not in _UNRESOLVED_LEG_STATUSES:
             return False
         client = None if self._clients is None else self._clients.get(leg.venue)
         if client is None:
@@ -2265,18 +2557,21 @@ class ArbExecutionService(Publisher, Subscriber):
             )
             return False
         held = positions.get(leg.asset_id)
-        if held is None or held <= 0:
+        if held is None or held < residual:
             logger.info(
-                "reconcile {} {}: venue reports no holding; residual left latched",
+                "reconcile {} {}: venue reports {} held against residual {}; residual left latched",
                 leg.venue,
                 leg.asset_id,
+                _text(held),
+                _report_value(residual),
             )
             return False
         logger.info(
-            "reconcile {} {}: venue reports {} held against an unresolved leg; sellable",
+            "reconcile {} {}: venue reports {} held against residual {}; sellable",
             leg.venue,
             leg.asset_id,
             held,
+            _report_value(residual),
         )
         return True
 

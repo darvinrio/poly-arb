@@ -1,13 +1,21 @@
 """Pure exposure accounting for the arb execution service.
 
-The execution ledger records what each pair holds per venue-native instrument
-from the venues' own confirmed fills. A pair is flat when every leg's quantity is
-equal, so its unmatched quantity on one leg is that leg's quantity above the
-smallest leg quantity of the same pair. That residual, valued at the leg's
-average entry price, is the exposure the safety layer acts on. A caller may also
-pass a tolerance, in which case a residual valued at entry prices no larger than
-that tolerance counts as flat: two grids that never meet would otherwise latch a
-pair on a quantity no venue can trade.
+The execution ledger is split into two quantities per venue-native instrument.
+``held`` is *confirmed* quantity only: a ``filled`` or ``partial`` leg carrying
+the venue's own filled size. ``unproven`` is the conservative contribution of a
+leg the venue has not settled — ``pending``, ``resting`` or ``unknown`` — at its
+whole requested size and limit price. An unproven buy only ever adds exposure; it
+never levels a confirmed leg, so a phantom can never cancel a real fill.
+
+A pair is flat only when every confirmed leg's quantity is equal, no unproven
+quantity exists for the pair, and no submission is non-terminal. The equality
+test is on confirmed quantities: the unmatched quantity on one leg is that leg's
+quantity above the smallest leg quantity of the same pair. That residual, valued
+at the leg's average entry price, is the exposure the safety layer acts on. A
+caller may also pass a tolerance, in which case a confirmed residual valued at
+entry prices no larger than that tolerance counts as flat: two grids that never
+meet would otherwise latch a pair on a quantity no venue can trade. The
+tolerance never absorbs an unproven quantity.
 
 The helpers are deliberately pure and synchronous: the service updates its
 ledger immediately after an attempt resolves, before any further ``await``, so a
@@ -30,16 +38,17 @@ type PositionKey = tuple[int, str]
 """Ledger identity: one pair's quantity of one venue-native instrument."""
 
 FILLED_LEG_STATUSES: Final[frozenset[str]] = frozenset({"filled", "partial"})
-"""Leg statuses whose venue-reported fill numbers the ledger adopts."""
+"""Leg statuses whose venue-reported filled size the confirmed ledger adopts.
 
-UNRESOLVED_LEG_STATUSES: Final[frozenset[str]] = frozenset({"resting", "pending", "unknown"})
-"""Leg statuses whose quantity is held conservatively at the requested size."""
+A leg in one of these statuses contributes only when it carries a non-None
+``filled_size``; a ``filled`` answer without a size is unproven, never a fill.
+"""
 
-PROVISIONAL_LEG_STATUSES: Final[frozenset[str]] = frozenset({"resting", "pending"})
-"""Unresolved statuses whose hold is a provisional contribution.
+UNPROVEN_LEG_STATUSES: Final[frozenset[str]] = frozenset({"resting", "pending", "unknown"})
+"""Leg statuses whose quantity is held conservatively at the requested size.
 
-An ``unknown`` leg is held conservatively too, but it has no order id to resolve,
-so its hold is not provisional: it is cleared only by a venue position read.
+An unproven buy adds exposure and is cleared only by a terminal venue answer; it
+never reduces the confirmed ledger.
 """
 
 ZERO: Final[Decimal] = Decimal(0)
@@ -47,41 +56,62 @@ ZERO: Final[Decimal] = Decimal(0)
 
 
 def _buy_quantity_and_cost(leg: ExecutionLegReport) -> tuple[Decimal, Decimal] | None:
-    """Return the quantity and cash a confirmed or unresolved buy contributes.
+    """Return the quantity and cash a confirmed buy contributes to ``held``.
 
-    A confirmed fill contributes the venue's own filled size at its average
-    price, falling back to the requested notional when the venue omitted a
-    price. An unresolved leg contributes the whole request conservatively: the
-    order may still have filled, and an ambiguous exit must never look flat.
+    Only a confirmed fill contributes: a ``filled`` or ``partial`` leg whose
+    venue answer carries a filled size. The fill is valued at its average price,
+    falling back to the limit price and then to the requested notional when the
+    venue omitted both. A ``filled`` leg without a filled size contributes
+    nothing here — the service downgrades it to ``unknown`` — so an unproven
+    quantity can never be counted as confirmed.
 
     Args:
         leg: One leg report from a settled attempt.
 
     Returns:
-        ``(quantity, cost)`` to add to the ledger, or None when the leg neither
-        filled nor remains unresolved.
+        ``(quantity, cost)`` to add to the confirmed ledger, or None when the
+        leg is not a confirmed buy.
     """
-    if leg.status in FILLED_LEG_STATUSES:
-        size = leg.filled_size if leg.filled_size is not None else leg.requested_size
-        if size is None or size <= 0:
-            return None
-        if leg.avg_price is not None:
-            cost = size * leg.avg_price
-        elif leg.price is not None:
-            cost = size * leg.price
-        else:
-            cost = leg.requested_notional if leg.requested_notional is not None else ZERO
-        return size, cost
-    if leg.status in UNRESOLVED_LEG_STATUSES:
-        size = leg.requested_size
-        if size is None or size <= 0:
-            return None
-        if leg.price is not None:
-            cost = size * leg.price
-        else:
-            cost = leg.requested_notional if leg.requested_notional is not None else ZERO
-        return size, cost
-    return None
+    if leg.status not in FILLED_LEG_STATUSES:
+        return None
+    size = leg.filled_size
+    if size is None or size <= 0:
+        return None
+    if leg.avg_price is not None:
+        cost = size * leg.avg_price
+    elif leg.price is not None:
+        cost = size * leg.price
+    else:
+        cost = leg.requested_notional if leg.requested_notional is not None else ZERO
+    return size, cost
+
+
+def unproven_hold(leg: ExecutionLegReport) -> tuple[Decimal, Decimal] | None:
+    """Return the quantity and cash an unsettled buy holds as unproven.
+
+    A buy the venue answered ``pending``, ``resting`` or ``unknown`` may still
+    have filled, so its whole request is held at the leg's limit price (or the
+    requested notional when it has no price). The hold is recorded separately
+    from the confirmed ledger: it adds exposure and is removed only by a terminal
+    venue answer. Sells never create an unproven hold.
+
+    Args:
+        leg: One leg report from a settled attempt.
+
+    Returns:
+        ``(quantity, cost)`` the leg contributes to the unproven map, or None
+        when the leg is not an unsettled buy.
+    """
+    if leg.direction != "buy" or leg.status not in UNPROVEN_LEG_STATUSES:
+        return None
+    size = leg.requested_size
+    if size is None or size <= 0:
+        return None
+    if leg.price is not None:
+        cost = size * leg.price
+    else:
+        cost = leg.requested_notional if leg.requested_notional is not None else ZERO
+    return size, cost
 
 
 def _apply_buy(
@@ -90,13 +120,13 @@ def _apply_buy(
     key: PositionKey,
     leg: ExecutionLegReport,
 ) -> None:
-    """Accumulate one confirmed or unresolved leg into the ledger.
+    """Accumulate one confirmed buy into the ledger.
 
     Buys add to the pair's position; they never overwrite it. A pair that
     completed an earlier attempt and then fills another leg must keep both.
 
     Args:
-        held: Held quantity per ledger key, updated in place.
+        held: Confirmed held quantity per ledger key, updated in place.
         cost_basis: Cash paid per ledger key, updated in place.
         key: The leg's ledger key.
         leg: The leg report being applied.
@@ -123,14 +153,14 @@ def _apply_sell(
     negative.
 
     Args:
-        held: Held quantity per ledger key, updated in place.
+        held: Confirmed held quantity per ledger key, updated in place.
         cost_basis: Cash paid per ledger key, updated in place.
         key: The leg's ledger key.
         leg: The leg report being applied.
     """
     if leg.status not in FILLED_LEG_STATUSES:
         return
-    size = leg.filled_size if leg.filled_size is not None else leg.requested_size
+    size = leg.filled_size
     current = held.get(key, ZERO)
     if size is None or size <= 0 or current <= 0:
         return
@@ -146,75 +176,26 @@ def _apply_sell(
     cost_basis[key] = basis - sold * entry
 
 
-def provisional_hold(leg: ExecutionLegReport) -> tuple[Decimal, Decimal] | None:
-    """Return the quantity and cash an unresolved buy holds provisionally.
-
-    The hold is what :func:`_buy_quantity_and_cost` contributes for a ``pending``
-    or ``resting`` leg: the whole request at the leg's limit price. Recording it
-    separately is what lets a later terminal resolution remove exactly the
-    phantom it created and put the real fill in its place.
-
-    Args:
-        leg: One leg report from a settled attempt.
-
-    Returns:
-        ``(quantity, cost)`` the leg currently contributes, or None when the leg
-        is not an unresolved buy.
-    """
-    if leg.direction != "buy" or leg.status not in PROVISIONAL_LEG_STATUSES:
-        return None
-    return _buy_quantity_and_cost(leg)
-
-
-def release_hold(
-    held: dict[PositionKey, Decimal],
-    cost_basis: dict[PositionKey, Decimal],
-    key: PositionKey,
-    quantity: Decimal,
-    cost: Decimal,
-) -> None:
-    """Remove one provisional contribution from the ledger.
-
-    The removal is clamped at zero and drops a key that reaches it, so a ledger
-    already reduced by another leg cannot go negative. It must run in the same
-    synchronous step that re-applies the resolved contribution, before any
-    ``await``, so no signal observes the half-reversed state.
-
-    Args:
-        held: Held quantity per ledger key, updated in place.
-        cost_basis: Cash paid per ledger key, updated in place.
-        key: The ledger key whose provisional contribution is removed.
-        quantity: Quantity the provisional contribution added.
-        cost: Cash the provisional contribution added.
-    """
-    remaining = held.get(key, ZERO) - quantity
-    if remaining <= 0:
-        held.pop(key, None)
-        cost_basis.pop(key, None)
-        return
-    basis = max(ZERO, cost_basis.get(key, ZERO) - cost)
-    held[key] = remaining
-    cost_basis[key] = basis
-
-
 def apply_legs(
     held: dict[PositionKey, Decimal],
     cost_basis: dict[PositionKey, Decimal],
     pair_id: int,
     legs: Iterable[ExecutionLegReport],
 ) -> None:
-    """Apply a set of leg reports to one pair's exposure ledger.
+    """Apply confirmed legs to one pair's confirmed ledger.
 
-    A confirmed buy adds its fill — or its whole request while unresolved — and
-    an error leg changes nothing. A confirmed sell reduces the position at the
-    pre-sell average, so an unwind leaves the pair flat without rewriting the
-    remaining cost basis.
+    A confirmed buy adds its venue-reported fill and an error leg changes
+    nothing. An unsettled buy contributes nothing here: callers that hold it
+    conservatively use :func:`apply_legs_split`, which records it in the
+    unproven map. A confirmed sell reduces the position at the pre-sell average,
+    so an unwind leaves the pair flat without rewriting the remaining cost
+    basis.
 
     Args:
-        held: Held quantity per ledger key, updated in place.
+        held: Confirmed held quantity per ledger key, updated in place.
         cost_basis: Cash paid per ledger key, updated in place.
         pair_id: The pair that owns every leg.
-        legs: The settled or exit leg reports to apply.
+        legs: The confirmed or exit leg reports to apply.
     """
     for leg in legs:
         key = (pair_id, leg.asset_id)
@@ -224,20 +205,58 @@ def apply_legs(
             _apply_buy(held, cost_basis, key, leg)
 
 
+def apply_legs_split(
+    held: dict[PositionKey, Decimal],
+    unproven: dict[PositionKey, tuple[Decimal, Decimal]],
+    cost_basis: dict[PositionKey, Decimal],
+    pair_id: int,
+    legs: Iterable[ExecutionLegReport],
+) -> None:
+    """Apply legs to the confirmed and unproven ledgers without mixing them.
+
+    A confirmed buy and a confirmed sell apply to ``held`` and ``cost_basis``.
+    An unsettled buy — ``pending``, ``resting`` or ``unknown`` — accumulates its
+    whole request in ``unproven`` instead, so it can add exposure but can never
+    level a confirmed leg. A sell never touches the unproven map: only a
+    terminal venue answer moves a hold from unproven into the confirmed ledger.
+
+    Args:
+        held: Confirmed held quantity per ledger key, updated in place.
+        unproven: Unsettled buy ``(quantity, cost)`` per ledger key, updated in
+            place.
+        cost_basis: Cash paid per ledger key, updated in place.
+        pair_id: The pair that owns every leg.
+        legs: The settled or exit leg reports to apply.
+    """
+    for leg in legs:
+        key = (pair_id, leg.asset_id)
+        if leg.direction == "sell":
+            _apply_sell(held, cost_basis, key, leg)
+            continue
+        hold = unproven_hold(leg)
+        if hold is not None:
+            quantity, cost = hold
+            current_quantity, current_cost = unproven.get(key, (ZERO, ZERO))
+            unproven[key] = (current_quantity + quantity, current_cost + cost)
+            continue
+        _apply_buy(held, cost_basis, key, leg)
+
+
 def apply_report(
     held: dict[PositionKey, Decimal],
     cost_basis: dict[PositionKey, Decimal],
     report: ExecutionReport | None,
 ) -> None:
-    """Apply every leg of one settled attempt to the exposure ledger.
+    """Apply every confirmed leg of one settled attempt to the ledger.
 
-    A buy adds its confirmed fill — or its whole request while unresolved — and
-    an error leg changes nothing. A confirmed sell reduces the position at the
-    pre-sell average, so an unwind leaves the pair flat without rewriting the
-    remaining cost basis.
+    Unsettled buys are not confirmed quantity and contribute nothing here; the
+    service records them separately with :func:`apply_legs_split`. An error leg
+    changes nothing. A confirmed sell reduces the position at the pre-sell
+    average, so an unwind leaves the pair flat without rewriting the remaining
+    cost basis.
 
     Args:
-        held: Held quantity per ledger key, updated in place.
+        held: Confirmed held quantity per ledger key, updated in place.
         cost_basis: Cash paid per ledger key, updated in place.
         report: The settled attempt, or None when no report was built.
     """
@@ -251,7 +270,7 @@ def pair_quantities(pair: ResolvedPair, held: Mapping[PositionKey, Decimal]) -> 
 
     Args:
         pair: The resolved pair whose legs are read.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
 
     Returns:
         One quantity per leg, zero when the pair holds none of it.
@@ -268,7 +287,7 @@ def pair_residuals(pair: ResolvedPair, held: Mapping[PositionKey, Decimal]) -> l
 
     Args:
         pair: The resolved pair whose legs are read.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
 
     Returns:
         One non-negative residual per leg, in configured leg order.
@@ -283,8 +302,10 @@ def pair_is_flat(
     held: Mapping[PositionKey, Decimal],
     cost_basis: Mapping[PositionKey, Decimal] | None = None,
     tolerance: Decimal = ZERO,
+    *,
+    unproven: Mapping[PositionKey, tuple[Decimal, Decimal]] | None = None,
 ) -> bool:
-    """Report whether the pair's unmatched quantity is flat, or only dust.
+    """Report whether the pair's confirmed residual is flat, or only dust.
 
     An exact test compares quantities, which two venues never make equal once
     one leg trades on a 0.01-share grid and the other on an integral one: a
@@ -294,18 +315,29 @@ def pair_is_flat(
     residual but no cost basis cannot be valued, so it stays unflattened rather
     than being written off blind.
 
+    Flatness is over confirmed quantity only. Any nonzero unproven quantity for
+    the pair keeps it latched regardless of the tolerance: an unsettled buy may
+    still fill and must never be absorbed as dust.
+
     Args:
         pair: The resolved pair being checked.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key; only read when ``tolerance`` is
             positive.
         tolerance: Largest valued residual in USDC that still counts as flat.
             Zero — the default — keeps the exact quantity test.
+        unproven: Unsettled buy ``(quantity, cost)`` per ledger key, if any.
 
     Returns:
-        True when every residual is zero, or when ``tolerance`` is positive and
-        the residual valued at entry prices is at or below it.
+        True when every confirmed residual is zero, or when ``tolerance`` is
+        positive, the residual valued at entry prices is at or below it, and no
+        unproven quantity exists for the pair.
     """
+    if unproven is not None:
+        for leg in pair.legs:
+            entry = unproven.get((pair.id, leg.asset_id))
+            if entry is not None and entry[0] > 0:
+                return False
     residuals = pair_residuals(pair, held)
     if all(residual == 0 for residual in residuals):
         return True
@@ -337,7 +369,7 @@ def missing_quantities(
 
     Args:
         pair: The resolved pair whose missing legs are derived.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
 
     Returns:
         One ``(leg, quantity)`` per leg below the pair's most-held leg, in
@@ -370,7 +402,7 @@ def completion_cost(
 
     Args:
         pair: The resolved pair being levelled.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key.
         asks: Live top ask per asset, in the pair's price scale.
         fallback_prices: Optional price per asset for a leg without a basis.
@@ -408,7 +440,7 @@ def entry_price(
     Args:
         pair_id: The pair that owns the leg.
         asset_id: The leg's venue-native instrument.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key.
         fallback: Price to use when the ledger holds no quantity or basis, e.g.
             the report's own price for an unresolved leg without a fill price.
@@ -433,7 +465,7 @@ def leg_exposures(
 
     Args:
         pair: The resolved pair being valued.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key.
         fallback_prices: Optional price per asset for a leg without a basis.
 
@@ -462,7 +494,7 @@ def pair_exposure(
 
     Args:
         pair: The resolved pair being valued.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key.
         fallback_prices: Optional price per asset for a leg without a basis.
 
@@ -473,6 +505,30 @@ def pair_exposure(
         leg_exposures(pair, held, cost_basis, fallback_prices).values(),
         ZERO,
     )
+
+
+def unproven_value(
+    pair: ResolvedPair, unproven: Mapping[PositionKey, tuple[Decimal, Decimal]]
+) -> Decimal:
+    """Value one pair's unproven buys at their conservative cost.
+
+    The confirmed ledger and the unproven map are separate, so the value an
+    operator sees must add both: an unproven buy is exposure even though it is
+    not tradable inventory.
+
+    Args:
+        pair: The resolved pair being valued.
+        unproven: Unsettled buy ``(quantity, cost)`` per ledger key.
+
+    Returns:
+        The sum of the unproven cost entries for the pair's instruments.
+    """
+    total = ZERO
+    for leg in pair.legs:
+        entry = unproven.get((pair.id, leg.asset_id))
+        if entry is not None:
+            total += entry[1]
+    return total
 
 
 def aggregate_exposure(
@@ -490,7 +546,7 @@ def aggregate_exposure(
 
     Args:
         pairs: The run's resolved pairs.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key.
         fallback_prices: Optional price per asset for a leg without a basis.
 
@@ -514,7 +570,7 @@ def exposure_owner(
 
     Args:
         pair: The resolved pair being inspected.
-        held: Held quantity per ledger key.
+        held: Confirmed held quantity per ledger key.
         cost_basis: Cash paid per ledger key.
         fallback_prices: Optional price per asset for a leg without a basis.
 
