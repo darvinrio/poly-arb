@@ -233,20 +233,43 @@ class TelegramService(Subscriber):
         message is dropped; nothing propagates to the runner.
         """
         while True:
-            event = await self._queue.get()
-            handler = self._handlers.get(type(event))
-            if handler is None:
-                logger.warning("dropped unregistered event type: {}", type(event).__name__)
-                continue
+            await self._handle(await self._queue.get())
+
+    async def _handle(self, event: object) -> None:
+        """Render and send one queued event.
+
+        Args:
+            event: Event delivered by the bus subscription.
+        """
+        handler = self._handlers.get(type(event))
+        if handler is None:
+            logger.warning("dropped unregistered event type: {}", type(event).__name__)
+            return
+        try:
+            text = handler(event)
+        except Exception as exc:
+            self._warn_drop(f"{type(event).__name__} event: handler failed: {exc!r}")
+            return
+        await self._send(text)
+
+    async def drain(self) -> None:
+        """Send every event already queued, bounded to what is present now.
+
+        The runner cancels ``run`` before calling this, so a final exposure
+        report published by an execution service that was awaiting an in-flight
+        venue answer is still in the queue. Draining it is what makes the alert
+        channel survive shutdown.
+        """
+        while True:
             try:
-                text = handler(event)
-            except Exception as exc:
-                self._warn_drop(f"{type(event).__name__} event: handler failed: {exc!r}")
-                continue
-            await self._send(text)
+                event = self._queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            await self._handle(event)
 
     async def shutdown(self) -> None:
-        """Close the HTTP client; idempotent and safe to call after run was cancelled."""
+        """Drain queued messages, then close the HTTP client; idempotent."""
+        await self.drain()
         await self._client.aclose()
 
     async def _send(self, text: str) -> None:

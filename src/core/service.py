@@ -53,6 +53,15 @@ class Service(ABC):
     async def run(self) -> None:
         """Run until cancelled by the runner."""
 
+    async def drain(self) -> None:  # noqa: B027 — deliberate no-op default; sinks override
+        """Publish or persist events already queued before shutdown.
+
+        The default is a no-op: producers have no queue of their own. Sinks
+        override it so a report published by a service that was still awaiting
+        an in-flight venue answer reaches its destination instead of a dead
+        queue.
+        """
+
     async def shutdown(self) -> None:  # noqa: B027 — deliberate no-op default; only the sink overrides
         """Release resources; idempotent and safe to call after run was cancelled."""
 
@@ -148,6 +157,13 @@ async def run_all(services: Sequence[Service]) -> None:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         for service in reversed(services):
-            await service.shutdown()
+            try:
+                await service.shutdown()
+            except Exception as exc:
+                logger.warning(
+                    "{} shutdown failed: {!r}; continuing with the remaining services",
+                    type(service).__name__,
+                    exc,
+                )
     if error is not None:
         raise error
