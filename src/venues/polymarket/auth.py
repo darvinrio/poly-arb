@@ -78,6 +78,18 @@ class BalanceAllowance(Struct):
     allowances: dict[str, int]
 
 
+class ClobNotFoundError(ExecutionError):
+    """The CLOB answered HTTP 404 with its documented ``Order not found`` body.
+
+    Only that documented miss maps to this type: it is evidence that the CLOB
+    holds no record of the order, which an order-status read may report as
+    *absent*. Every other non-2xx — including a 404 with an unrecognized body, a
+    5xx and transport failures — stays a plain
+    :class:`~src.execution.client.ExecutionError`, because those say nothing
+    about whether the order exists.
+    """
+
+
 class PolymarketAuth:
     """Binds an owner EOA and its derived credentials to per-request headers.
 
@@ -453,6 +465,9 @@ def _raise_for_status(response: httpx.Response, path: str) -> None:
     if response.status_code in _AUTH_STATUSES:
         logger.warning("CLOB auth rejected for {} (HTTP {})", path, response.status_code)
         raise ExecutionError(f"CLOB authentication failed for {path}: {message}")
+    if response.status_code == 404 and "order not found" in message.lower():
+        logger.warning("CLOB has no order record for {} (HTTP 404): {}", path, message)
+        raise ClobNotFoundError(f"CLOB has no order record for {path}: {message}")
     logger.warning("CLOB {} returned HTTP {}: {}", path, response.status_code, message)
     raise ExecutionError(f"CLOB returned HTTP {response.status_code} for {path}: {message}")
 

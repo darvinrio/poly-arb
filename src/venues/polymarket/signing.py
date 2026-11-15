@@ -425,12 +425,16 @@ def compute_market_order_amounts(
     is refused as ``invalid amounts``. The share side is signed at no more than
     four decimals.
 
-    The share count is floored to the market-order share grid first and the
-    collateral is floored from that floored count, so the implied price
-    ``collateral / shares`` never leaves the operator's limit: a BUY can never
-    spend more than ``size * price`` and a SELL never signs away more shares
-    than that collateral justifies. The cost is at most one share-grid step of
-    quantity and one cent of collateral, both dust the pair tolerance covers.
+    The share count is floored to the market-order share grid first, then the
+    collateral is derived from that floored count so the implied price
+    ``collateral / shares`` never leaves the operator's limit on either side: a
+    BUY rounds the collateral **down**, so it can never spend more than
+    ``size * price``; a SELL rounds the collateral **up**, so it never accepts
+    less than ``shares * price`` (floored collateral would set the implied price
+    below the requested limit, and a sell must never receive less). The cost is
+    at most one share-grid step of quantity and one cent of collateral, both
+    dust the pair tolerance covers. A SELL whose rounded collateral still fails
+    ``taker / shares >= price`` is refused rather than signed at a worse price.
 
     Args:
         price: Grid-valid limit price the market order may not leave.
@@ -442,8 +446,9 @@ def compute_market_order_amounts(
         ``(maker_amount, taker_amount)`` as 6-decimal fixed-math integers.
 
     Raises:
-        ExecutionError: If the tick is unsupported, or the requested size carries
-            no share or collateral at the market-order grids.
+        ExecutionError: If the tick is unsupported, the requested size carries
+            no share or collateral at the market-order grids, or a SELL cannot
+            meet ``taker / shares >= price``.
     """
     resolve_rounding_config(tick_size)
     shares = round_down(size, MARKET_SHARE_DECIMALS)
@@ -452,14 +457,25 @@ def compute_market_order_amounts(
             f"size {size} rounds to zero at the {MARKET_SHARE_DECIMALS}-decimal"
             " market-order share grid"
         )
-    collateral = round_down(shares * price, MARKET_AMOUNT_DECIMALS)
+    if side == "BUY":
+        collateral = round_down(shares * price, MARKET_AMOUNT_DECIMALS)
+        if collateral <= 0:
+            raise ExecutionError(
+                f"size {size} at price {price} rounds to zero USDC at the"
+                f" {MARKET_AMOUNT_DECIMALS}-decimal market-order amount grid"
+            )
+        return parse_amount(collateral), parse_amount(shares)
+    collateral = round_up(shares * price, MARKET_AMOUNT_DECIMALS)
     if collateral <= 0:
         raise ExecutionError(
             f"size {size} at price {price} rounds to zero USDC at the"
             f" {MARKET_AMOUNT_DECIMALS}-decimal market-order amount grid"
         )
-    if side == "BUY":
-        return parse_amount(collateral), parse_amount(shares)
+    if collateral / shares < price:
+        raise ExecutionError(
+            f"market SELL of {shares} shares at {price} quotes"
+            f" {collateral} USDC, below the requested limit"
+        )
     return parse_amount(shares), parse_amount(collateral)
 
 

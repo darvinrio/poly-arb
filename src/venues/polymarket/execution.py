@@ -45,11 +45,11 @@ A third signed read, ``GET /data/order/{orderID}``, backs
 :class:`~src.execution.client.OrderResolvable` capability. It is the
 authoritative answer for an order whose submission reply was ``delayed``: the
 reply's amounts may echo the request, while this read reports the CLOB's own
-matched size. The CLOB answers that read with a literal ``null`` body when it
-holds no record of the order id, so a recordless answer is parsed as an
-explicitly *absent* :class:`~src.execution.models.OrderResult` rather than a
-failed read: absence is terminal, and only the caller — with a second witness —
-may act on it.
+matched size. The CLOB answers that read with a literal ``null`` body or the
+documented ``404 Order not found`` when it holds no record of the order id, so a
+recordless answer is parsed as an explicitly *absent*
+:class:`~src.execution.models.OrderResult` rather than a failed read: absence is
+terminal, and only the caller — with a second witness — may act on it.
 
 A fill's average price never comes from an amount ratio the venue reports: both
 the submission reply and the order-status read carry the *limit* price, while a
@@ -62,6 +62,8 @@ count is reported with the whole signed amount as a conservative bound.
 """
 
 import asyncio
+import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from decimal import Decimal
@@ -86,6 +88,7 @@ from src.venues.polymarket.auth import (
     CLOB_BASE_URL,
     DEFAULT_TIMEOUT_S,
     ApiKeyCreds,
+    ClobNotFoundError,
     PolymarketAuth,
     authenticated_request,
     create_or_derive_api_key,
@@ -105,7 +108,6 @@ from src.venues.polymarket.signing import (
     compute_limit_order_amounts,
     compute_market_order_amounts,
     current_timestamp_ms,
-    decimal_places,
     generate_salt,
     is_v2_position_id,
     parse_position_id,
@@ -144,10 +146,13 @@ _TERMINAL_ORDER_STATUSES: Final = frozenset({"CANCELED", "INVALID", "CANCELED_MA
 """``/data/order`` statuses that mean the order can no longer fill."""
 
 _ABSENT_ORDER_ERROR: Final[str] = "order record not found"
-"""Error text for a ``null`` ``/data/order`` body: the CLOB holds no record of the id."""
+"""Error text for a recordless ``/data/order`` answer (``null`` or documented 404)."""
 
 _SIGNED_ORDER_LIMIT: Final = 256
 """Submitted orders whose signed amounts are kept for pricing a later resolution."""
+
+_FILL_SIZE_TOLERANCE: Final = Decimal("1.01")
+"""Allowed excess of a reported fill over the signed share amount, before raising."""
 
 _ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 """A CLOB order id: the deterministic ``0x`` + 64-hex order hash."""
@@ -294,21 +299,22 @@ def _validate_size(size: Decimal, tick_size: Decimal) -> None:
 
 
 def _validate_price(price: Decimal) -> None:
-    """Check an order price is finite, within ``[0, 1]`` and ≤ 3 decimals.
+    """Check an order price is finite and within ``[0, 1]``.
+
+    The market's own tick decides how many decimal places are allowed, so that
+    check is left to :func:`validate_price_on_tick_grid` and no fixed cap is
+    applied here: 0.0025 and 0.0001 tick markets carry four decimals.
 
     Args:
         price: Candidate limit price.
 
     Raises:
-        ExecutionError: If the price is not finite, outside ``[0, 1]`` or has
-            more than 3 decimal places.
+        ExecutionError: If the price is not finite or outside ``[0, 1]``.
     """
     if not price.is_finite():
         raise ExecutionError(f"price must be finite: {price}")
     if price < 0 or price > 1:
         raise ExecutionError(f"price must be between 0 and 1: {price}")
-    if decimal_places(price) > 3:
-        raise ExecutionError(f"price must have at most 3 decimal places: {price}")
 
 
 def resolve_tif(tif: TimeInForce) -> tuple[PmOrderType, bool]:
@@ -369,7 +375,7 @@ def build_signed_order(
     """Validate and convert a standardized order into a signed CLOB order.
 
     Validation fails closed: an off-grid price, a size ≤ 0 or off the market's
-    share grid, a price outside ``[0, 1]`` or with more than 3 decimals, a
+    share grid, a price outside ``[0, 1]`` or off the market's tick grid, a
     reduce-only request (the CLOB has no such field) or an unsupported
     time-in-force is rejected rather than silently adjusted. Every refusal here
     happens while the order is being signed, so it raises
@@ -598,6 +604,19 @@ def _normalize_fixed_metadata(
     return {asset: metadata[asset] for asset in configured}
 
 
+def _body_digest(body: object) -> str:
+    """Return a short stable digest of a response body for error forensics.
+
+    Args:
+        body: Decoded response body.
+
+    Returns:
+        The first 16 hex characters of the body's SHA-256.
+    """
+    encoded = json.dumps(body, sort_keys=True, default=str, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) -> OrderResult:
     """Map a ``POST /order`` body onto a single-order result.
 
@@ -605,8 +624,17 @@ def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) 
     ``pending``. A ``delayed`` body additionally carries provisional fill numbers:
     the exchange may be echoing the request rather than a match, so they are a
     best estimate until :meth:`PolymarketExecutionClient.resolve_order` reports
-    the authoritative state. A body the exchange did not accept (``success`` false
-    or a non-empty ``errorMsg``) becomes an ``error`` result carrying its message.
+    the authoritative state.
+
+    A rejection is reported only on positive evidence: ``success`` is ``False``
+    or ``errorMsg`` is a non-empty string. The documented status enum has no
+    reject status, so a status alone never turns an accepted body into an
+    ``error``. ``errorMsg`` absent or empty therefore means success. A body that
+    is not an outright rejection but also cannot be read as an acceptance —
+    ``success`` not ``True``, a missing or malformed ``orderID``, or a status
+    outside the documented enum — raises ``ExecutionError`` rather than
+    reporting a definitive ``error``, and carries a short digest of the raw body
+    for forensics.
 
     The fill's average price is derived from the amounts the order was *signed*
     for — the collateral we committed over the venue's filled size — never from
@@ -625,42 +653,51 @@ def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) 
         The per-order result.
 
     Raises:
-        ExecutionError: If an accepted body is missing its order id or status.
+        ExecutionError: If the body is ambiguous — not a dict, not a positive
+            rejection and not a readable acceptance.
     """
     if not isinstance(body, dict):
         raise ExecutionError(f"unexpected order response shape: {body!r}")
     data = cast(dict[str, object], body)
+    digest = _body_digest(data)
     success = data.get("success")
     order_id = data.get("orderID")
     status = data.get("status")
     error_msg = data.get("errorMsg")
-    accepted = (
-        success is True
-        and error_msg == ""
-        and isinstance(order_id, str)
-        and order_id != ""
-        and status in _ACCEPTED_STATUSES
-    )
-    if not accepted:
+    if success is False:
         message = error_msg if isinstance(error_msg, str) and error_msg else "order rejected"
         return OrderResult(status="error", error=message)
-    if not isinstance(order_id, str) or not isinstance(status, str):
-        raise ExecutionError(f"unexpected order response shape: {body!r}")
+    if isinstance(error_msg, str) and error_msg:
+        return OrderResult(status="error", error=error_msg)
+    if success is not True:
+        raise ExecutionError(
+            f"ambiguous order response (success={success!r}, body sha256:{digest})"
+        )
+    if not isinstance(order_id, str) or not order_id:
+        raise ExecutionError(f"accepted order response has no orderID (body sha256:{digest})")
+    if not isinstance(status, str) or status not in _ACCEPTED_STATUSES:
+        raise ExecutionError(
+            f"accepted order response has unrecognized status {status!r} (body sha256:{digest})"
+        )
+    try:
+        normalized_oid = validate_oid(order_id)
+    except ExecutionError as exc:
+        raise ExecutionError(f"{exc} (body sha256:{digest})") from exc
     if status == "live":
-        return OrderResult(status="resting", oid=order_id)
+        return OrderResult(status="resting", oid=normalized_oid)
     filled_size = _filled_size(data, side)
     avg_price, partial_note = _basis_fill(signed, filled_size)
     if status == "delayed":
         return OrderResult(
             status="pending",
-            oid=order_id,
+            oid=normalized_oid,
             filled_size=filled_size,
             avg_price=avg_price,
             error=partial_note,
         )
     return OrderResult(
         status="filled",
-        oid=order_id,
+        oid=normalized_oid,
         filled_size=filled_size,
         avg_price=avg_price,
         error=partial_note,
@@ -672,12 +709,20 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
 
     The CLOB reports ``MATCHED`` with the size it matched, ``LIVE`` while the
     order is still working, and one of ``CANCELED``, ``INVALID`` or
-    ``CANCELED_MARKET_RESOLVED`` once it can no longer fill. A canceled order
-    that matched some quantity is still a (partial) fill, so it is reported as
-    ``filled`` at ``size_matched`` and the service's own leg-status rule
-    downgrades it to ``partial``; a canceled order that matched nothing is an
-    ``error`` carrying the status text. The body's decimal strings are already in
-    shares, so no fixed-point scaling is applied.
+    ``CANCELED_MARKET_RESOLVED`` once it can no longer fill. The body's decimal
+    strings are already in shares, so no fixed-point scaling is applied.
+
+    ``size_matched`` is the only evidence of quantity, so the parser never
+    defaults it. ``MATCHED`` requires an explicit positive finite size; an
+    absent, malformed or zero size is a read failure and raises
+    :class:`~src.execution.client.ExecutionError` rather than reporting a zero
+    fill. For the terminal statuses an absent size is likewise a read failure; a
+    positive size is a (partial) fill, reported as ``filled`` at that size and
+    downgraded to ``partial`` by the service's own leg-status rule; an explicit
+    zero is a proven non-fill, reported as ``error`` with ``filled_size`` zero.
+    ``LIVE`` may omit the size because nothing has matched yet. A negative size,
+    or one above the signed share amount by more than a small tolerance, raises:
+    the venue cannot have filled more than the order gave it.
 
     The body's ``price`` is the order's *limit* price, not the price it matched,
     so it is never reported as a fill's average. The average comes from the
@@ -693,17 +738,18 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
 
     Args:
         body: Decoded ``GET /data/order`` response body.
-        signed: The order as it was signed, whose amounts are the fill's basis;
-            None when that record is no longer held.
+        signed: The order as it was signed, whose share amount bounds the fill
+            and whose amounts are the fill's basis; None when that record is no
+            longer held.
 
     Returns:
-        The order's resolved result: ``filled``, ``resting``, ``error``, or an
-        ``error`` flagged present-but-absent for a recordless body.
+        The order's resolved result: ``filled``, ``resting``, or ``error``
+        (absent, canceled, or a proven zero fill).
 
     Raises:
-        ExecutionError: If the body or its status is malformed, so a status the
-            service cannot interpret leaves the leg unresolved rather than
-            guessed at.
+        ExecutionError: If the body or its status is malformed, a matched or
+            terminal status has no positive match where one is required, or the
+            reported size is negative or implausibly above the signed shares.
     """
     if body is None:
         return OrderResult(status="error", absent=True, error=_ABSENT_ORDER_ERROR)
@@ -716,10 +762,12 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
     status = raw_status.upper()
     oid = data.get("id")
     oid_text = oid if isinstance(oid, str) and oid else None
-    matched = _order_decimal(data, "size_matched")
+    matched = _validated_matched(_order_decimal(data, "size_matched"), signed)
     if status == "LIVE":
         return OrderResult(status="resting", oid=oid_text, filled_size=matched)
     if status == "MATCHED":
+        if matched is None or matched <= 0:
+            raise ExecutionError(f"MATCHED order status has no positive size_matched: {matched!r}")
         avg_price, partial_note = _resolved_basis(signed, matched)
         return OrderResult(
             status="filled",
@@ -729,7 +777,11 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
             error=partial_note,
         )
     if status in _TERMINAL_ORDER_STATUSES:
-        if matched is not None and matched > 0:
+        if matched is None:
+            raise ExecutionError(
+                f"{raw_status} order status has no readable size_matched; the fill cannot be proven"
+            )
+        if matched > 0:
             avg_price, partial_note = _resolved_basis(signed, matched)
             return OrderResult(
                 status="filled",
@@ -738,8 +790,43 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
                 avg_price=avg_price,
                 error=partial_note,
             )
-        return OrderResult(status="error", oid=oid_text, error=raw_status)
+        return OrderResult(
+            status="error",
+            oid=oid_text,
+            filled_size=Decimal(0),
+            error=raw_status,
+        )
     raise ExecutionError(f"unrecognized order status: {raw_status!r}")
+
+
+def _validated_matched(matched: Decimal | None, signed: SignedOrder | None) -> Decimal | None:
+    """Reject a negative or implausibly large venue-reported matched size.
+
+    Args:
+        matched: Parsed ``size_matched``, or None when absent or unreadable.
+        signed: The signed order whose share amount bounds the fill, or None
+            when that record is no longer held.
+
+    Returns:
+        The matched size unchanged, or None when it is absent.
+
+    Raises:
+        ExecutionError: If the size is negative, or exceeds the signed share
+            amount by more than the fill-size tolerance.
+    """
+    if matched is None:
+        return None
+    if matched < 0:
+        raise ExecutionError(f"size_matched must not be negative: {matched}")
+    if signed is not None:
+        shares = _signed_shares(signed)
+        bound = shares * _FILL_SIZE_TOLERANCE + Decimal("1e-9")
+        if matched > bound:
+            raise ExecutionError(
+                f"size_matched {matched} exceeds signed shares {shares}"
+                f" beyond the {bound} sanity bound"
+            )
+    return matched
 
 
 def _resolved_basis(
@@ -1347,8 +1434,11 @@ class PolymarketExecutionClient:
         amounts may echo the request, while this read reports the CLOB's own
         matched size. A ``LIVE`` order is reported ``resting`` rather than
         treated as final, so the caller can decide how long to keep looking; a
-        ``null`` body is reported as an ``error`` result flagged ``absent``,
-        because the CLOB holding no record of the id is itself an answer.
+        ``null`` body or the documented ``404 Order not found`` is reported as an
+        ``error`` result flagged ``absent``, because the CLOB holding no record
+        of the id is itself an answer. Every other non-2xx — a 5xx, a 404 with an
+        unrecognized body or a transport failure — still raises, because it does
+        not prove absence.
 
         The read reports the order's limit price, not the price it matched, so
         the fill's average is derived from the signed amounts of the matching
@@ -1368,19 +1458,23 @@ class PolymarketExecutionClient:
 
         Raises:
             ExecutionError: On a malformed order id, transport failure, a non-200
-                response, an auth failure or a malformed status body.
+                response without the documented not-found body, an auth failure
+                or a malformed status body.
         """
         normalized = validate_oid(oid)
         credentials = await self._ensure_credentials()
         auth = PolymarketAuth(self._account, credentials)
-        body = await authenticated_request(
-            self._transport(),
-            auth,
-            "GET",
-            f"{ORDER_DATA_PATH}/{normalized}",
-            base_url=self._config.base_url,
-            timeout_s=self._config.timeout_s,
-        )
+        try:
+            body = await authenticated_request(
+                self._transport(),
+                auth,
+                "GET",
+                f"{ORDER_DATA_PATH}/{normalized}",
+                base_url=self._config.base_url,
+                timeout_s=self._config.timeout_s,
+            )
+        except ClobNotFoundError:
+            return OrderResult(status="error", absent=True, error=_ABSENT_ORDER_ERROR)
         return parse_order_status(body, signed=self._signed_orders.get(normalized))
 
     async def available_balance(self) -> Decimal:
