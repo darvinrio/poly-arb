@@ -442,7 +442,7 @@ class L2Feed(Publisher):
         """
         stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
         if isinstance(event, StampedL2Snapshot):
-            logger.info(
+            logger.debug(
                 "l2_snapshot {} coin={} ts={} bids={} asks={}",
                 stamp,
                 event.coin,
@@ -466,7 +466,7 @@ class L2Feed(Publisher):
                 removals,
             )
         else:
-            logger.info(
+            logger.debug(
                 "l2_book {} coin={} ts={} bids={} asks={}",
                 stamp,
                 event.coin,

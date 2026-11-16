@@ -403,7 +403,7 @@ class ClobMarketFeed(Publisher, Subscriber):
         """
         stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
         if isinstance(event, BookEvent):
-            logger.info(
+            logger.debug(
                 "book {} asset={} ts={} bids={} asks={}",
                 stamp,
                 event.asset_id,
@@ -416,7 +416,7 @@ class ClobMarketFeed(Publisher, Subscriber):
                 f"{change.asset_id[:8]} {change.side} {change.price} {change.size}"
                 for change in event.price_changes
             )
-            logger.info("price_change {} ts={} {}", stamp, event.timestamp, changes)
+            logger.debug("price_change {} ts={} {}", stamp, event.timestamp, changes)
         else:
             logger.warning(
                 "tick_size_change {} asset={} ts={} {} -> {}",
