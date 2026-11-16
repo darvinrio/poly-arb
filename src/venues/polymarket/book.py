@@ -19,6 +19,9 @@ from src.venues.polymarket.models import (
 _HEALTH_LOG_INTERVAL_MS: Final = 60_000
 """Minimum interval between two health lines for the same asset."""
 
+_CROSSED_RESYNC_MS: Final = 2_000
+"""How long a crossed asset may stay invalid before the feed is asked to resync."""
+
 
 class ClobBookResync(msgspec.Struct, frozen=True):
     """Bus control event asking the CLOB feed to reconnect for a clean snapshot.
@@ -96,6 +99,8 @@ class ClobBookService(Publisher, Subscriber):
         self._hashes: dict[str, str | None] = dict.fromkeys(asset_ids)
         self._unverified: set[str] = set(asset_ids)
         self._crossed: set[str] = set()
+        self._crossed_since_ms: dict[str, int] = dict.fromkeys(asset_ids, 0)
+        self._resync_sent: set[str] = set()
         self._last_publish_time: dict[str, int] = dict.fromkeys(asset_ids, 0)
         self._last_book_ts_ms: dict[str, int] = dict.fromkeys(asset_ids, 0)
         self._last_applied_ts: dict[str, int] = dict.fromkeys(asset_ids, 0)
@@ -149,8 +154,7 @@ class ClobBookService(Publisher, Subscriber):
             event: Stamped book snapshot, price change event or resync request.
 
         Returns:
-            True when the event invalidated a book baseline and the feed must
-            resubscribe, otherwise False.
+            True when the event invalidated a book baseline, otherwise False.
         """
         if isinstance(event, ClobBookResync):
             for asset_id in event.assets:
@@ -162,7 +166,9 @@ class ClobBookService(Publisher, Subscriber):
                 logger.debug("book snapshot for unsubscribed asset {}", event.asset_id[:16])
                 return False
             self._note_connection(event.asset_id, event.conn_id)
-            return self._apply_book(event)
+            crossed = self._apply_book(event)
+            self._resync_overdue(event.received_ts_ms)
+            return crossed
         assets = {
             change.asset_id for change in event.price_changes if change.asset_id in self._asset_ids
         }
@@ -170,7 +176,9 @@ class ClobBookService(Publisher, Subscriber):
             return False
         for asset_id in assets:
             self._note_connection(asset_id, event.conn_id)
-        return self._apply_price_change(event)
+        crossed = self._apply_price_change(event)
+        self._resync_overdue(event.received_ts_ms)
+        return crossed
 
     def _note_connection(self, asset_id: str, conn_id: str) -> None:
         """Reset one asset when its first event arrives on a new connection.
@@ -191,7 +199,7 @@ class ClobBookService(Publisher, Subscriber):
             event: Stamped full order book snapshot for one asset.
 
         Returns:
-            True when the snapshot is crossed and a resubscribe was requested.
+            True when the snapshot was rejected as crossed.
 
         The snapshot carries the venue's book hash. Keeping it lets every
         following delta prove it continues the same book; a snapshot without a
@@ -215,6 +223,8 @@ class ClobBookService(Publisher, Subscriber):
             return True
         if asset_id in self._crossed:
             self._crossed.discard(asset_id)
+            self._crossed_since_ms[asset_id] = 0
+            self._resync_sent.discard(asset_id)
             logger.info("clob book for {} recovered from a crossed state", asset_id[:16])
         self._publish(asset_id, event.timestamp, event)
         return False
@@ -226,8 +236,7 @@ class ClobBookService(Publisher, Subscriber):
             event: Stamped price change event whose entries each set or remove one level.
 
         Returns:
-            True when a crossed state or an out-of-order delta forced a
-            resubscribe.
+            True when a delta left an asset crossed.
 
         The delta's ``hash`` field is the *order* hash that caused the change,
         not the book-content hash carried by a ``book`` snapshot. Comparing the
@@ -238,7 +247,7 @@ class ClobBookService(Publisher, Subscriber):
         exists.
         """
         touched: set[str] = set()
-        resync = False
+        crossed_any = False
         for change in event.price_changes:
             asset_id = change.asset_id
             if asset_id not in self._asset_ids:
@@ -277,13 +286,10 @@ class ClobBookService(Publisher, Subscriber):
             if crossed is not None:
                 best_bid, best_ask = crossed
                 self._mark_crossed(asset_id, best_bid, best_ask, event)
-                self.publish(
-                    ClobBookResync(assets=(asset_id,), reason=f"crossed book on {asset_id}")
-                )
-                resync = True
+                crossed_any = True
                 continue
             self._publish(asset_id, event.timestamp, event)
-        return resync
+        return crossed_any
 
     def _crossed_top(self, asset_id: str) -> tuple[Decimal, Decimal] | None:
         """Return the crossing top of book for one asset when it is crossed.
@@ -292,8 +298,10 @@ class ClobBookService(Publisher, Subscriber):
             asset_id: Asset whose maintained levels are checked.
 
         Returns:
-            ``(best_bid, best_ask)`` when both sides exist and the bid is at or
-            above the ask, otherwise None.
+            ``(best_bid, best_ask)`` when both sides exist and the bid is above
+            the ask, otherwise None. A locked top (bid equal to ask) is not
+            treated as crossed: the venue publishes that state transiently and
+            its top ask is still the price a buyer would pay.
         """
         bids = self._bids[asset_id]
         asks = self._asks[asset_id]
@@ -301,25 +309,30 @@ class ClobBookService(Publisher, Subscriber):
             return None
         best_bid = max(bids)
         best_ask = min(asks)
-        if best_bid < best_ask:
+        if best_bid <= best_ask:
             return None
         return best_bid, best_ask
 
     def _mark_crossed(
         self, asset_id: str, best_bid: Decimal, best_ask: Decimal, event: FeedEvent
     ) -> None:
-        """Log a crossed book once per transition and clear it.
+        """Log a crossed book once per transition, clear it and start the resync clock.
 
         Args:
             asset_id: Asset whose applied state is crossed.
             best_bid: Best bid price that crossed the ask.
             best_ask: Best ask price that crossed the bid.
             event: Triggering stamped event, supplying transport stamps.
+
+        A strict cross invalidates the book but does not immediately drop the
+        socket: the feed is asked to resync only if the asset is still crossed
+        ``_CROSSED_RESYNC_MS`` later, because a crossed top is usually
+        transient venue state under load.
         """
         if asset_id not in self._crossed:
             logger.warning(
-                "crossed clob book for {} best_bid={} best_ask={}; clearing and"
-                " resubscribing (conn={} seq={})",
+                "crossed clob book for {} best_bid={} best_ask={}; clearing until a"
+                " fresh snapshot (conn={} seq={})",
                 asset_id[:16],
                 best_bid,
                 best_ask,
@@ -327,6 +340,8 @@ class ClobBookService(Publisher, Subscriber):
                 event.seq_id,
             )
         self._crossed.add(asset_id)
+        if not self._crossed_since_ms.get(asset_id):
+            self._crossed_since_ms[asset_id] = event.received_ts_ms
         self._invalidate(asset_id, "crossed book")
 
     def _invalidate(self, asset_id: str, reason: str) -> None:
@@ -352,6 +367,32 @@ class ClobBookService(Publisher, Subscriber):
         """
         if asset_id in self._primed:
             self._invalidate(asset_id, reason)
+        self._resync_sent.discard(asset_id)
+        self._crossed_since_ms[asset_id] = 0
+
+    def _resync_overdue(self, now_ms: int) -> None:
+        """Ask the feed for a resync when a crossed asset stayed invalid too long.
+
+        Args:
+            now_ms: Arrival timestamp of the event that just advanced book state.
+
+        A single request is sent per crossing episode; the flag clears when a
+        clean snapshot recovers the asset or when a new connection resets it.
+        """
+        for asset_id in self._crossed:
+            since_ms = self._crossed_since_ms[asset_id]
+            if not since_ms or asset_id in self._resync_sent:
+                continue
+            age_ms = now_ms - since_ms
+            if age_ms < _CROSSED_RESYNC_MS:
+                continue
+            self._resync_sent.add(asset_id)
+            logger.warning(
+                "crossed clob book for {} still invalid after {}ms; requesting resync",
+                asset_id[:16],
+                age_ms,
+            )
+            self.publish(ClobBookResync(assets=(asset_id,), reason=f"crossed book on {asset_id}"))
 
     def _publish(self, asset_id: str, timestamp: str, event: FeedEvent) -> None:
         """Build, publish and log the full book for one asset.
