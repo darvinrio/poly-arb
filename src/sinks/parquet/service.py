@@ -4,10 +4,16 @@ The sink takes an event bus and a list of msgspec event models — optionally as
 ``(Model, "label")`` pairs for the output folder — and derives everything per
 model from the type itself: polars schema, row builder, partition keys and
 output folder. It subscribes to the bus with a type filter derived from the
-same model list, buffers rows per ``(model, venue, hour, asset)`` partition and
-each partition flushes to parquet at ``flush_rows`` rows, with partials flushed
-on shutdown. The registry drop on unknown types stays as a safety net for
-unfiltered/replay/test queues.
+same model list, buffers rows per ``(model, venue, bucket, asset)`` partition
+and releases them when the sink-wide buffered row count reaches ``flush_rows``,
+when a timer sweep finds their bucket closed, when a newer bucket for the same
+instrument arrives, or at shutdown. The registry drop on unknown types stays
+as a safety net for unfiltered/replay/test queues.
+
+A partition bucket is the event-stamp floor divided by ``bucket_s`` seconds
+(default 5 minutes) and rendered ``bucket=YYYY-MM-DDTHH-MM``, replacing the
+former ``hour=`` folders. Old data stays readable because readers scan each
+time key separately — one hive scan rejects mixed ``hour``/``bucket`` keys.
 """
 
 import asyncio
@@ -27,30 +33,44 @@ from src.sinks.parquet.schema import polars_schema, row_builder
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""
 
-DEFAULT_FLUSH_ROWS: int = 100_000
-"""Rows buffered per partition before rotation."""
+DEFAULT_FLUSH_ROWS: int = 10_000
+"""Sink-wide rows buffered across all partitions before a flush-all."""
+
+DEFAULT_PARTITION_S: int = 300
+"""Partition bucket width in seconds (5 minutes)."""
+
+DEFAULT_FLUSH_INTERVAL_S: int = 300
+"""Closed-bucket sweep cadence in seconds; consumed by the timer sweep."""
+
+_MAX_CONCURRENT_WRITES: int = 4
+"""Maximum parquet conversions and writes in flight at once.
+
+A cap-triggered flush-all can request a write per partition; bounding them keeps
+the peak memory of the frame conversions (which double each partition's
+buffered rows) to a small multiple instead of a simultaneous spike.
+"""
 
 _ASSET_FIELDS: tuple[str, ...] = ("asset_id", "coin")
 """Model field names consulted in order for the partition asset key."""
 
-_HOUR_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp", "detected_ts_ms")
-"""Model field names consulted in order for the partition hour; string ms or int ms.
+_STAMP_FIELDS: tuple[str, ...] = ("timestamp_ms", "time", "timestamp", "detected_ts_ms")
+"""Model field names consulted in order for the partition bucket; string ms or int ms.
 
 ``detected_ts_ms`` covers signal-style events whose only stamp is the local
-detection time (e.g. ``ArbSignal``), which otherwise sit in the epoch-hour bucket.
+detection time (e.g. ``ArbSignal``), which otherwise sit in the epoch bucket.
 """
 
 _RECEIVED_FIELD: str = "received_ts_ms"
-"""Transport arrival stamp used as the hour fallback when the feed stamp is missing or 0."""
+"""Transport arrival stamp used as the bucket fallback when the feed stamp is missing or 0."""
 
-_EPOCH_HOUR: str = "1970-01-01T00"
-"""Hour label for events with no usable timestamp at all."""
+_EPOCH_BUCKET: str = "1970-01-01T00-00"
+"""Bucket label for events with no usable timestamp at all."""
 
 type ModelSpec = type[msgspec.Struct] | tuple[type[msgspec.Struct], str]
 """A model as plain ``Model`` or ``(Model, "label")`` for the output folder."""
 
 type _PartitionKey = tuple[type[msgspec.Struct], str | None, str, str]
-"""Buffer key: (model type, venue or None, UTC hour label, partition asset id)."""
+"""Buffer key: (model type, venue or None, UTC bucket label, partition asset id)."""
 
 
 class _ModelConfig(msgspec.Struct, frozen=True):
@@ -81,19 +101,22 @@ def _default_folder(model: type[msgspec.Struct]) -> str:
     return _SNAKE_CASE.sub("_", model.__name__).lower()
 
 
-def _hour_label(ms: int) -> str:
-    """UTC floor-hour label for epoch milliseconds.
+def _bucket_label(ms: int, bucket_s: int) -> str:
+    """UTC floor-bucket label for epoch milliseconds.
 
     Args:
         ms: Epoch milliseconds from the exchange or transport stamp.
+        bucket_s: Bucket width in seconds; the stamp is floored to this width.
 
     Returns:
-        Hour label ``%Y-%m-%dT%H``, or the epoch hour when the value is out of range.
+        Minute-resolution bucket label ``%Y-%m-%dT%H-%M``, or the epoch bucket
+        when the value is out of range.
     """
     try:
-        return datetime.fromtimestamp(ms / 1000, UTC).strftime("%Y-%m-%dT%H")
+        start_ms = (ms // (bucket_s * 1000)) * (bucket_s * 1000)
+        return datetime.fromtimestamp(start_ms / 1000, UTC).strftime("%Y-%m-%dT%H-%M")
     except (OSError, OverflowError, ValueError):
-        return _EPOCH_HOUR
+        return _EPOCH_BUCKET
 
 
 def _parse_ms(raw: str) -> int:
@@ -112,18 +135,18 @@ def _parse_ms(raw: str) -> int:
         return 0
 
 
-def _hour_ms(event: msgspec.Struct, names: frozenset[str]) -> int:
-    """Extract the partition hour in epoch milliseconds from an event.
+def _stamp_ms(event: msgspec.Struct, names: frozenset[str]) -> int:
+    """Extract the partition stamp in epoch milliseconds from an event.
 
     Args:
         event: Event instance whose fields carry the exchange timestamp.
         names: Field names present on the event model.
 
     Returns:
-        Epoch milliseconds from the first present hour field, falling back to
+        Epoch milliseconds from the first present stamp field, falling back to
         the transport ``received_ts_ms`` stamp, or 0 when nothing parses.
     """
-    for name in _HOUR_FIELDS:
+    for name in _STAMP_FIELDS:
         if name not in names:
             continue
         raw = getattr(event, name)
@@ -184,13 +207,15 @@ def _write_parquet(
 
 
 class ParquetSink(Subscriber):
-    """Buffers stamped events per (model, venue, hour, asset) partition and flushes each to parquet.
+    """Buffers stamped events per (model, venue, bucket, asset) partition and flushes each to disk.
 
     The sink subscribes to the bus with an exact-type filter derived from its
-    model registry, buffers derived rows per partition and rotates each partition
-    to ``part-{n:06d}.parquet`` at ``flush_rows`` rows. Part numbers are seeded by
-    scanning the partition directory on first flush, so restarts never overwrite.
-    Writes run in a worker thread so the ws loop never blocks.
+    model registry and buffers derived rows per partition. When the sink-wide
+    buffered row count reaches ``flush_rows`` every non-empty partition rotates
+    to ``part-{n:06d}.parquet``; a timer sweep and an instrument rollover also
+    flush partitions whose bucket has closed. Part numbers are seeded by
+    scanning the partition directory on first flush, so restarts never
+    overwrite. Writes run in a worker thread so the ws loop never blocks.
     """
 
     def __init__(
@@ -199,6 +224,8 @@ class ParquetSink(Subscriber):
         models: Sequence[ModelSpec],
         out_dir: Path = DATA_DIR,
         flush_rows: int = DEFAULT_FLUSH_ROWS,
+        bucket_s: int = DEFAULT_PARTITION_S,
+        flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
     ) -> None:
         """Derive per-model state and subscribe to the bus, filtered to the models.
 
@@ -208,11 +235,25 @@ class ParquetSink(Subscriber):
             models: Models to log, optionally as ``(Model, "label")`` for the folder;
                 the label defaults to the snake-cased class name.
             out_dir: Root directory for recorded partitions.
-            flush_rows: Rows buffered per partition before rotation.
+            flush_rows: Sink-wide buffered-row budget; reaching it flushes every
+                non-empty partition, including the current bucket.
+            bucket_s: Partition bucket width in seconds; the event stamp is
+                floored to this width for the ``bucket=`` folder.
+            flush_interval_s: Closed-bucket sweep cadence in seconds; stored for
+                the timer sweep.
+
+        Raises:
+            ValueError: If ``bucket_s`` or ``flush_interval_s`` is not positive.
         """
         super().__init__(bus)
+        if bucket_s <= 0:
+            raise ValueError(f"bucket_s must be positive, got {bucket_s}")
+        if flush_interval_s <= 0:
+            raise ValueError(f"flush_interval_s must be positive, got {flush_interval_s}")
         self._out_dir = out_dir
         self._flush_rows = flush_rows
+        self._bucket_s = bucket_s
+        self._flush_interval_s = flush_interval_s
         self._registry: dict[type, _ModelConfig] = {}
         model_types: set[type[msgspec.Struct]] = set()
         for spec in models:
@@ -235,26 +276,63 @@ class ParquetSink(Subscriber):
             ", ".join(sorted(t.__name__ for t in model_types)),
         )
         self._buffers: dict[_PartitionKey, list[dict[str, object]]] = {}
+        self._buffered_rows: int = 0
         self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
         self._counters: dict[Path, int] = {}
+        self._write_sem = asyncio.Semaphore(_MAX_CONCURRENT_WRITES)
 
     async def run(self) -> None:
-        """Drain the filtered bus queue into the registry routing until cancelled.
+        """Drain the filtered bus queue and sweep closed buckets until cancelled.
 
-        Flushes a partition whenever its buffer reaches the rotation threshold.
+        Two tasks run under one ``TaskGroup``: the drain buffers incoming events
+        and flushes on the sink-wide row cap or a bucket rollover for the same
+        instrument, while the timer sweep flushes every buffer whose bucket the
+        wall clock has already left. Cancelling the run task cancels both.
         """
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._drain(), name="parquet-drain")
+            group.create_task(self._sweep(), name="parquet-sweep")
+
+    async def _drain(self) -> None:
+        """Buffer queued events and flush the partitions routing requests."""
         while True:
             event = await self._queue.get()
-            flush = self._route(event)
-            if flush is not None:
-                key, config = flush
+            for key, config in self._route(event):
                 await self._flush(key, config)
+
+    async def _sweep(self) -> None:
+        """Flush every closed-bucket partition once per sweep interval.
+
+        A bucket is closed when the wall clock has advanced beyond it; those
+        buffers can never legitimately receive more rows, so they are written
+        whatever their size. Only current-bucket partitions stay resident.
+        """
+        while True:
+            await asyncio.sleep(self._flush_interval_s)
+            current = self._current_bucket()
+            closed = [key for key in self._buffers if key[2] < current]
+            if not closed:
+                continue
+            logger.debug("sweep closing {} bucket partitions before {}", len(closed), current)
+            for key in closed:
+                await self._flush(key, self._registry[key[0]])
+
+    def _current_bucket(self) -> str:
+        """Return the bucket label containing the current wall-clock instant.
+
+        Returns:
+            UTC bucket label ``%Y-%m-%dT%H-%M`` for the present moment; labels
+            are zero-padded, so lexical order is chronological.
+        """
+        now_ms = int(datetime.now(UTC).timestamp() * 1000)
+        return _bucket_label(now_ms, self._bucket_s)
 
     async def shutdown(self) -> None:
         """Flush all partial partitions and await pending writes; idempotent.
 
         Called after the run task is cancelled, so no new events arrive; the
-        buffers hold every row that had not yet hit the rotation threshold.
+        buffers hold every row that the row cap or a bucket sweep had not yet
+        flushed.
         """
         for key in list(self._buffers):
             config = self._registry[key[0]]
@@ -264,47 +342,57 @@ class ParquetSink(Subscriber):
         self._pending.clear()
         self._buffers.clear()
 
-    def _route(self, event: object) -> tuple[_PartitionKey, _ModelConfig] | None:
-        """Buffer one event's derived row and request a flush at the rotation threshold.
+    def _route(self, event: object) -> list[tuple[_PartitionKey, _ModelConfig]]:
+        """Buffer one event's derived row and request flushes when needed.
+
+        A row stamped into a newer bucket makes every older buffered bucket for
+        the same ``(model, venue, asset)`` closed, so those are requested for
+        an immediate flush without waiting for the timer sweep.
 
         Args:
             event: A published event of any type.
 
         Returns:
-            The partition to flush, or None when the event type is unregistered
-            (safety net for unfiltered/replay/test queues; the bus subscription
-            is already type-filtered) or the partition is below the threshold.
+            Partitions to flush: older buckets of the same instrument after a
+            rollover, or every non-empty buffer once the sink-wide buffered row
+            count reaches ``flush_rows``. An unregistered event type yields an
+            empty list (safety net for unfiltered/replay/test queues; the bus
+            subscription is already type-filtered).
         """
         config = self._registry.get(type(event))
         if config is None or not isinstance(event, msgspec.Struct):
-            return None
-        key: _PartitionKey = (
-            type(event),
-            _venue(event),
-            _hour_label(_hour_ms(event, config.names)),
-            _asset_id(event, config.names),
-        )
-        rows = self._buffers.setdefault(key, [])
-        rows.append(config.build_row(event))
-        if len(rows) >= self._flush_rows:
-            return key, config
-        return None
+            return []
+        model = type(event)
+        venue = _venue(event)
+        asset = _asset_id(event, config.names)
+        bucket = _bucket_label(_stamp_ms(event, config.names), self._bucket_s)
+        stale = [
+            key
+            for key in self._buffers
+            if key[0] is model and key[1] == venue and key[3] == asset and key[2] < bucket
+        ]
+        key: _PartitionKey = (model, venue, bucket, asset)
+        self._buffers.setdefault(key, []).append(config.build_row(event))
+        self._buffered_rows += 1
+        if self._buffered_rows < self._flush_rows:
+            return [(k, self._registry[k[0]]) for k in stale]
+        return [(k, self._registry[k[0]]) for k in self._buffers]
 
     def _partition_dir(self, config: _ModelConfig, key: _PartitionKey) -> Path:
         """Build the partition directory path for a buffer key.
 
         Args:
             config: Derived state of the model being flushed.
-            key: Buffer key carrying venue, hour and asset.
+            key: Buffer key carrying venue, bucket and asset.
 
         Returns:
-            Directory ``{out}/{folder}/[venue={v}/]hour={h}/asset_id={a}``.
+            Directory ``{out}/{folder}/[venue={v}/]bucket={b}/asset_id={a}``.
         """
-        _, venue, hour, asset = key
+        _, venue, bucket, asset = key
         path = self._out_dir / config.folder
         if venue is not None:
             path /= f"venue={venue}"
-        return path / f"hour={hour}" / f"asset_id={asset}"
+        return path / f"bucket={bucket}" / f"asset_id={asset}"
 
     def _next_part(self, dir_path: Path) -> int:
         """Return the next part number for a partition directory, seeded by existing files.
@@ -330,6 +418,10 @@ class ParquetSink(Subscriber):
     async def _flush(self, key: _PartitionKey, config: _ModelConfig) -> None:
         """Rotate one partition's buffer to a new parquet file in a worker thread.
 
+        The write task acquires the shared write semaphore before converting the
+        buffered rows to a frame, so a cap-triggered flush-all keeps at most
+        ``_MAX_CONCURRENT_WRITES`` conversions resident at once.
+
         Args:
             key: Buffer key identifying the partition.
             config: Derived state of the model being flushed.
@@ -337,13 +429,27 @@ class ParquetSink(Subscriber):
         rows = self._buffers.pop(key, None)
         if not rows:
             return
+        self._buffered_rows -= len(rows)
         pending = self._pending.get(key)
         if pending is not None:
             await pending
         dir_path = self._partition_dir(config, key)
         path = dir_path / f"part-{self._next_part(dir_path):06d}.parquet"
         self._pending[key] = asyncio.create_task(
-            asyncio.to_thread(_write_parquet, rows, config.schema, path),
+            self._write(rows, config.schema, path),
             name=f"parquet-write:{path}",
         )
+
+    async def _write(
+        self, rows: list[dict[str, object]], schema: dict[str, pl.DataType], path: Path
+    ) -> None:
+        """Convert and write one batch under the bounded write semaphore.
+
+        Args:
+            rows: Buffered column dicts for the partition.
+            schema: Polars schema for the frame.
+            path: Destination parquet path.
+        """
+        async with self._write_sem:
+            await asyncio.to_thread(_write_parquet, rows, schema, path)
         logger.info("flushed {} rows to {}", len(rows), path)

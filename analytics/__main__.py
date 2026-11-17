@@ -7,6 +7,8 @@ plus bars with the number of updates in each bucket.
 
 import zoneinfo
 from datetime import datetime
+from pathlib import Path
+from typing import Final
 
 import plotly.graph_objects as go
 import polars as pl
@@ -18,6 +20,9 @@ WINDOW_START = datetime(2026, 9, 13, 19, 30, tzinfo=IST)
 WINDOW_END = datetime(2026, 9, 13, 23, 30, tzinfo=IST)
 BUCKET = "1s"
 OUT_PATH = "analytics/charts/latency_boxes.html"
+
+_TIME_KEYS: Final[tuple[str, ...]] = ("hour", "bucket")
+"""Time-partition folder keys: hourly data predates the 5-minute bucket layout."""
 
 # 3 rows x 6 cols grid. Rows 1-2: two subplots spanning 3 cols each.
 # Row 3: three subplots spanning 2 cols each. Every subplot has a secondary y.
@@ -49,6 +54,35 @@ SUBPLOT_SPECS = [
 ]
 
 
+def _scan_layouts(location: str) -> pl.LazyFrame:
+    """Scan a dataset tree across every time-partition layout it contains.
+
+    The sink wrote ``hour=`` folders before the 5-minute bucket layout and
+    ``bucket=`` folders now. Polars' hive inference rejects a single scan whose
+    matched paths mix two key names, so each layout is scanned on its own and the
+    frames are concatenated diagonally; the time folder is never selected, so the
+    extra ``hour``/``bucket`` columns drop out downstream.
+
+    Args:
+        location: Parquet dataset directory, e.g. ``data/book``.
+
+    Returns:
+        Lazy frame over every part file found under any present layout.
+
+    Raises:
+        FileNotFoundError: If the directory holds no partition files at all.
+    """
+    root = Path(location)
+    frames = [
+        pl.scan_parquet(f"{location}/**/{key}=*/asset_id=*/*.parquet", hive_partitioning=True)
+        for key in _TIME_KEYS
+        if any(root.glob(f"**/{key}=*/asset_id=*/*.parquet"))
+    ]
+    if not frames:
+        raise FileNotFoundError(f"no parquet partitions under {location}")
+    return frames[0] if len(frames) == 1 else pl.concat(frames, how="diagonal_relaxed")
+
+
 def load_latency(location: str, ts_col: str, with_venue: bool = False) -> pl.LazyFrame:
     """Load events from parquet and compute receive latency within the window.
 
@@ -63,7 +97,7 @@ def load_latency(location: str, ts_col: str, with_venue: bool = False) -> pl.Laz
     venue_cols = [pl.col("venue")] if with_venue else []
     out_cols = ["timestamp", "ts_diff", *(["venue"] if with_venue else [])]
     return (
-        pl.scan_parquet(location, hive_partitioning=True)
+        _scan_layouts(location)
         .select(
             pl.col(ts_col).cast(pl.Int64).alias("timestamp_ms"),
             pl.col("received_ts_ms").cast(pl.Int64).alias("received_ts_ms"),
