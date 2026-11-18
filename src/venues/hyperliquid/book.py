@@ -359,7 +359,7 @@ class OutcomeBookService(Publisher, Subscriber):
         Args:
             coin: Coin whose book was just updated.
             event: Triggering stamped event, whose transport stamps propagate
-                into the published book and its log line.
+                into the published book.
 
         ``timestamp_ms`` never moves backwards: a snapshot or delta at an older
         venue time is rejected before this point, and the published value is
@@ -381,18 +381,20 @@ class OutcomeBookService(Publisher, Subscriber):
         self.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
-        logger.debug(
-            "outcome_book conn={} seq={} received_ts={} coin={} bids={} asks={} "
-            "best_bid={} best_ask={}",
-            event.conn_id,
-            event.seq_id,
-            event.received_ts_ms,
-            coin,
-            len(book.bids),
-            len(book.asks),
-            f"{best_bid.price}/{best_bid.size}" if best_bid else "-",
-            f"{best_ask.price}/{best_ask.size}" if best_ask else "-",
-        )
+        # Per-book trace disabled: it duplicates the parquet record and adds
+        # event-loop cost at live rates. Uncomment for a local diagnosis.
+        # logger.debug(
+        #     "outcome_book conn={} seq={} received_ts={} coin={} bids={} asks={} "
+        #     "best_bid={} best_ask={}",
+        #     event.conn_id,
+        #     event.seq_id,
+        #     event.received_ts_ms,
+        #     coin,
+        #     len(book.bids),
+        #     len(book.asks),
+        #     f"{best_bid.price}/{best_bid.size}" if best_bid else "-",
+        #     f"{best_ask.price}/{best_ask.size}" if best_ask else "-",
+        # )
         self._health_log(coin, event, best_bid, best_ask)
 
     def _health_log(

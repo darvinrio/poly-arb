@@ -435,42 +435,47 @@ class L2Feed(Publisher):
             logger.debug("ignoring {} message", ignored.channel)
 
     def _log_event(self, event: FeedEvent) -> None:
-        """Log a decoded feed event with its transport stamps.
+        """Retain the per-event hook while its DEBUG traces are disabled.
 
         Args:
             event: Stamped l2 snapshot, l2 delta or l2Book snapshot.
+
+        The per-event DEBUG lines duplicate what the parquet sink records and
+        add event-loop cost at live rates. Uncomment them for a local
+        diagnosis.
         """
-        stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
-        if isinstance(event, StampedL2Snapshot):
-            logger.debug(
-                "l2_snapshot {} coin={} ts={} bids={} asks={}",
-                stamp,
-                event.coin,
-                event.time,
-                len(event.bids),
-                len(event.asks),
-            )
-        elif isinstance(event, StampedL2Update):
-            upserts = ", ".join(f"{op.p}/{op.s}" for side in event.upserts for op in side)
-            removals = ", ".join(str(index) for side in event.removals for index in side)
-            logger.debug(
-                "l2_update {} coin={} ts={} up_b={} up_a={} rem_b={} rem_a={} up=[{}] rem=[{}]",
-                stamp,
-                event.coin,
-                event.time,
-                len(event.upserts[0]),
-                len(event.upserts[1]),
-                len(event.removals[0]),
-                len(event.removals[1]),
-                upserts,
-                removals,
-            )
-        else:
-            logger.debug(
-                "l2_book {} coin={} ts={} bids={} asks={}",
-                stamp,
-                event.coin,
-                event.time,
-                len(event.bids),
-                len(event.asks),
-            )
+        # Per-event trace disabled: see the _log_event docstring.
+        # stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
+        # if isinstance(event, StampedL2Snapshot):
+        #     logger.debug(
+        #         "l2_snapshot {} coin={} ts={} bids={} asks={}",
+        #         stamp,
+        #         event.coin,
+        #         event.time,
+        #         len(event.bids),
+        #         len(event.asks),
+        #     )
+        # elif isinstance(event, StampedL2Update):
+        #     upserts = ", ".join(f"{op.p}/{op.s}" for side in event.upserts for op in side)
+        #     removals = ", ".join(str(index) for side in event.removals for index in side)
+        #     logger.debug(
+        #         "l2_update {} coin={} ts={} up_b={} up_a={} rem_b={} rem_a={} up=[{}] rem=[{}]",
+        #         stamp,
+        #         event.coin,
+        #         event.time,
+        #         len(event.upserts[0]),
+        #         len(event.upserts[1]),
+        #         len(event.removals[0]),
+        #         len(event.removals[1]),
+        #         upserts,
+        #         removals,
+        #     )
+        # else:
+        #     logger.debug(
+        #         "l2_book {} coin={} ts={} bids={} asks={}",
+        #         stamp,
+        #         event.coin,
+        #         event.time,
+        #         len(event.bids),
+        #         len(event.asks),
+        #     )

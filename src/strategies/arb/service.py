@@ -93,9 +93,10 @@ class ArbDetectService(Publisher, Subscriber):
         Args:
             index: Index of the pair to evaluate.
 
-        The evaluation aborts with a DEBUG line while any leg lacks a book or
-        an ask side. Once priced, the DEBUG line tracks cost/edge/size/state
-        for the human-verifiable live run, then a satisfied armed pair fires.
+        The evaluation aborts while any leg lacks a book or an ask side. The
+        per-evaluation DEBUG traces are commented out because they dominated
+        the live-match log volume; uncomment them for a local diagnosis. A
+        satisfied armed pair still fires.
         """
         pair = self._pairs[index]
         legs: list[SignalLeg] = []
@@ -104,20 +105,22 @@ class ArbDetectService(Publisher, Subscriber):
         for leg in pair.legs:
             book = self._books.get((leg.venue, leg.asset_id))
             if book is None:
-                logger.debug(
-                    "pair {} incomplete: {} {} has no book yet",
-                    pair.id,
-                    leg.venue,
-                    leg.asset_id[:_ID_PREVIEW_CHARS],
-                )
+                # Per-evaluation trace disabled: see the _evaluate docstring.
+                # logger.debug(
+                #     "pair {} incomplete: {} {} has no book yet",
+                #     pair.id,
+                #     leg.venue,
+                #     leg.asset_id[:_ID_PREVIEW_CHARS],
+                # )
                 return
             if not book.asks:
-                logger.debug(
-                    "pair {} incomplete: {} {} ask side empty",
-                    pair.id,
-                    leg.venue,
-                    leg.asset_id[:_ID_PREVIEW_CHARS],
-                )
+                # Per-evaluation trace disabled: see the _evaluate docstring.
+                # logger.debug(
+                #     "pair {} incomplete: {} {} ask side empty",
+                #     pair.id,
+                #     leg.venue,
+                #     leg.asset_id[:_ID_PREVIEW_CHARS],
+                # )
                 return
             top = book.asks[0]
             legs.append(
@@ -137,21 +140,23 @@ class ArbDetectService(Publisher, Subscriber):
         condition_met = cost < pair.target - pair.edge - pair.fee_buffer
         size_ok = size >= pair.min_size
         armed = self._arm_if_due(index, _now_ms())
-        state = "armed" if armed else "cooldown"
-        logger.debug(
-            "pair {} cost={} target={} edge={} fee_buffer={} size={} min_size={}"
-            " cond={} size_ok={} state={}",
-            pair.id,
-            cost,
-            pair.target,
-            pair.edge,
-            pair.fee_buffer,
-            size,
-            pair.min_size,
-            condition_met,
-            size_ok,
-            state,
-        )
+        # Per-pair evaluation trace disabled: it was the single largest source
+        # of live-match log volume. Uncomment for a local diagnosis.
+        # state = "armed" if armed else "cooldown"
+        # logger.debug(
+        #     "pair {} cost={} target={} edge={} fee_buffer={} size={} min_size={}"
+        #     " cond={} size_ok={} state={}",
+        #     pair.id,
+        #     cost,
+        #     pair.target,
+        #     pair.edge,
+        #     pair.fee_buffer,
+        #     size,
+        #     pair.min_size,
+        #     condition_met,
+        #     size_ok,
+        #     state,
+        # )
         if condition_met and size_ok and armed:
             self._fire(index, pair, legs, cost, size)
 

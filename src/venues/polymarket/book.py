@@ -395,13 +395,13 @@ class ClobBookService(Publisher, Subscriber):
             self.publish(ClobBookResync(assets=(asset_id,), reason=f"crossed book on {asset_id}"))
 
     def _publish(self, asset_id: str, timestamp: str, event: FeedEvent) -> None:
-        """Build, publish and log the full book for one asset.
+        """Build and publish the full book for one asset.
 
         Args:
             asset_id: Asset whose book was just updated.
             timestamp: Raw feed timestamp of the triggering event.
             event: Triggering stamped event, whose transport stamps propagate
-                into the published book and its log line.
+                into the published book.
 
         ``timestamp_ms`` never moves backwards: the published value is clamped
         against the previous publish so a late snapshot cannot regress the
@@ -423,18 +423,20 @@ class ClobBookService(Publisher, Subscriber):
         self.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
-        logger.debug(
-            "clob_book conn={} seq={} received_ts={} asset={} bids={} asks={} "
-            "best_bid={} best_ask={}",
-            event.conn_id,
-            event.seq_id,
-            event.received_ts_ms,
-            asset_id[:16],
-            len(book.bids),
-            len(book.asks),
-            f"{best_bid.price}/{best_bid.size}" if best_bid else "-",
-            f"{best_ask.price}/{best_ask.size}" if best_ask else "-",
-        )
+        # Per-book trace disabled: it was a high-volume live-match log line.
+        # Uncomment for a local diagnosis.
+        # logger.debug(
+        #     "clob_book conn={} seq={} received_ts={} asset={} bids={} asks={} "
+        #     "best_bid={} best_ask={}",
+        #     event.conn_id,
+        #     event.seq_id,
+        #     event.received_ts_ms,
+        #     asset_id[:16],
+        #     len(book.bids),
+        #     len(book.asks),
+        #     f"{best_bid.price}/{best_bid.size}" if best_bid else "-",
+        #     f"{best_ask.price}/{best_ask.size}" if best_ask else "-",
+        # )
         self._health_log(asset_id, event, best_bid, best_ask)
 
     def _health_log(

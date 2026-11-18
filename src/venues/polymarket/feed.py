@@ -17,7 +17,6 @@ from src.core.service import Publisher, ServiceMessages, Subscriber
 from src.venues.polymarket.book import ClobBookResync
 from src.venues.polymarket.models import (
     BookEvent,
-    PriceChangeEvent,
     PublishedFeedEvent,
     StampedBookEvent,
     StampedPriceChangeEvent,
@@ -396,28 +395,34 @@ class ClobMarketFeed(Publisher, Subscriber):
         return []
 
     def _log_event(self, event: PublishedFeedEvent) -> None:
-        """Log a decoded feed event with its transport stamps.
+        """Emit the rare per-event warning a decoded feed event can require.
 
         Args:
             event: Stamped book snapshot, price change or tick size change event.
+
+        The per-event book and price-change DEBUG traces are commented out:
+        at live-match rates they were the dominant event-loop cost. Uncomment
+        them for a local diagnosis.
         """
         stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
-        if isinstance(event, BookEvent):
-            logger.debug(
-                "book {} asset={} ts={} bids={} asks={}",
-                stamp,
-                event.asset_id,
-                event.timestamp,
-                len(event.bids),
-                len(event.asks),
-            )
-        elif isinstance(event, PriceChangeEvent):
-            changes = "; ".join(
-                f"{change.asset_id[:8]} {change.side} {change.price} {change.size}"
-                for change in event.price_changes
-            )
-            logger.debug("price_change {} ts={} {}", stamp, event.timestamp, changes)
-        else:
+        # Per-event trace disabled: see the _log_event docstring.
+        # Re-add PriceChangeEvent to the imports when uncommenting.
+        # if isinstance(event, BookEvent):
+        #     logger.debug(
+        #         "book {} asset={} ts={} bids={} asks={}",
+        #         stamp,
+        #         event.asset_id,
+        #         event.timestamp,
+        #         len(event.bids),
+        #         len(event.asks),
+        #     )
+        # elif isinstance(event, PriceChangeEvent):
+        #     changes = "; ".join(
+        #         f"{change.asset_id[:8]} {change.side} {change.price} {change.size}"
+        #         for change in event.price_changes
+        #     )
+        #     logger.debug("price_change {} ts={} {}", stamp, event.timestamp, changes)
+        if isinstance(event, TickSizeChangeEvent):
             logger.warning(
                 "tick_size_change {} asset={} ts={} {} -> {}",
                 stamp,
