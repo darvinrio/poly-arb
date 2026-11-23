@@ -34,7 +34,7 @@ from src.sinks.parquet.schema import polars_schema, row_builder
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""
 
-DEFAULT_FLUSH_ROWS: int = 10_000
+DEFAULT_FLUSH_ROWS: int = 100_000
 """Sink-wide rows buffered across all partitions before a flush-all."""
 
 DEFAULT_PARTITION_S: int = 300
