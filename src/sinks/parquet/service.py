@@ -33,6 +33,11 @@ from src.core.bus import EventBus
 from src.core.service import Subscriber
 from src.sinks.parquet.columns import ColumnPlan, RowBuffer, compile_column_plan
 from src.sinks.parquet.schema import polars_schema, row_builder
+from src.venues.hyperliquid.models import (
+    StampedL2BookSnapshot,
+    StampedL2Snapshot,
+    StampedL2Update,
+)
 from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
 
 DATA_DIR: Path = Path("data")
@@ -94,6 +99,9 @@ _COMPACT_MODELS: tuple[type[msgspec.Struct], ...] = (
     Book,
     StampedPriceChangeEvent,
     StampedBookEvent,
+    StampedL2Snapshot,
+    StampedL2Update,
+    StampedL2BookSnapshot,
 )
 """Models buffered as flat typed columns instead of legacy dict rows.
 
