@@ -33,6 +33,7 @@ from src.core.bus import EventBus
 from src.core.service import Subscriber
 from src.sinks.parquet.columns import ColumnPlan, RowBuffer, compile_column_plan
 from src.sinks.parquet.schema import polars_schema, row_builder
+from src.venues.polymarket.models import StampedPriceChangeEvent
 
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""
@@ -89,7 +90,7 @@ type _PartitionKey = tuple[type[msgspec.Struct], str | None, str, str]
 type _PartitionBuffer = list[dict[str, object]] | RowBuffer
 """Buffered rows for one partition: legacy column dicts or a flat column buffer."""
 
-_COMPACT_MODELS: tuple[type[msgspec.Struct], ...] = (Book,)
+_COMPACT_MODELS: tuple[type[msgspec.Struct], ...] = (Book, StampedPriceChangeEvent)
 """Models buffered as flat typed columns instead of legacy dict rows.
 
 Migrated model by model under spec 022; every other model keeps the legacy
