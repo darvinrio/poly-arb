@@ -33,6 +33,8 @@ from src.core.bus import EventBus
 from src.core.service import Subscriber
 from src.sinks.parquet.columns import ColumnPlan, RowBuffer, compile_column_plan
 from src.sinks.parquet.schema import polars_schema, row_builder
+from src.strategies.arb.models import ArbSignal
+from src.strategies.arb_exec.models import ExecutionReport, ExposureReport
 from src.venues.hyperliquid.models import (
     StampedL2BookSnapshot,
     StampedL2Snapshot,
@@ -102,6 +104,9 @@ _COMPACT_MODELS: tuple[type[msgspec.Struct], ...] = (
     StampedL2Snapshot,
     StampedL2Update,
     StampedL2BookSnapshot,
+    ArbSignal,
+    ExecutionReport,
+    ExposureReport,
 )
 """Models buffered as flat typed columns instead of legacy dict rows.
 
