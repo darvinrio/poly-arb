@@ -296,7 +296,7 @@ class OutcomeBookService(Publisher, Subscriber):
             coin: Coin whose book was just updated.
             event: Triggering stamped event.
 
-        A crossed book (best bid at or above best ask) is never published:
+        A crossed book (best bid strictly above best ask) is never published:
         downstream pricing must not see a state the venue cannot produce. The
         levels are cleared, the coin is unprimed so later deltas cannot rebuild
         it, and the crossing is logged once per transition. Recovery is logged
@@ -330,8 +330,10 @@ class OutcomeBookService(Publisher, Subscriber):
             coin: Coin whose maintained levels are checked.
 
         Returns:
-            ``(best_bid, best_ask)`` when both sides exist and the bid is at or
-            above the ask, otherwise None.
+            ``(best_bid, best_ask)`` when both sides exist and the bid is above
+            the ask, otherwise None. A locked top (bid equal to ask) is not
+            treated as crossed: the venue publishes that state transiently and
+            its top ask is still the price a buyer would pay.
         """
         bids = self._bids[coin]
         asks = self._asks[coin]
@@ -339,7 +341,7 @@ class OutcomeBookService(Publisher, Subscriber):
             return None
         best_bid = max(bids)
         best_ask = min(asks)
-        if best_bid < best_ask:
+        if best_bid <= best_ask:
             return None
         return best_bid, best_ask
 
