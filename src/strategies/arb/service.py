@@ -3,10 +3,12 @@
 The detector is detector-only: it holds no timers and judges no staleness —
 freshness is downstream's call via the per-leg stamps. For every book update it
 re-evaluates each pair containing that asset at top of book: the long condition
-fires when ``Σ(weight_i × ask_i) < target − edge`` and the size gate passes
-(``min_i(size_i / weight_i) ≥ min_size``). Firing is edge-triggered (false→true)
-and re-arming requires the price condition to go false again plus ``cooldown_ms``
-to have elapsed since the last fire, so one arb episode yields one alert.
+fires when ``Σ(weight_i × ask_i) < target − edge − fee_buffer`` and the size gate
+passes (``min_i(size_i / weight_i) ≥ min_size``). Firing is edge-triggered
+(false→true), and a fired pair re-arms only after ``cooldown_ms`` has elapsed —
+even while the price condition stays true, so a persistent episode still yields
+a fresh signal only once per cooldown. The execution service's per-pair latch
+and in-flight guard are the duplicate protection.
 """
 
 import asyncio
@@ -91,9 +93,10 @@ class ArbDetectService(Publisher, Subscriber):
         Args:
             index: Index of the pair to evaluate.
 
-        The evaluation aborts with a DEBUG line while any leg lacks a book or
-        an ask side. Once priced, the DEBUG line tracks cost/edge/size/state
-        for the human-verifiable live run, then a satisfied armed pair fires.
+        The evaluation aborts while any leg lacks a book or an ask side. The
+        per-evaluation DEBUG traces are commented out because they dominated
+        the live-match log volume; uncomment them for a local diagnosis. A
+        satisfied armed pair still fires.
         """
         pair = self._pairs[index]
         legs: list[SignalLeg] = []
@@ -102,20 +105,22 @@ class ArbDetectService(Publisher, Subscriber):
         for leg in pair.legs:
             book = self._books.get((leg.venue, leg.asset_id))
             if book is None:
-                logger.debug(
-                    "pair {} incomplete: {} {} has no book yet",
-                    pair.id,
-                    leg.venue,
-                    leg.asset_id[:_ID_PREVIEW_CHARS],
-                )
+                # Per-evaluation trace disabled: see the _evaluate docstring.
+                # logger.debug(
+                #     "pair {} incomplete: {} {} has no book yet",
+                #     pair.id,
+                #     leg.venue,
+                #     leg.asset_id[:_ID_PREVIEW_CHARS],
+                # )
                 return
             if not book.asks:
-                logger.debug(
-                    "pair {} incomplete: {} {} ask side empty",
-                    pair.id,
-                    leg.venue,
-                    leg.asset_id[:_ID_PREVIEW_CHARS],
-                )
+                # Per-evaluation trace disabled: see the _evaluate docstring.
+                # logger.debug(
+                #     "pair {} incomplete: {} {} ask side empty",
+                #     pair.id,
+                #     leg.venue,
+                #     leg.asset_id[:_ID_PREVIEW_CHARS],
+                # )
                 return
             top = book.asks[0]
             legs.append(
@@ -132,31 +137,39 @@ class ArbDetectService(Publisher, Subscriber):
             cost += leg.weight * top.price
             sizes.append(top.size / leg.weight)
         size = min(sizes)
-        condition_met = cost < pair.target - pair.edge
+        condition_met = cost < pair.target - pair.edge - pair.fee_buffer
         size_ok = size >= pair.min_size
-        armed = self._arm_if_due(index, condition_met, _now_ms())
-        state = "armed" if armed else "cooldown"
-        logger.debug(
-            "pair {} cost={} target={} edge={} size={} min_size={} cond={} size_ok={} state={}",
-            pair.id,
-            cost,
-            pair.target,
-            pair.edge,
-            size,
-            pair.min_size,
-            condition_met,
-            size_ok,
-            state,
-        )
+        armed = self._arm_if_due(index, _now_ms())
+        # Per-pair evaluation trace disabled: it was the single largest source
+        # of live-match log volume. Uncomment for a local diagnosis.
+        # state = "armed" if armed else "cooldown"
+        # logger.debug(
+        #     "pair {} cost={} target={} edge={} fee_buffer={} size={} min_size={}"
+        #     " cond={} size_ok={} state={}",
+        #     pair.id,
+        #     cost,
+        #     pair.target,
+        #     pair.edge,
+        #     pair.fee_buffer,
+        #     size,
+        #     pair.min_size,
+        #     condition_met,
+        #     size_ok,
+        #     state,
+        # )
         if condition_met and size_ok and armed:
             self._fire(index, pair, legs, cost, size)
 
-    def _arm_if_due(self, index: int, condition_met: bool, now_ms: int) -> bool:
-        """Re-arm a fired pair once the condition is false and the cooldown elapsed.
+    def _arm_if_due(self, index: int, now_ms: int) -> bool:
+        """Re-arm a fired pair once its cooldown has elapsed.
+
+        A pair re-arms on time alone, even while the price condition stays true.
+        The execution service's per-pair latch and in-flight guard are the
+        duplicate protection, so a persistent condition produces at most one new
+        signal per cooldown instead of being suppressed for the rest of the run.
 
         Args:
             index: Index of the pair to re-arm.
-            condition_met: Whether the long price condition holds in this evaluation.
             now_ms: Local epoch milliseconds of this evaluation.
 
         Returns:
@@ -165,11 +178,7 @@ class ArbDetectService(Publisher, Subscriber):
         if self._armed[index]:
             return True
         last_fire_ms = self._last_fire_ms[index]
-        if (
-            not condition_met
-            and last_fire_ms is not None
-            and now_ms - last_fire_ms >= self._pairs[index].cooldown_ms
-        ):
+        if last_fire_ms is not None and now_ms - last_fire_ms >= self._pairs[index].cooldown_ms:
             logger.debug("pair {} re-armed after cooldown", self._pairs[index].id)
             self._armed[index] = True
             return True

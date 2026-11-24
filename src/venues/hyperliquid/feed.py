@@ -36,10 +36,42 @@ from src.venues.hyperliquid.models import (
 
 WS_URL: Final = "wss://api.hyperliquid.xyz/ws"
 PING_INTERVAL_S: Final = 30.0
+PONG_DEADLINE_S: Final = 2 * PING_INTERVAL_S
 RECONNECT_START_S: Final = 2.0
 RECONNECT_MAX_S: Final = 30.0
 RECONNECT_MULTIPLIER: Final = 2.0
 STABLE_CONNECTION_S: Final = 60.0
+
+
+class FeedProtocolError(Exception):
+    """Raised when the venue answers with a message the feed cannot safely accept."""
+
+
+class _AckSubscription(msgspec.Struct, frozen=True):
+    """Subscription body of a ``subscriptionResponse`` envelope."""
+
+    coin: str = ""
+
+
+class _AckData(msgspec.Struct, frozen=True):
+    """Data body of a ``subscriptionResponse`` envelope."""
+
+    subscription: _AckSubscription | None = None
+
+
+class _AckEnvelope(msgspec.Struct, frozen=True):
+    """Minimal ``subscriptionResponse`` shape used to record acknowledged coins."""
+
+    data: _AckData | None = None
+
+
+def _now_ms() -> int:
+    """Return the local epoch time in milliseconds.
+
+    Returns:
+        Current epoch milliseconds, matching the feed arrival-stamp convention.
+    """
+    return time.time_ns() // 1_000_000
 
 
 def normalize_coin(arg: str) -> str:
@@ -103,15 +135,49 @@ class L2Feed(Publisher):
         self._coins = list(coins)
         self._conn_id = ""
         self._seq_id = 0
+        self._last_message_ts_ms = 0
+        self._last_pong_ts_ms = 0
+        self._last_book_ts_ms = 0
+        self._acked_coins: set[str] = set()
+        self._malformed_messages = 0
+
+    @property
+    def last_message_ts_ms(self) -> int:
+        """Epoch milliseconds of the most recent websocket message, or 0 before the first.
+
+        Returns:
+            Arrival timestamp of the newest message, including pongs and errors.
+        """
+        return self._last_message_ts_ms
+
+    @property
+    def last_book_ts_ms(self) -> int:
+        """Venue milliseconds of the most recent l2 snapshot or delta, or 0 before the first.
+
+        Returns:
+            The ``time`` field of the newest book-bearing message.
+        """
+        return self._last_book_ts_ms
+
+    @property
+    def acked_coins(self) -> frozenset[str]:
+        """Coins the venue acknowledged with a ``subscriptionResponse`` on this connection.
+
+        Returns:
+            Coins acknowledged since the current connection opened.
+        """
+        return frozenset(self._acked_coins)
 
     async def run(self) -> None:
         """Connect, subscribe and stream events until cancelled, reconnecting with backoff.
 
-        On any websocket or OS-level failure the feed waits out an exponential
-        backoff (reset after a stable connection) and resubscribes; the fresh
-        l2 snapshot on reconnect rebuilds the book state. Each successful
-        connection gets a fresh ``conn_id`` and restarts the ``seq_id`` counter
-        at 0, so stamped events identify the connection they arrived on.
+        On any websocket, OS-level or protocol failure the feed waits out an
+        exponential backoff (reset after a stable connection) and resubscribes;
+        the fresh l2 snapshot on reconnect rebuilds the book state. Each
+        successful connection gets a fresh ``conn_id`` and restarts the
+        ``seq_id`` counter at 0, so stamped events identify the connection they
+        arrived on. A subscription error is a fatal connection error, never a
+        warning that leaves a silently unsubscribed feed running.
         """
         backoff = RECONNECT_START_S
         while True:
@@ -120,6 +186,10 @@ class L2Feed(Publisher):
                 async with connect(WS_URL) as ws:
                     self._conn_id = uuid4().hex[:8]
                     self._seq_id = 0
+                    now_ms = _now_ms()
+                    self._last_message_ts_ms = now_ms
+                    self._last_pong_ts_ms = now_ms
+                    self._acked_coins.clear()
                     logger.info("connected to {} conn={}", WS_URL, self._conn_id)
                     await self._subscribe(ws)
                     pinger = asyncio.create_task(self._ping_loop(ws))
@@ -129,6 +199,8 @@ class L2Feed(Publisher):
                         pinger.cancel()
                         with suppress(asyncio.CancelledError):
                             await pinger
+            except FeedProtocolError as exc:
+                logger.warning("feed protocol error; resubscribing: {}", exc)
             except (WebSocketException, OSError) as exc:
                 logger.warning("disconnected: {}", exc)
             else:
@@ -155,14 +227,29 @@ class L2Feed(Publisher):
         )
 
     async def _ping_loop(self, ws: ClientConnection) -> None:
-        """Send an application-level ping every interval to keep the connection alive.
+        """Send an application-level ping and require a pong within two intervals.
 
         Args:
             ws: The websocket connection to ping.
+
+        A half-open connection accepts sends but silently stops delivering
+        messages. When no pong has arrived within two ping intervals the socket
+        is closed so the reconnect loop replaces it instead of leaving the feed
+        looking alive.
         """
         while True:
             await asyncio.sleep(PING_INTERVAL_S)
             await ws.send(_encode_text(PingRequest()))
+            quiet_ms = _now_ms() - self._last_pong_ts_ms
+            if quiet_ms >= int(PONG_DEADLINE_S * 1000):
+                logger.warning(
+                    "no pong from {} for {} ms (conn={}); closing to resubscribe",
+                    WS_URL,
+                    quiet_ms,
+                    self._conn_id,
+                )
+                await ws.close(code=1000, reason="pong deadline")
+                return
 
     async def _stream(self, ws: ClientConnection) -> None:
         """Decode and log every incoming feed message.
@@ -186,16 +273,23 @@ class L2Feed(Publisher):
                 websocket read.
 
         Pongs and subscription acks consume no sequence numbers; each decoded
-        event takes the next ``seq_id`` in order.
+        event takes the next ``seq_id`` in order. Every message, including a
+        pong or an undecodable payload, advances the feed liveness stamp.
         """
+        self._last_message_ts_ms = received_ts_ms
         text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         envelope = self._decode(text)
         if envelope is None:
             self._log_undecodable(text)
             return
+        if isinstance(envelope, PongEvent):
+            self._last_pong_ts_ms = received_ts_ms
+        if isinstance(envelope, SubscriptionResponseEvent):
+            self._record_ack(text)
         event = self._unwrap(envelope, text)
         if event is None:
             return
+        self._last_book_ts_ms = event.time
         stamped = self._stamp(event, self._seq_id, received_ts_ms)
         self._seq_id += 1
         self._log_event(stamped)
@@ -215,6 +309,23 @@ class L2Feed(Publisher):
         except msgspec.DecodeError:
             return None
 
+    def _record_ack(self, text: str) -> None:
+        """Record the coin acknowledged by a subscription-response envelope.
+
+        Args:
+            text: Raw JSON text of the subscription response.
+        """
+        try:
+            ack = msgspec.json.decode(text, type=_AckEnvelope)
+        except msgspec.DecodeError:
+            logger.debug("subscription ack without a decodable body: {}", text[:120])
+            return
+        subscription = ack.data.subscription if ack.data is not None else None
+        coin = subscription.coin if subscription is not None else ""
+        if coin:
+            self._acked_coins.add(coin)
+        logger.debug("subscription ack: {} coin={}", text[:120], coin or "-")
+
     def _unwrap(self, envelope: WireEnvelope, text: str) -> WireEvent | None:
         """Convert a decoded envelope into a stampable wire event.
 
@@ -226,11 +337,7 @@ class L2Feed(Publisher):
             The unwrapped wire event, or None for control messages (pong, ack)
             and malformed l2 payloads, which consume no sequence number.
         """
-        if isinstance(envelope, PongEvent):
-            logger.debug("pong")
-            return None
-        if isinstance(envelope, SubscriptionResponseEvent):
-            logger.debug("subscription ack: {}", text[:120])
+        if isinstance(envelope, (PongEvent, SubscriptionResponseEvent)):
             return None
         if isinstance(envelope, L2BookEvent):
             return L2BookSnapshot(
@@ -242,7 +349,8 @@ class L2Feed(Publisher):
         snapshot = envelope.data.s
         delta = envelope.data.u
         if snapshot is not None and delta is not None:
-            logger.warning("l2 message with both snapshot and delta: {}", text[:200])
+            self._malformed_messages += 1
+            logger.debug("l2 message with both snapshot and delta: {}", text[:200])
             return None
         if snapshot is not None:
             return L2Snapshot(
@@ -253,7 +361,8 @@ class L2Feed(Publisher):
             )
         if delta is not None:
             return L2Update(coin=delta.c, time=delta.t, upserts=delta.l, removals=delta.r)
-        logger.warning("l2 message with neither snapshot nor delta: {}", text[:200])
+        self._malformed_messages += 1
+        logger.debug("l2 message with neither snapshot nor delta: {}", text[:200])
         return None
 
     def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> FeedEvent:
@@ -301,58 +410,72 @@ class L2Feed(Publisher):
         """Log a message that matched no known shape.
 
         Out-of-scope channels (e.g. trades) are ignored at debug level; a failed
-        l2/l2Book decode or a server error is a real problem and warns.
+        l2/l2Book decode is a real problem and warns. A server error, including
+        a rejected subscription, is fatal for the connection because a feed
+        that is not subscribed must reconnect rather than look healthy.
 
         Args:
             text: Raw JSON text of the message.
+
+        Raises:
+            FeedProtocolError: If the message is an error channel envelope.
         """
         try:
             ignored = msgspec.json.decode(text, type=IgnoredEnvelope)
         except msgspec.DecodeError:
+            self._malformed_messages += 1
             logger.warning("undecodable message: {}", text[:200])
             return
-        if ignored.channel in {"l2", "l2Book", "error"}:
+        if ignored.channel == "error":
+            raise FeedProtocolError(f"venue error channel: {text[:200]}")
+        if ignored.channel in {"l2", "l2Book"}:
+            self._malformed_messages += 1
             logger.warning("failed to decode {} message: {}", ignored.channel, text[:200])
         else:
             logger.debug("ignoring {} message", ignored.channel)
 
     def _log_event(self, event: FeedEvent) -> None:
-        """Log a decoded feed event with its transport stamps.
+        """Retain the per-event hook while its DEBUG traces are disabled.
 
         Args:
             event: Stamped l2 snapshot, l2 delta or l2Book snapshot.
+
+        The per-event DEBUG lines duplicate what the parquet sink records and
+        add event-loop cost at live rates. Uncomment them for a local
+        diagnosis.
         """
-        stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
-        if isinstance(event, StampedL2Snapshot):
-            logger.info(
-                "l2_snapshot {} coin={} ts={} bids={} asks={}",
-                stamp,
-                event.coin,
-                event.time,
-                len(event.bids),
-                len(event.asks),
-            )
-        elif isinstance(event, StampedL2Update):
-            upserts = ", ".join(f"{op.p}/{op.s}" for side in event.upserts for op in side)
-            removals = ", ".join(str(index) for side in event.removals for index in side)
-            logger.debug(
-                "l2_update {} coin={} ts={} up_b={} up_a={} rem_b={} rem_a={} up=[{}] rem=[{}]",
-                stamp,
-                event.coin,
-                event.time,
-                len(event.upserts[0]),
-                len(event.upserts[1]),
-                len(event.removals[0]),
-                len(event.removals[1]),
-                upserts,
-                removals,
-            )
-        else:
-            logger.info(
-                "l2_book {} coin={} ts={} bids={} asks={}",
-                stamp,
-                event.coin,
-                event.time,
-                len(event.bids),
-                len(event.asks),
-            )
+        # Per-event trace disabled: see the _log_event docstring.
+        # stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
+        # if isinstance(event, StampedL2Snapshot):
+        #     logger.debug(
+        #         "l2_snapshot {} coin={} ts={} bids={} asks={}",
+        #         stamp,
+        #         event.coin,
+        #         event.time,
+        #         len(event.bids),
+        #         len(event.asks),
+        #     )
+        # elif isinstance(event, StampedL2Update):
+        #     upserts = ", ".join(f"{op.p}/{op.s}" for side in event.upserts for op in side)
+        #     removals = ", ".join(str(index) for side in event.removals for index in side)
+        #     logger.debug(
+        #         "l2_update {} coin={} ts={} up_b={} up_a={} rem_b={} rem_a={} up=[{}] rem=[{}]",
+        #         stamp,
+        #         event.coin,
+        #         event.time,
+        #         len(event.upserts[0]),
+        #         len(event.upserts[1]),
+        #         len(event.removals[0]),
+        #         len(event.removals[1]),
+        #         upserts,
+        #         removals,
+        #     )
+        # else:
+        #     logger.debug(
+        #         "l2_book {} coin={} ts={} bids={} asks={}",
+        #         stamp,
+        #         event.coin,
+        #         event.time,
+        #         len(event.bids),
+        #         len(event.asks),
+        #     )

@@ -8,9 +8,10 @@ shares. This module owns that read: the base URL, the response envelope, the
 cursor walk and its fail-closed parsing. No request is ever retried.
 
 The endpoint applies its own defaults: a 0.1-share ``TOKENS`` dust floor and
-exclusion of archived markets. A smaller or archived holding is simply absent
-from the answer, so callers that promise every requested asset must fill those
-with zero. The answer is a server-side index, not the authoritative on-chain
+exclusion of archived markets. This module asks for both to be disabled —
+``filter_amount=0`` and ``include_archived=true`` — so a sub-0.1 or archived
+holding is still visible, rather than being absent and therefore indistinguishable
+from flat. The answer is a server-side index, not the authoritative on-chain
 balance, so a very fresh fill may not appear yet.
 """
 
@@ -35,8 +36,17 @@ POSITIONS_PATH: Final = "/v2/positions"
 POSITIONS_PAGE_LIMIT: Final = 1000
 """Largest page the endpoint serves; the cursor carries it across the walk."""
 
+POSITIONS_MAX_PAGES: Final = 20
+"""Upper bound on the cursor walk; a longer answer is refused, not truncated."""
+
 OPEN_STATUS: Final = "OPEN"
 """The open-book status; a superset that still includes redeemable winners."""
+
+ZERO_DUST_FLOOR: Final = "0"
+"""``filter_amount`` value that disables the endpoint's 0.1-share dust floor."""
+
+INCLUDE_ARCHIVED: Final = "true"
+"""``include_archived`` value that keeps holdings on archived markets visible."""
 
 
 class Position(Struct):
@@ -67,7 +77,10 @@ def parse_positions_page(body: object) -> PositionsPage:
     ``token_id`` and ``current_size`` must decode to a string and a ``Decimal``.
     A negative size is rejected rather than treated as flat, because an
     inventory answer this module cannot interpret must never read as "no
-    holding".
+    holding". The Data API documents ``data: null`` as an empty page (a
+    documented miss, never an error), so a null payload with a pagination
+    envelope is read as no rows; a null payload without that envelope is still
+    an unreadable answer.
 
     Args:
         body: Decoded ``GET /v2/positions`` response body.
@@ -79,6 +92,10 @@ def parse_positions_page(body: object) -> PositionsPage:
         ExecutionError: If the body is not the expected ``{data, pagination}``
             shape or any row carries a negative size.
     """
+    if isinstance(body, dict) and body.get("data") is None:
+        if "pagination" not in body:
+            raise ExecutionError(f"unexpected positions response shape: {body!r}")
+        body = {**body, "data": []}
     try:
         page = msgspec.convert(body, type=PositionsPage)
     except msgspec.ValidationError as exc:
@@ -100,13 +117,17 @@ async def fetch_positions(
 ) -> dict[str, Decimal]:
     """Read every open position for one wallet, walking the cursor to the end.
 
-    The first page is anchored on ``user`` with ``status=OPEN`` and the largest
-    page size; each following page sends the same ``user`` anchor with the
-    previous page's ``next_cursor``. The walk stops only on a null cursor, so a
-    truncated answer is impossible: a page claiming more data without a cursor,
-    a cursor without more data, or a repeated cursor is rejected. A token that
-    appears on more than one page keeps the larger size, which is the
-    conservative reading for an inventory check.
+    The first page is anchored on ``user`` with ``status=OPEN``, the largest page
+    size, ``filter_amount=0`` and ``include_archived=true``: together those
+    disable the endpoint's 0.1-share dust floor and archived-market exclusion, so
+    a small or archived holding is a row rather than an invisible absence. Each
+    following page sends the same ``user`` anchor with the previous page's
+    ``next_cursor``; the filter is carried by the cursor itself. The walk stops
+    only on a null cursor, so a truncated answer is impossible: a page claiming
+    more data without a cursor, a cursor without more data, a repeated cursor or
+    more than :data:`POSITIONS_MAX_PAGES` pages is rejected. A token that appears
+    on more than one page keeps the larger size, which is the conservative
+    reading for an inventory check.
 
     Args:
         http: The shared HTTP transport.
@@ -119,17 +140,26 @@ async def fetch_positions(
 
     Raises:
         ExecutionError: On transport failure, a non-200 response, a non-JSON
-            body, a malformed envelope or contradictory pagination.
+            body, a malformed envelope or contradictory pagination, or a walk
+            longer than the page cap.
     """
     url = base_url + POSITIONS_PATH
     params: dict[str, str] = {
         "user": user,
         "status": OPEN_STATUS,
         "limit": str(POSITIONS_PAGE_LIMIT),
+        "filter_amount": ZERO_DUST_FLOOR,
+        "include_archived": INCLUDE_ARCHIVED,
     }
     held: dict[str, Decimal] = {}
     seen_cursors: set[str] = set()
+    pages = 0
     while True:
+        if pages >= POSITIONS_MAX_PAGES:
+            raise ExecutionError(
+                f"positions walk exceeded {POSITIONS_MAX_PAGES} pages; refusing a truncated read"
+            )
+        pages += 1
         page = parse_positions_page(await _request_page(http, url, params, timeout_s))
         for position in page.data:
             previous = held.get(position.token_id)

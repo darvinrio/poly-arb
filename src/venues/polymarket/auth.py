@@ -10,11 +10,16 @@ signs every subsequent request with HMAC-SHA256 over
 The signing primitives live in :mod:`src.venues.polymarket.signing`; this module
 owns the transport-facing side: building the L1/L2 header sets, parsing the
 credential response, deriving credentials, and issuing authenticated requests
-with a classified :class:`~src.execution.client.ExecutionError` on failure. No
-request is ever retried and secrets are never logged.
+with a phase-classified failure. A failure that proves the request never reached
+the CLOB — a connection/setup error, or a 4xx refusal of a state-changing request
+— is a :class:`~src.execution.client.ExecutionRejection`; everything that may
+have reached it and left an unknown outcome — a read/write timeout, a protocol
+failure, a 5xx or a 429 — is an :class:`~src.execution.client.ExecutionError`.
+No request is ever retried and secrets are never logged.
 """
 
 import json
+import ssl
 import time
 from collections.abc import Mapping
 from typing import Any, Final
@@ -24,7 +29,7 @@ from eth_account.signers.local import LocalAccount
 from loguru import logger
 from msgspec import Struct
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.venues.polymarket.signing import (
     CHAIN_ID,
     ApiKeyAuthSignature,
@@ -49,6 +54,31 @@ DEFAULT_TIMEOUT_S: Final = 10.0
 
 _AUTH_STATUSES: Final = frozenset({401, 403})
 """HTTP statuses that mean the L2 credentials were rejected."""
+
+_MUTATING_METHODS: Final = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+"""Methods whose 4xx answer is a definitive refusal of a state-changing request."""
+
+_RATE_LIMITED_STATUS: Final = 429
+"""HTTP 429; the request may still have been accepted, so it is ambiguous."""
+
+_PRE_TRANSMISSION_ERRORS: Final = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.PoolTimeout,
+    httpx.ProxyError,
+    httpx.UnsupportedProtocol,
+    httpx.LocalProtocolError,
+    httpx.InvalidURL,
+    ssl.SSLError,
+)
+"""Failures that happen while establishing the request, before any bytes are sent.
+
+A connection refusal, a DNS or TLS handshake failure and a pool acquisition
+timeout all prove the CLOB never saw the request, so they are a rejection rather
+than an ambiguous outcome. Errors raised after the request is written — read and
+write timeouts, write/read errors and remote protocol failures — are not in this
+tuple; those may follow a partially transmitted request.
+"""
 
 
 class ApiKeyCreds(Struct):
@@ -76,6 +106,18 @@ class BalanceAllowance(Struct):
 
     balance: int
     allowances: dict[str, int]
+
+
+class ClobNotFoundError(ExecutionError):
+    """The CLOB answered HTTP 404 with its documented ``Order not found`` body.
+
+    Only that documented miss maps to this type: it is evidence that the CLOB
+    holds no record of the order, which an order-status read may report as
+    *absent*. Every other non-2xx — including a 404 with an unrecognized body, a
+    5xx and transport failures — stays a plain
+    :class:`~src.execution.client.ExecutionError`, because those say nothing
+    about whether the order exists.
+    """
 
 
 class PolymarketAuth:
@@ -258,12 +300,14 @@ async def create_api_key(
         The newly created credential triple.
 
     Raises:
-        ExecutionError: On transport failure or a non-200 response.
+        ExecutionRejection: If the create request never reached the CLOB or the
+            CLOB refused it with a 4xx.
+        ExecutionError: On an ambiguous transport failure or a 5xx/429 response.
     """
     response = await _request(
         http, "POST", base_url + CREATE_API_KEY_PATH, headers=build_l1_auth_headers(signature)
     )
-    _raise_for_status(response, CREATE_API_KEY_PATH)
+    _raise_for_status(response, CREATE_API_KEY_PATH, method="POST")
     return parse_api_key_creds(_decode(response, CREATE_API_KEY_PATH))
 
 
@@ -281,12 +325,14 @@ async def derive_api_key(
         The existing credential triple.
 
     Raises:
-        ExecutionError: On transport failure or a non-200 response.
+        ExecutionRejection: If the derive request never reached the CLOB.
+        ExecutionError: On an ambiguous transport failure, a rejected read or a
+            malformed response.
     """
     response = await _request(
         http, "GET", base_url + DERIVE_API_KEY_PATH, headers=build_l1_auth_headers(signature)
     )
-    _raise_for_status(response, DERIVE_API_KEY_PATH)
+    _raise_for_status(response, DERIVE_API_KEY_PATH, method="GET")
     return parse_api_key_creds(_decode(response, DERIVE_API_KEY_PATH))
 
 
@@ -313,7 +359,10 @@ async def create_or_derive_api_key(
         The created or existing credential triple.
 
     Raises:
-        ExecutionError: On transport failure or a non-200 derive response.
+        ExecutionRejection: If neither credential request reached the CLOB, or a
+            mutating create was refused with a 4xx.
+        ExecutionError: On an ambiguous transport failure or a non-200 derive
+            response.
     """
     signature = sign_api_key_auth(
         account, chain_id=CHAIN_ID, timestamp=int(time.time()), nonce=nonce
@@ -325,7 +374,7 @@ async def create_or_derive_api_key(
         logger.debug("created new Polymarket L2 credentials for {}", account.address)
         return parse_api_key_creds(_decode(create, CREATE_API_KEY_PATH))
     if create.status_code != 400:
-        _raise_for_status(create, CREATE_API_KEY_PATH)
+        _raise_for_status(create, CREATE_API_KEY_PATH, method="POST")
     logger.debug("Polymarket L2 credentials already exist; deriving")
     return await derive_api_key(http, signature, base_url=base_url)
 
@@ -344,9 +393,16 @@ async def authenticated_request(
     """Issue one L2-authenticated request and return its decoded JSON body.
 
     The body is serialized exactly as HMAC signs it (compact separators) so the
-    signature always matches what is sent. A 401/403 is reported as an
-    authentication failure naming the path; every other non-2xx carries the
-    CLOB's error message. The request is attempted exactly once.
+    signature always matches what is sent; the JSON content type is added after
+    signing because the HMAC covers the timestamp, method, path and body, never
+    the headers. A request that provably never reached the CLOB is reported as
+    :class:`~src.execution.client.ExecutionRejection`: a connection/setup
+    failure, or a 4xx refusal (except 429) of a state-changing request, because
+    the server refused the request and cannot have executed it. Every ambiguous
+    outcome — a read/write timeout, a protocol failure, a 5xx or a 429 — stays an
+    :class:`~src.execution.client.ExecutionError`. A read-side 401/403 and every
+    other read-side 4xx are an execution error too: a failed read is not an order
+    and says nothing about a fill. The request is attempted exactly once.
 
     Args:
         http: The shared HTTP transport.
@@ -362,11 +418,15 @@ async def authenticated_request(
         The decoded JSON response body.
 
     Raises:
-        ExecutionError: On transport failure, an auth rejection or any other
-            non-2xx response.
+        ExecutionRejection: If the request never reached the CLOB — a
+            connection/setup failure, or a 4xx refusal of a POST/PUT/PATCH/DELETE.
+        ExecutionError: On an ambiguous transport failure, a read-side 4xx, a
+            5xx, a 429 or a malformed JSON body.
     """
     body = _encode_body(json_body)
     headers = auth.headers(method, path, body)
+    if body is not None:
+        headers["Content-Type"] = "application/json"
     response = await _request(
         http,
         method,
@@ -376,7 +436,7 @@ async def authenticated_request(
         body=body,
         timeout_s=timeout_s,
     )
-    _raise_for_status(response, path)
+    _raise_for_status(response, path, method=method)
     return _decode(response, path)
 
 
@@ -405,7 +465,10 @@ async def fetch_balance_allowance(
         The balance and per-spender allowances in base units.
 
     Raises:
-        ExecutionError: On transport failure, an auth rejection or a malformed body.
+        ExecutionRejection: If the request never reached the CLOB, i.e. a
+            connection or setup failure.
+        ExecutionError: On an auth rejection, an ambiguous transport failure or
+            a malformed body.
     """
     params = {"asset_type": asset_type, "signature_type": str(signature_type)}
     if token_id is not None:
@@ -441,20 +504,54 @@ async def _request(
             content=body.encode("utf-8") if body is not None else None,
             timeout=timeout_s if timeout_s is not None else DEFAULT_TIMEOUT_S,
         )
+    except _PRE_TRANSMISSION_ERRORS as exc:
+        logger.warning("CLOB {} {} never left the process: {}", method, url, exc)
+        raise ExecutionRejection(f"CLOB request failed before transmission: {exc}") from exc
     except httpx.HTTPError as exc:
-        logger.warning("CLOB {} {} transport failure: {}", method, url, exc)
+        logger.warning("CLOB {} {} transport failure after transmission: {}", method, url, exc)
         raise ExecutionError(f"CLOB transport failure: {exc}") from exc
 
 
-def _raise_for_status(response: httpx.Response, path: str) -> None:
+def _raise_for_status(response: httpx.Response, path: str, *, method: str) -> None:
+    """Raise the phase-appropriate failure for a non-success response.
+
+    The HTTP status is evidence about where the request stopped. For a mutating
+    method a 4xx (except 429) is the server refusing the request: it is a
+    definitive rejection and cannot have executed the order. For a read the same
+    status only means the read failed, so it stays an execution error. A 5xx and
+    a 429 are always ambiguous because the request may already have been applied.
+    A GET 404 carrying the documented ``Order not found`` body is the one
+    documented recordless answer, reported as :class:`ClobNotFoundError`.
+
+    Args:
+        response: The CLOB response.
+        path: Request path, for the error text.
+        method: HTTP method the request used, uppercase.
+
+    Raises:
+        ClobNotFoundError: On a GET 404 whose body is the documented order miss.
+        ExecutionRejection: On a 4xx refusal of a mutating request.
+        ExecutionError: On a read-side 4xx, a 5xx, a 429, or any other failure.
+    """
     if response.is_success:
         return
     message = _error_message(response)
-    if response.status_code in _AUTH_STATUSES:
-        logger.warning("CLOB auth rejected for {} (HTTP {})", path, response.status_code)
-        raise ExecutionError(f"CLOB authentication failed for {path}: {message}")
-    logger.warning("CLOB {} returned HTTP {}: {}", path, response.status_code, message)
-    raise ExecutionError(f"CLOB returned HTTP {response.status_code} for {path}: {message}")
+    status = response.status_code
+    mutating = method.upper() in _MUTATING_METHODS
+    if status == 404 and not mutating and "order not found" in message.lower():
+        logger.warning("CLOB has no order record for {} (HTTP 404): {}", path, message)
+        raise ClobNotFoundError(f"CLOB has no order record for {path}: {message}")
+    if status in _AUTH_STATUSES:
+        logger.warning("CLOB auth rejected for {} (HTTP {})", path, status)
+        text = f"CLOB authentication failed for {path}: {message}"
+        if mutating:
+            raise ExecutionRejection(text)
+        raise ExecutionError(text)
+    if mutating and 400 <= status < 500 and status != _RATE_LIMITED_STATUS:
+        logger.warning("CLOB refused {} {} (HTTP {}): {}", method, path, status, message)
+        raise ExecutionRejection(f"CLOB refused {method} {path} with HTTP {status}: {message}")
+    logger.warning("CLOB {} returned HTTP {}: {}", path, status, message)
+    raise ExecutionError(f"CLOB returned HTTP {status} for {path}: {message}")
 
 
 def _error_message(response: httpx.Response) -> str:

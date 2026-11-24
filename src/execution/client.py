@@ -20,7 +20,10 @@ answer it.
 Account-level USDC balances and held positions are not that kind of capability:
 every execution client must answer :meth:`ExecutionClient.available_balance` and
 :meth:`ExecutionClient.open_positions`, because an armed run refuses to trade a
-venue whose balance or inventory it cannot read.
+venue whose balance or inventory it cannot read. Seeing the *whole* account is a
+separate optional seam, declared by :class:`AccountPositions`, because only some
+venues can report every instrument the account holds rather than just the ones
+the run configured.
 """
 
 from collections.abc import Mapping, Sequence
@@ -161,6 +164,36 @@ class ExecutionClient(Protocol):
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""
+        ...
+
+
+@runtime_checkable
+class AccountPositions(Protocol):
+    """Optional seam for venues that can report the account's whole inventory.
+
+    Declared separately from :class:`ExecutionClient` because only some venues
+    expose an account-wide position read. An armed run uses it to refuse a
+    non-flat account as a whole, rather than only the instruments its config
+    happens to name: inventory the run did not expect is still inventory the
+    venues would let it trade over.
+    """
+
+    async def all_positions(self) -> Mapping[str, Decimal]:
+        """Return every nonzero non-USDC instrument the account holds.
+
+        The answer is the venue's own inventory view, read fresh on every call
+        and never cached inside the client, keyed by the venue-native instrument
+        id. ``USDC`` is excluded because it is the trading balance, not a held
+        outcome. An instrument with no holding is absent rather than present as
+        zero, so an empty mapping means the venue reports a flat account.
+
+        Returns:
+            Held quantity per nonzero venue-native instrument.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed payload.
+        """
         ...
 
 

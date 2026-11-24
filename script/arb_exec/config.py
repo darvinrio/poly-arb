@@ -3,8 +3,11 @@
 The execution command consumes a superset of the detector TOML.  Subscription
 sections, detector defaults and pair declarations use the same shape as
 ``script.arb``; execution adds a finite notional target, a signal-age limit, the
-balance-ledger refresh interval, one authoritative Polymarket metadata entry per
-configured asset, and an optional ``[risk]`` section for exposure safety.
+balance-ledger refresh interval, per-attempt and per-run USDC notional caps, one
+authoritative Polymarket metadata entry per configured asset, and an optional
+``[risk]`` section for exposure safety.  The ``[arb]`` section also carries the
+per-contract fee reserve subtracted from the detector target and from every
+repair ceiling.
 
 Decoding intentionally permits an empty pair list and empty metadata list.  The
 operator-provided subscription seeds are therefore readable by the validator,
@@ -52,6 +55,15 @@ DEFAULT_MAX_UNMATCHED_USDC: Final[str] = "20"
 DEFAULT_MAX_UNMATCHED_DUST_USDC: Final[str] = "0.10"
 """Default valued residual per pair a run writes off as dust instead of repairing."""
 
+DEFAULT_MAX_PAIR_NOTIONAL: Final[str] = "25"
+"""Default USDC cap on the sum of all leg notionals in one attempt."""
+
+DEFAULT_MAX_RUN_NOTIONAL: Final[str] = "100"
+"""Default USDC cap on all admitted entry and completion notionals in a run."""
+
+DEFAULT_FEE_BUFFER: Final[str] = "0.02"
+"""Default fee reserve per contract, subtracted from the target and repair ladder."""
+
 DEFAULT_EXIT_MODE: Final[str] = "complete_else_unwind"
 """Default repair mode: complete the missing leg first, else sell the over-held one."""
 
@@ -85,6 +97,15 @@ ExitMode = Literal["complete_else_unwind", "unwind"]
 MIN_LEG_NOTIONAL_TARGET: Final[Decimal] = Decimal("1")
 """Operator-confirmed minimum cheapest-leg notional in USDC."""
 
+MIN_COOLDOWN_MS: Final[int] = 1000
+"""Minimum re-arm cooldown a binary complement pair may configure."""
+
+UNIT_WEIGHT: Final[Decimal] = Decimal(1)
+"""The only leg weight a binary ``$1`` complement pair may configure."""
+
+MAX_REPAIR_COST: Final[Decimal] = Decimal(1)
+"""Highest repair ceiling a pair may configure before the fee buffer is applied."""
+
 _UINT256_MAX: Final[int] = (1 << 256) - 1
 """Largest valid decimal ERC-1155 position id."""
 
@@ -99,6 +120,8 @@ class ExecutionConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     leg_notional_target: str = DEFAULT_LEG_NOTIONAL_TARGET
     max_signal_age_ms: str = DEFAULT_MAX_SIGNAL_AGE_MS
     balance_refresh_ms: str = DEFAULT_BALANCE_REFRESH_MS
+    max_pair_notional: str = DEFAULT_MAX_PAIR_NOTIONAL
+    max_run_notional: str = DEFAULT_MAX_RUN_NOTIONAL
 
 
 class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -106,6 +129,7 @@ class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
     edge: str = DEFAULT_EDGE
     cooldown_ms: str = DEFAULT_COOLDOWN_MS
+    fee_buffer: str = DEFAULT_FEE_BUFFER
 
 
 class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -178,18 +202,27 @@ class ArbExecConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ResolvedExecution(msgspec.Struct, frozen=True):
-    """Validated execution limits, sizing target and ledger refresh interval."""
+    """Validated execution limits, sizing target and ledger refresh interval.
+
+    ``max_pair_notional`` caps one attempt's total leg notional and
+    ``max_run_notional`` caps the run's admitted entry/completion notional; they
+    default so a directly constructed planner input keeps working.
+    """
 
     leg_notional_target: Decimal
     max_signal_age_ms: int
     balance_refresh_ms: int
+    max_pair_notional: Decimal = Decimal(DEFAULT_MAX_PAIR_NOTIONAL)
+    max_run_notional: Decimal = Decimal(DEFAULT_MAX_RUN_NOTIONAL)
 
 
 class ResolvedRisk(msgspec.Struct, frozen=True):
     """Validated exposure-safety limits.
 
     The defaults match the TOML defaults so a directly constructed service or a
-    test can override one limit without repeating the rest.
+    test can override one limit without repeating the rest. ``repair_costs`` is
+    the effective ladder after every configured rung is capped at
+    ``1 - fee_buffer``; ``fee_buffer`` is the fee reserve that produced it.
     """
 
     max_unmatched_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_USDC)
@@ -203,6 +236,7 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     repair_interval_ms: int = int(DEFAULT_REPAIR_INTERVAL_MS)
     unresolved_grace_ms: int = int(DEFAULT_UNRESOLVED_GRACE_MS)
     cancel_stuck_fak: bool = DEFAULT_CANCEL_STUCK_FAK
+    fee_buffer: Decimal = Decimal(DEFAULT_FEE_BUFFER)
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -312,6 +346,25 @@ def _parse_non_negative(raw: str, what: str) -> Decimal:
     return value
 
 
+def _parse_fee_buffer(raw: str, what: str) -> Decimal:
+    """Parse a finite fee reserve strictly between zero and one.
+
+    Args:
+        raw: Raw TOML string.
+        what: Field description used in the error message.
+
+    Returns:
+        The parsed fee buffer.
+
+    Raises:
+        ConfigError: If the value is malformed or outside ``(0, 1)``.
+    """
+    value = _parse_decimal(raw, what)
+    if value <= 0 or value >= 1:
+        raise ConfigError(f"{what} must be > 0 and < 1: {raw!r}")
+    return value
+
+
 def _parse_integer(raw: str, what: str) -> int:
     """Parse a non-negative integer from a TOML string.
 
@@ -339,7 +392,9 @@ def _parse_repair_costs(values: list[str], what: str) -> tuple[Decimal, ...]:
 
     The ladder's length is the number of repair attempts a pair receives, so it
     may not be empty, and an entry below its predecessor would make a later
-    attempt stricter than an earlier one — a misconfiguration, not a ladder.
+    attempt stricter than an earlier one — a misconfiguration, not a ladder. A
+    ceiling above ``1`` would plan a completion above the binary payout, so it
+    is rejected here rather than silently capped.
 
     Args:
         values: Raw TOML decimal strings, in attempt order.
@@ -350,13 +405,16 @@ def _parse_repair_costs(values: list[str], what: str) -> tuple[Decimal, ...]:
 
     Raises:
         ConfigError: If the array is empty, an entry is not a finite positive
-            decimal, or an entry is below its predecessor.
+            decimal, an entry is above one, or an entry is below its
+            predecessor.
     """
     if not values:
         raise ConfigError(f"{what} must be a non-empty array of decimal strings")
     costs: list[Decimal] = []
     for index, raw in enumerate(values):
         cost = _parse_positive(raw, f"{what}[{index}]")
+        if cost > MAX_REPAIR_COST:
+            raise ConfigError(f"{what}[{index}] must be <= {MAX_REPAIR_COST}: {raw!r}")
         if costs and cost < costs[-1]:
             raise ConfigError(
                 f"{what} must be non-decreasing: {what}[{index}] = {raw!r} is below {costs[-1]}"
@@ -535,7 +593,8 @@ def _validate_leg(
         The resolved leg.
 
     Raises:
-        ConfigError: If the leg id is malformed, unsubscribed or weighted invalidly.
+        ConfigError: If the leg id is malformed, unsubscribed or weighted
+            other than exactly one.
     """
     if leg.venue == "polymarket":
         asset_id = _normalize_asset_id(leg.asset)
@@ -549,6 +608,11 @@ def _validate_leg(
         if asset_id not in coins:
             raise ConfigError(f"pair {pair_id} leg coin not in hyperliquid.coins: {leg.asset!r}")
     weight = _parse_positive(leg.weight, f"pair {pair_id} leg {asset_id} weight")
+    if weight != UNIT_WEIGHT:
+        raise ConfigError(
+            f"pair {pair_id} leg {asset_id} weight must be exactly {UNIT_WEIGHT}:"
+            f" arb_exec supports binary $1 pairs only, got {leg.weight!r}"
+        )
     return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight)
 
 
@@ -556,15 +620,21 @@ def _validate_pair(
     pair: PairConfig,
     default_edge: Decimal,
     default_cooldown_ms: int,
+    default_fee_buffer: Decimal,
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> ResolvedPair:
     """Validate one pair's numeric fields, legs and detector defaults.
 
+    A pair must be a binary ``$1`` complement: ``target`` exactly one, ``edge``
+    non-negative and below the target, every leg weight exactly one and a
+    cooldown of at least one second.
+
     Args:
         pair: Raw pair configuration.
         default_edge: Validated ``[arb]`` default edge.
         default_cooldown_ms: Validated ``[arb]`` default cooldown.
+        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto the pair.
         assets: Subscribed canonical PM assets.
         coins: Subscribed normalized HL coins.
 
@@ -577,6 +647,11 @@ def _validate_pair(
     if len(pair.legs) < 2:
         raise ConfigError(f"pair {pair.id} needs at least 2 legs, got {len(pair.legs)}")
     target = _parse_positive(pair.target, f"pair {pair.id} target")
+    if target != UNIT_WEIGHT:
+        raise ConfigError(
+            f"pair {pair.id} target must be exactly {UNIT_WEIGHT}:"
+            f" arb_exec supports binary $1 pairs only, got {target}"
+        )
     min_size = _parse_positive(pair.min_size, f"pair {pair.id} min_size")
     max_size = _parse_positive(pair.max_size, f"pair {pair.id} max_size")
     if min_size > max_size:
@@ -586,11 +661,15 @@ def _validate_pair(
         if pair.edge is not None
         else default_edge
     )
+    if edge >= target:
+        raise ConfigError(f"pair {pair.id} edge must be < target: {edge} >= {target}")
     cooldown_ms = (
         _parse_integer(pair.cooldown_ms, f"pair {pair.id} cooldown_ms")
         if pair.cooldown_ms is not None
         else default_cooldown_ms
     )
+    if cooldown_ms < MIN_COOLDOWN_MS:
+        raise ConfigError(f"pair {pair.id} cooldown_ms must be >= {MIN_COOLDOWN_MS}: {cooldown_ms}")
     legs: list[ResolvedLeg] = []
     seen: set[tuple[Venue, str]] = set()
     for leg in pair.legs:
@@ -611,6 +690,7 @@ def _validate_pair(
         edge=edge,
         cooldown_ms=cooldown_ms,
         legs=tuple(legs),
+        fee_buffer=default_fee_buffer,
     )
 
 
@@ -618,6 +698,7 @@ def _validate_pairs(
     pairs: list[PairConfig],
     default_edge: Decimal,
     default_cooldown_ms: int,
+    default_fee_buffer: Decimal,
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> tuple[ResolvedPair, ...]:
@@ -627,6 +708,7 @@ def _validate_pairs(
         pairs: Raw pair declarations.
         default_edge: Validated ``[arb]`` default edge.
         default_cooldown_ms: Validated ``[arb]`` default cooldown.
+        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto each pair.
         assets: Subscribed canonical PM assets.
         coins: Subscribed normalized HL coins.
 
@@ -642,7 +724,11 @@ def _validate_pairs(
         if pair.id in seen_ids:
             raise ConfigError(f"duplicate pair id: {pair.id}")
         seen_ids.add(pair.id)
-        out.append(_validate_pair(pair, default_edge, default_cooldown_ms, assets, coins))
+        out.append(
+            _validate_pair(
+                pair, default_edge, default_cooldown_ms, default_fee_buffer, assets, coins
+            )
+        )
     return tuple(out)
 
 
@@ -653,10 +739,11 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
         config: Decoded execution section.
 
     Returns:
-        Resolved target, age and balance-refresh values.
+        Resolved target, age, balance-refresh and notional-cap values.
 
     Raises:
-        ConfigError: If any execution value is outside its contract.
+        ConfigError: If any execution value is outside its contract, or the
+            per-attempt cap exceeds the per-run cap.
     """
     target = _parse_decimal(config.leg_notional_target, "execution.leg_notional_target")
     if target < MIN_LEG_NOTIONAL_TARGET:
@@ -670,34 +757,56 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
         raise ConfigError(
             f"execution.balance_refresh_ms must be > 0: {config.balance_refresh_ms!r}"
         )
+    max_pair_notional = _parse_positive(config.max_pair_notional, "execution.max_pair_notional")
+    max_run_notional = _parse_positive(config.max_run_notional, "execution.max_run_notional")
+    if max_pair_notional > max_run_notional:
+        raise ConfigError(
+            "execution.max_pair_notional must be <= execution.max_run_notional:"
+            f" {max_pair_notional} > {max_run_notional}"
+        )
     return ResolvedExecution(
-        leg_notional_target=target, max_signal_age_ms=age, balance_refresh_ms=refresh_ms
+        leg_notional_target=target,
+        max_signal_age_ms=age,
+        balance_refresh_ms=refresh_ms,
+        max_pair_notional=max_pair_notional,
+        max_run_notional=max_run_notional,
     )
 
 
-def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
+def _resolve_risk(config: RiskConfig, fee_buffer: Decimal) -> ResolvedRisk:
     """Validate the risk section and convert its strings.
+
+    Every configured repair rung is kept in order but capped at
+    ``1 - fee_buffer`` so no attempt deliberately completes above a fee-adjusted
+    break-even.
 
     Args:
         config: Decoded risk section.
+        fee_buffer: Validated ``[arb]`` fee reserve per contract.
 
     Returns:
-        The resolved exposure-safety limits.
+        The resolved exposure-safety limits with the capped repair ladder.
 
     Raises:
         ConfigError: If the breaker threshold is not strictly positive, the dust
-            tolerance is negative, the exit mode is unknown, the slippage is
-            negative, the book age limit, the resolve cadence or the unresolved
-            grace is not a positive integer, or the repair ladder is empty or
-            not non-decreasing.
+            tolerance is not below the breaker, the exit mode is unknown, the
+            slippage is outside ``[0, 1)``, the book age limit, the resolve
+            cadence or the unresolved grace is not a positive integer, or the
+            repair ladder is empty, above one, or not non-decreasing.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
     dust = _parse_non_negative(config.max_unmatched_dust_usdc, "risk.max_unmatched_dust_usdc")
+    if dust >= threshold:
+        raise ConfigError(
+            f"risk.max_unmatched_dust_usdc must be < risk.max_unmatched_usdc: {dust} >= {threshold}"
+        )
     if config.exit_mode not in ("complete_else_unwind", "unwind"):
         raise ConfigError(
             f"risk.exit_mode must be 'complete_else_unwind' or 'unwind': {config.exit_mode!r}"
         )
     slippage = _parse_non_negative(config.max_exit_slippage, "risk.max_exit_slippage")
+    if slippage >= 1:
+        raise ConfigError(f"risk.max_exit_slippage must be < 1: {config.max_exit_slippage!r}")
     age = _parse_integer(config.exit_book_max_age_ms, "risk.exit_book_max_age_ms")
     if age <= 0:
         raise ConfigError(f"risk.exit_book_max_age_ms must be > 0: {config.exit_book_max_age_ms!r}")
@@ -716,7 +825,10 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
             f"risk.pending_resolve_interval_ms must be > 0: {config.pending_resolve_interval_ms!r}"
         )
     exit_mode: ExitMode = "unwind" if config.exit_mode == "unwind" else "complete_else_unwind"
-    repair_costs = _parse_repair_costs(config.repair_costs, "risk.repair_costs")
+    ceiling = MAX_REPAIR_COST - fee_buffer
+    repair_costs = tuple(
+        min(cost, ceiling) for cost in _parse_repair_costs(config.repair_costs, "risk.repair_costs")
+    )
     repair_interval_ms = _parse_integer(config.repair_interval_ms, "risk.repair_interval_ms")
     if repair_interval_ms <= 0:
         raise ConfigError(f"risk.repair_interval_ms must be > 0: {config.repair_interval_ms!r}")
@@ -737,6 +849,7 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         repair_interval_ms=repair_interval_ms,
         unresolved_grace_ms=unresolved_grace_ms,
         cancel_stuck_fak=config.cancel_stuck_fak,
+        fee_buffer=fee_buffer,
     )
 
 
@@ -802,7 +915,8 @@ def resolve(config: ArbExecConfig) -> ResolvedArbExec:
     coins = _validate_coins(config.hyperliquid.coins) if config.hyperliquid is not None else ()
     _warn_limits(len(assets), len(coins))
     execution = _resolve_execution(config.execution)
-    risk = _resolve_risk(config.risk)
+    fee_buffer = _parse_fee_buffer(config.arb.fee_buffer, "arb.fee_buffer")
+    risk = _resolve_risk(config.risk, fee_buffer)
 
     if not config.pairs:
         raise ConfigError(_incomplete_message(config))
@@ -816,6 +930,7 @@ def resolve(config: ArbExecConfig) -> ResolvedArbExec:
         config.pairs,
         default_edge,
         default_cooldown_ms,
+        fee_buffer,
         frozenset(assets),
         frozenset(coins),
     )

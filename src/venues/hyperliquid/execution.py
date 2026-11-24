@@ -43,7 +43,6 @@ from src.execution.models import (
     StandardOrder,
     TimeInForce,
 )
-from src.venues.hyperliquid.feed import normalize_coin
 from src.venues.hyperliquid.signing import sign_l1_action
 
 EXCHANGE_URL: Final = "https://api.hyperliquid.xyz/exchange"
@@ -69,6 +68,9 @@ HlTif = Literal["Alo", "Ioc", "Gtc"]
 
 TIF_WIRE: Final[dict[TimeInForce, HlTif]] = {"gtc": "Gtc", "ioc": "Ioc", "alo": "Alo"}
 """Standard time-in-force to Hyperliquid wire value."""
+
+_CANCELED_ORDER_STATUSES: Final = frozenset({"canceled", "rejected"})
+"""Per-order exchange statuses that are terminal without any fill."""
 
 
 class HlLimitType(Struct):
@@ -99,23 +101,50 @@ class HlOrder(Struct):
     c: str
 
 
+def _coin_encoding(coin: object) -> int | None:
+    """Parse an outcome coin string into its numeric encoding.
+
+    The venue writes the same outcome balance as ``+<encoding>`` in
+    ``spotClearinghouseState`` and ``#<encoding>`` in book data, so both forms
+    normalize to one number. Only ASCII decimal digits after an optional single
+    ``+`` or ``#`` prefix are accepted: signs, underscores and unicode digits
+    are refused rather than coerced by ``int``.
+
+    Args:
+        coin: Raw coin string, e.g. ``"+14740"`` or ``"#14740"``.
+
+    Returns:
+        The numeric encoding, or None when the coin is not in either form.
+    """
+    if not isinstance(coin, str):
+        return None
+    raw = coin[1:] if coin.startswith(("+", "#")) else coin
+    if not raw.isascii() or not raw.isdigit():
+        return None
+    return int(raw)
+
+
 def hl_asset_id(asset_id: str) -> int:
     """Convert a venue-native outcome coin to its Hyperliquid asset id.
 
     Args:
-        asset_id: Outcome coin, ``<encoding>`` or ``#<encoding>``, where the
-            encoding is ``10 * outcome_id + side``.
+        asset_id: Outcome coin, ``<encoding>``, ``#<encoding>`` or
+            ``+<encoding>``, where the encoding is ``10 * outcome_id + side``.
 
     Returns:
         The exchange asset id ``OUTCOME_ASSET_OFFSET + encoding``.
 
     Raises:
-        ExecutionError: If the asset id is not a non-negative integer encoding.
+        ExecutionError: If the coin is not a plain non-negative integer encoding
+            or its side digit is neither 0 nor 1.
     """
-    try:
-        encoding = int(normalize_coin(asset_id).removeprefix("#"))
-    except ValueError as exc:
-        raise ExecutionError(f"malformed asset id (expected '#<encoding>'): {asset_id!r}") from exc
+    encoding = _coin_encoding(asset_id)
+    if encoding is None:
+        raise ExecutionError(f"malformed asset id (expected '#<encoding>'): {asset_id!r}")
+    if encoding % 10 not in (0, 1):
+        raise ExecutionError(
+            f"outcome encoding must end in 0 or 1 (10 * outcome_id + side): {asset_id!r}"
+        )
     return OUTCOME_ASSET_OFFSET + encoding
 
 
@@ -370,8 +399,65 @@ def cancel_by_cloid_action(asset_id: str, cloid: str) -> dict[str, Any]:
     }
 
 
+def _response_oid(raw: object, cloid: str) -> int:
+    """Validate an order id read from an exchange response.
+
+    Args:
+        raw: The decoded ``oid`` field, normally an int.
+        cloid: Cloid the response belongs to, carried on any failure.
+
+    Returns:
+        The order id as a positive int.
+
+    Raises:
+        ExecutionError: If the id is not a positive base-10 integer.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ExecutionError(f"unexpected order id in response: {raw!r}", client_order_id=cloid)
+    try:
+        return validate_oid(raw)
+    except ExecutionError as exc:
+        raise ExecutionError(str(exc), client_order_id=cloid) from exc
+
+
+def _response_decimal(raw: object, field: str, cloid: str) -> Decimal:
+    """Read one numeric order-response field as an exact finite Decimal.
+
+    Args:
+        raw: The decoded field value.
+        field: Field name, used in error messages.
+        cloid: Cloid the response belongs to, carried on any failure.
+
+    Returns:
+        The field as a finite Decimal.
+
+    Raises:
+        ExecutionError: If the field is missing, non-numeric or non-finite.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+        raise ExecutionError(
+            f"missing numeric {field} in order status: {raw!r}", client_order_id=cloid
+        )
+    try:
+        value = Decimal(str(raw))
+    except InvalidOperation as exc:
+        raise ExecutionError(
+            f"malformed {field} in order status: {raw!r}", client_order_id=cloid
+        ) from exc
+    if not value.is_finite():
+        raise ExecutionError(f"non-finite {field} in order status: {raw!r}", client_order_id=cloid)
+    return value
+
+
 def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
     """Map one exchange response body onto a single-order result.
+
+    ``resting`` keeps the exchange oid, ``filled`` adds the fill size and
+    average price and ``error`` is a definitive rejection. A ``canceled`` or
+    ``rejected`` per-order status is terminal without a fill, so it is reported
+    as an ``error`` rather than left ambiguous. ``waitingForFill`` means the
+    order is accepted and working, so it maps to ``resting``. Any other status
+    is ambiguous and raises.
 
     Args:
         body: Decoded ``POST /exchange`` JSON body.
@@ -382,8 +468,9 @@ def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
         venue rejection string.
 
     Raises:
-        ExecutionError: If the top-level status is not ``ok`` or the response
-            does not contain exactly one per-order status.
+        ExecutionError: If the top-level status is not ``ok``, the response does
+            not contain exactly one per-order status, a per-order payload is
+            malformed, or the status is not recognized.
     """
     if body.get("status") != "ok":
         raise ExecutionError(
@@ -395,33 +482,56 @@ def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
     if not isinstance(statuses, list) or len(statuses) != 1:
         raise ExecutionError(f"unexpected order response shape: {body!r}", client_order_id=cloid)
     status = statuses[0]
+    if isinstance(status, str):
+        if status == "waitingForFill":
+            return OrderResult(status="resting", client_order_id=cloid)
+        if status in _CANCELED_ORDER_STATUSES:
+            return OrderResult(status="error", error=status, client_order_id=cloid)
+        raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
     if not isinstance(status, dict):
         raise ExecutionError(f"unexpected order status shape: {status!r}", client_order_id=cloid)
     if "resting" in status:
-        return OrderResult(
-            status="resting", oid=int(status["resting"]["oid"]), client_order_id=cloid
-        )
+        resting = status["resting"]
+        oid = resting.get("oid") if isinstance(resting, dict) else resting
+        return OrderResult(status="resting", oid=_response_oid(oid, cloid), client_order_id=cloid)
+    if "waitingForFill" in status:
+        waiting = status["waitingForFill"]
+        raw_oid = waiting.get("oid") if isinstance(waiting, dict) else None
+        oid = _response_oid(raw_oid, cloid) if raw_oid is not None else None
+        return OrderResult(status="resting", oid=oid, client_order_id=cloid)
     if "filled" in status:
         filled = status["filled"]
+        if not isinstance(filled, dict):
+            raise ExecutionError(
+                f"unexpected filled order shape: {filled!r}", client_order_id=cloid
+            )
         return OrderResult(
             status="filled",
-            oid=int(filled["oid"]),
-            filled_size=Decimal(filled["totalSz"]),
-            avg_price=Decimal(filled["avgPx"]),
+            oid=_response_oid(filled.get("oid"), cloid),
+            filled_size=_response_decimal(filled.get("totalSz"), "totalSz", cloid),
+            avg_price=_response_decimal(filled.get("avgPx"), "avgPx", cloid),
             client_order_id=cloid,
         )
     if "error" in status:
         return OrderResult(status="error", error=str(status["error"]), client_order_id=cloid)
+    if "canceled" in status:
+        reason = status["canceled"]
+        text = reason if isinstance(reason, str) and reason else "order canceled"
+        return OrderResult(status="error", error=text, client_order_id=cloid)
     raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
 
 
 def _parse_cancel_response(body: dict[str, Any], cloid: str | None) -> CancelResult:
     """Map one exchange cancel response body onto a single-cancel result.
 
-    A ``MissingOrder`` per-cancel error (``"Order was never placed, already
-    canceled, or filled."``) is an ``error`` result, not a failure: cancels are
-    idempotent, so a duplicate cancel reports the missing order rather than
-    raising.
+    A ``success`` proves the exchange accepted the cancel request; it does not
+    prove the order never filled, because an order can fill between the request
+    and its processing. A ``MissingOrder`` per-cancel error (``"Order was never
+    placed, already canceled, or filled."``) is an ``error`` result, not a
+    failure: cancels are idempotent, but the message conflates a never-placed
+    order, an already-canceled one and a filled one, so it is **not** evidence
+    of absence. Callers must resolve ``orderStatus`` (by oid or cloid) before
+    re-placing anything.
 
     Args:
         body: Decoded ``POST /exchange`` JSON body.
@@ -429,7 +539,8 @@ def _parse_cancel_response(body: dict[str, Any], cloid: str | None) -> CancelRes
             cancelling by order id.
 
     Returns:
-        ``success``, or ``error`` with the venue rejection string.
+        ``success``, or ``error`` with the venue rejection string. Neither
+        answers whether the order filled.
 
     Raises:
         ExecutionError: If the top-level status is not ``ok`` or the response
@@ -507,14 +618,16 @@ def parse_spot_positions(body: Any, coins: Sequence[str]) -> dict[str, Decimal]:
 
     The spot wallet is one ``balances`` list mixing USDC with every outcome
     token the account holds, so one ``spotClearinghouseState`` read answers all
-    requested coins. Every requested coin is present in the result with ``0``
-    when the body has no entry for it; a nonzero entry the caller did not ask
-    about is logged with its coin and total, because the outcome-coin form has
-    not been verified against a real position and the operator needs to see it
-    before it gates anything. Parsing fails closed: a malformed entry, or a
-    requested coin whose ``total`` cannot be established, is an error rather
-    than a defaulted zero, because a defaulted position would let an armed run
-    trade over inventory it cannot see.
+    requested coins. The venue writes an outcome balance as ``+<encoding>``
+    while the book and configuration use ``#<encoding>``, so entries are matched
+    on the numeric encoding: both forms for one outcome resolve to the same
+    requested coin. Every requested coin is present in the result with ``0``
+    when the body has no entry for it; every nonzero entry is logged with its
+    raw coin string so the operator sees the venue's own form. Parsing fails
+    closed: a nonzero entry whose coin cannot be parsed, two entries for one
+    encoding with different totals, and a malformed requested coin are errors
+    rather than a defaulted zero, because a defaulted position would let an
+    armed run trade over inventory it cannot see.
 
     Args:
         body: Decoded ``POST /info`` JSON body for ``type``
@@ -527,8 +640,10 @@ def parse_spot_positions(body: Any, coins: Sequence[str]) -> dict[str, Decimal]:
 
     Raises:
         ExecutionError: If the body is not a mapping, is an error response,
-            lacks a ``balances`` list, or any entry's ``total`` is missing,
-            malformed, non-finite or negative.
+            lacks a ``balances`` list, a requested coin is malformed, a nonzero
+            entry's coin has no parseable encoding, two entries disagree on one
+            encoding's total, or any entry's ``total`` is missing, malformed,
+            non-finite or negative.
     """
     if not isinstance(body, dict):
         raise ExecutionError(f"unexpected spotClearinghouseState body shape: {body!r}")
@@ -537,13 +652,20 @@ def parse_spot_positions(body: Any, coins: Sequence[str]) -> dict[str, Decimal]:
     balances = body.get("balances")
     if not isinstance(balances, list):
         raise ExecutionError(f"missing balances list in spotClearinghouseState: {balances!r}")
-    requested = set(coins)
-    held: dict[str, Decimal] = {coin: Decimal(0) for coin in coins}
+    requested: dict[int, str] = {}
+    for coin in coins:
+        encoding = _coin_encoding(coin)
+        if encoding is None:
+            raise ExecutionError(
+                f"malformed requested outcome coin (expected '#<encoding>'): {coin!r}"
+            )
+        requested.setdefault(encoding, coin)
+    totals: dict[int, tuple[str, Decimal]] = {}
     for entry in balances:
         if not isinstance(entry, dict):
             continue
         coin = entry.get("coin")
-        if not isinstance(coin, str) or coin == "USDC":
+        if coin == "USDC":
             continue
         raw = entry.get("total")
         if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
@@ -556,16 +678,103 @@ def parse_spot_positions(body: Any, coins: Sequence[str]) -> dict[str, Decimal]:
             raise ExecutionError(f"non-finite total in spot balance for {coin!r}: {raw!r}")
         if total < 0:
             raise ExecutionError(f"negative total in spot balance for {coin!r}: {raw!r}")
+        encoding = _coin_encoding(coin)
+        if encoding is None:
+            if total != 0:
+                raise ExecutionError(f"unreadable nonzero spot balance coin={coin!r} total={total}")
+            continue
         if total != 0:
             logger.info(
-                "hyperliquid spot balance coin={} total={} (configured={})",
+                "hyperliquid spot balance coin={} encoding={} total={} (configured={})",
                 coin,
+                encoding,
                 total,
-                coin in requested,
+                encoding in requested,
             )
-        if coin in requested:
-            held[coin] = total
+        previous = totals.get(encoding)
+        if previous is not None and previous[1] != total:
+            raise ExecutionError(
+                f"conflicting spot balances for encoding {encoding}:"
+                f" {previous[0]!r} total={previous[1]}, {coin!r} total={total}"
+            )
+        totals[encoding] = (coin, total)
+    held: dict[str, Decimal] = {coin: Decimal(0) for coin in coins}
+    for encoding, coin in requested.items():
+        matched = totals.get(encoding)
+        if matched is not None:
+            held[coin] = matched[1]
     return held
+
+
+def parse_all_spot_positions(body: Any) -> dict[str, Decimal]:
+    """Parse every nonzero outcome balance in a ``spotClearinghouseState`` body.
+
+    Unlike :func:`parse_spot_positions`, this read is not narrowed to requested
+    coins: it reports the account's whole outcome inventory so an arm gate can
+    refuse an account that holds something the run never configured. The spot
+    wallet's ``balances`` list mixes USDC with every outcome token, so the USDC
+    entry is skipped and each remaining nonzero total is keyed by its numeric
+    encoding in the normalized ``#<encoding>`` form — the venue writes the same
+    balance as ``+<encoding>``. Parsing fails closed: an unreadable nonzero coin
+    and two entries for one encoding with different totals are errors rather
+    than silently omitted holdings.
+
+    Args:
+        body: Decoded ``POST /info`` JSON body for ``type``
+            ``spotClearinghouseState``. The numeric fields arrive as decimal
+            strings per the exchange's convention.
+
+    Returns:
+        Held quantity per nonzero outcome coin, keyed ``#<encoding>``. Empty for
+        a flat account.
+
+    Raises:
+        ExecutionError: If the body is not a mapping, is an error response,
+            lacks a ``balances`` list, a nonzero entry's coin has no parseable
+            encoding, two entries disagree on one encoding's total, or any
+            entry's ``total`` is missing, malformed, non-finite or negative.
+    """
+    if not isinstance(body, dict):
+        raise ExecutionError(f"unexpected spotClearinghouseState body shape: {body!r}")
+    if "error" in body:
+        raise ExecutionError(f"spotClearinghouseState rejected the request: {body['error']!r}")
+    balances = body.get("balances")
+    if not isinstance(balances, list):
+        raise ExecutionError(f"missing balances list in spotClearinghouseState: {balances!r}")
+    nonzero: dict[int, tuple[str, Decimal]] = {}
+    for entry in balances:
+        if not isinstance(entry, dict):
+            continue
+        coin = entry.get("coin")
+        if coin == "USDC":
+            continue
+        raw = entry.get("total")
+        if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
+            raise ExecutionError(f"missing numeric total in spot balance for {coin!r}: {raw!r}")
+        try:
+            total = Decimal(str(raw))
+        except InvalidOperation as exc:
+            raise ExecutionError(f"malformed total in spot balance for {coin!r}: {raw!r}") from exc
+        if not total.is_finite():
+            raise ExecutionError(f"non-finite total in spot balance for {coin!r}: {raw!r}")
+        if total < 0:
+            raise ExecutionError(f"negative total in spot balance for {coin!r}: {raw!r}")
+        encoding = _coin_encoding(coin)
+        if encoding is None:
+            if total != 0:
+                raise ExecutionError(f"unreadable nonzero spot balance coin={coin!r} total={total}")
+            continue
+        if total == 0:
+            continue
+        previous = nonzero.get(encoding)
+        if previous is not None and previous[1] != total:
+            raise ExecutionError(
+                f"conflicting spot balances for encoding {encoding}:"
+                f" {previous[0]!r} total={previous[1]}, {coin!r} total={total}"
+            )
+        nonzero[encoding] = (coin, total)
+        logger.info("hyperliquid spot balance coin={} encoding={} total={}", coin, encoding, total)
+    return {f"#{encoding}": total for encoding, (_coin, total) in nonzero.items()}
 
 
 class HlExecutionConfig(Struct):
@@ -591,7 +800,9 @@ class HyperliquidExecutionClient:
     nothing. It also answers
     :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — an
-    unsigned info read of the account's available spot USDC.
+    unsigned info read of the account's available spot USDC — and
+    :meth:`open_positions`/:meth:`all_positions`, the held-inventory reads over
+    the same spot wallet, the latter returning every nonzero outcome balance.
     """
 
     def __init__(self, account: LocalAccount, config: HlExecutionConfig | None = None) -> None:
@@ -757,7 +968,9 @@ class HyperliquidExecutionClient:
         """Cancel one order by its client order id, exactly once.
 
         This is the safe recovery path for an ambiguous timed-out place: it
-        proves whether the order exists without resubmitting it.
+        removes any live order carrying the cloid without resubmitting it. Its
+        result does not prove whether the order existed or filled, so a caller
+        must still resolve the order status before placing a replacement.
 
         Args:
             venue: Venue the order lives on.
@@ -808,10 +1021,10 @@ class HyperliquidExecutionClient:
         ``spotClearinghouseState`` answers every requested coin at once: the
         spot wallet's ``balances`` list mixes USDC with the outcome tokens the
         account holds. Each requested coin is reported with its ``total``, or
-        ``0`` when the body has no entry for it. Nonzero balances are logged with
-        their coin and total so the operator can confirm the exchange's
-        outcome-coin form against the ``#<encoding>`` the book feed uses. The
-        result is never cached; each call re-reads the venue.
+        ``0`` when the body has no entry for it. Entries are matched by numeric
+        encoding, so the venue's ``+<encoding>`` form answers the requested
+        ``#<encoding>``; nonzero balances are logged with their raw coin and
+        total. The result is never cached; each call re-reads the venue.
 
         Args:
             asset_ids: Outcome coins in their normalized ``#<encoding>`` form.
@@ -827,6 +1040,32 @@ class HyperliquidExecutionClient:
             INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
         )
         return parse_spot_positions(body, asset_ids)
+
+    async def all_positions(self) -> Mapping[str, Decimal]:
+        """Fetch every nonzero outcome balance the account holds.
+
+        One unsigned ``POST /info`` request with ``type``
+        ``spotClearinghouseState``, the same read :meth:`open_positions` makes,
+        but answering the whole spot wallet rather than the requested coins: the
+        ``balances`` list mixes USDC with every outcome token the account holds,
+        and each nonzero non-USDC entry is reported under its normalized
+        ``#<encoding>`` key. The arm gate uses this to refuse an account holding
+        an unconfigured outcome, not just a configured one. The result is never
+        cached; each call re-reads the venue.
+
+        Returns:
+            Held quantity per nonzero outcome coin, keyed ``#<encoding>``; empty
+            for a flat account.
+
+        Raises:
+            ExecutionError: On transport failure, a non-200 response, a
+                non-JSON body or a malformed spotClearinghouseState payload,
+                including an unreadable nonzero balance.
+        """
+        body = await self._post(
+            INFO_URL, {"type": "spotClearinghouseState", "user": self._account.address}, None
+        )
+        return parse_all_spot_positions(body)
 
     async def aclose(self) -> None:
         """Close the underlying transport, releasing its connections."""

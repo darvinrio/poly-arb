@@ -10,9 +10,19 @@ wheels/
 .venv
 
 # Dotenv
+/.env
 .env
 .env.*
 !.env.sample
+
+# Secrets
+/ssh
+*.pem
+*.key
+
+# Runtime state and synthetic self-test output
+/data/runtime/
+/data/_test/
 
 # Parquet
 *.parquet

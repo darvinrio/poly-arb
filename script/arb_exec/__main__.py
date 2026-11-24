@@ -48,7 +48,9 @@ type are.
 
 import argparse
 import asyncio
+import fcntl
 import importlib
+import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -327,7 +329,8 @@ def format_report(event: ExecutionReport) -> str:
     Returns:
         The message text: pair id, status, size, notionals and the attempt
         error on the header, then each leg's venue, asset preview, status,
-        price, request, fill numbers, normalized order id and own error.
+        price, request, fill numbers, normalized order id, client order id and
+        own error.
     """
     header = (
         f"EXEC pair {event.pair_id} {event.status}: size={_text(event.requested_size)} "
@@ -338,10 +341,11 @@ def format_report(event: ExecutionReport) -> str:
     legs = []
     for leg in event.legs:
         oid = leg.oid_text or _NO_VALUE
+        cloid = leg.client_order_id or _NO_VALUE
         line = (
             f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.status} price={_text(leg.price)} "
             f"size={_text(leg.requested_size)} notional={_text(leg.requested_notional)} "
-            f"filled={_text(leg.filled_size)}@{_text(leg.avg_price)} oid={oid}"
+            f"filled={_text(leg.filled_size)}@{_text(leg.avg_price)} oid={oid} cloid={cloid}"
         )
         legs.append(line if leg.error is None else f"{line} error={leg.error}")
     return "\n".join([header, *legs])
@@ -356,7 +360,7 @@ def format_exposure(event: ExposureReport) -> str:
     Returns:
         The message text: pair id, action, status, exposure before/after and the
         repair error on the header, then each exit leg's venue, asset preview,
-        direction, status and fill numbers.
+        direction, status, fill numbers, order id and client order id.
     """
     header = (
         f"EXPOSURE pair {event.pair_id} {event.action}/{event.status}:"
@@ -368,6 +372,7 @@ def format_exposure(event: ExposureReport) -> str:
         f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.direction} {leg.status}"
         f" price={_text(leg.price)} size={_text(leg.requested_size)}"
         f" filled={_text(leg.filled_size)}@{_text(leg.avg_price)}"
+        f" oid={leg.oid_text or _NO_VALUE} cloid={leg.client_order_id or _NO_VALUE}"
         for leg in event.legs
     ]
     return "\n".join([header, *legs])
@@ -474,6 +479,32 @@ def _telegram_available() -> bool:
     return True
 
 
+def _telegram_delivery_probe() -> str:
+    """Require the configured Telegram sink to prove it can deliver a message.
+
+    Configured credentials are not delivery. The probe sends one nonce through
+    the same Bot API endpoint the sink uses and returns the ``message_id`` only
+    when the Bot API answers HTTP 2xx with ``{"ok": true}``. An armed run calls
+    this before it builds a venue client, so a revoked token or a wrong chat id
+    refuses the run instead of leaving it without an alert channel.
+
+    Returns:
+        The delivered probe's Bot API ``message_id``.
+
+    Raises:
+        ArmError: If the sink is unconfigured, the request fails or the Bot API
+            rejects the message.
+    """
+    if not _telegram_available():
+        raise ArmError(_ARM_TELEGRAM_HINT)
+    from src.sinks.telegram.service import probe_delivery
+
+    try:
+        return probe_delivery()
+    except RuntimeError as exc:
+        raise ArmError(str(exc)) from None
+
+
 def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
     """Wire the telegram sink for signals and reports, or None when unconfigured.
 
@@ -508,6 +539,38 @@ def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
     return TelegramService(bus, handlers)
 
 
+def _acquire_instance_lock() -> int:
+    """Take the run-wide single-instance lock, refusing a second armed process.
+
+    Two processes sharing the same venue keys have independent balance and
+    exposure ledgers, so each can pass its own gate and double every order. The
+    lock is held for the process lifetime and released by the OS on exit.
+
+    Returns:
+        The open lock file descriptor.
+
+    Raises:
+        ArmError: If another process already holds the lock or it cannot be
+            created.
+    """
+    path = DATA_DIR / "runtime" / "arb_exec.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise ArmError(f"cannot create the single-instance lock {path}: {exc}") from None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(fd)
+        raise ArmError(
+            f"another armed arb_exec already holds {path}:"
+            " two processes with the same venue keys would double every order"
+        ) from exc
+    os.write(fd, f"{os.getpid()}\n".encode())
+    return fd
+
+
 def _load_account(load: Callable[[], LocalAccount], env: str) -> LocalAccount:
     """Load one venue's signing account, naming its env var when it is unusable.
 
@@ -527,7 +590,9 @@ def _load_account(load: Callable[[], LocalAccount], env: str) -> LocalAccount:
         raise ArmError(f"{env} is unusable: {exc}") from None
 
 
-def _arm_polymarket(resolved: ResolvedArbExec) -> PolymarketExecutionClient:
+def _arm_polymarket(
+    resolved: ResolvedArbExec, *, allow_eoa_wallet: bool = False
+) -> PolymarketExecutionClient:
     """Build the live Polymarket client with the fixed metadata map preloaded.
 
     The signing account, Deposit Wallet and the optional L2 credential triple
@@ -537,17 +602,23 @@ def _arm_polymarket(resolved: ResolvedArbExec) -> PolymarketExecutionClient:
     read. The account/wallet type is classified and logged; only the derived
     addresses are logged, never the key, credentials or signed payload.
 
+    A plain EOA wallet is refused unless the operator passes
+    ``--allow-eoa-wallet``: the venue's Deposit Wallet path rejects those orders,
+    which would turn every armed pair into a one-sided Hyperliquid fill.
+
     Args:
         resolved: Validated config; supplies the asset set and one fixed
             metadata entry per configured asset.
+        allow_eoa_wallet: Whether to permit a plain EOA signature type.
 
     Returns:
         A client whose per-asset metadata cache covers every configured asset.
 
     Raises:
         ArmError: If a secret or the wallet address is unusable, the L2
-            credentials are partially configured, or the fixed metadata map is
-            incomplete, duplicated or on an unsupported tick.
+            credentials are partially configured, the fixed metadata map is
+            incomplete, duplicated or on an unsupported tick, or the wallet is
+            a plain EOA without the explicit override.
     """
     account = _load_account(load_account, PM_KEY_ENV)
     try:
@@ -576,6 +647,8 @@ def _arm_polymarket(resolved: ResolvedArbExec) -> PolymarketExecutionClient:
         "supplied" if credentials is not None else "derived on first use",
     )
     if signature_type == EOA_SIGNATURE_TYPE:
+        if not allow_eoa_wallet:
+            raise ArmError(f"{_EOA_WALLET_WARNING} pass --allow-eoa-wallet to override")
         logger.warning(_EOA_WALLET_WARNING)
     return client
 
@@ -595,7 +668,10 @@ def _arm_hyperliquid() -> HyperliquidExecutionClient:
 
 
 def _arm_clients(
-    resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair]
+    resolved: ResolvedArbExec,
+    pairs: Sequence[ResolvedPair],
+    *,
+    allow_eoa_wallet: bool = False,
 ) -> dict[Venue, ExecutionClient]:
     """Build one live execution client per venue the eligible pairs trade.
 
@@ -608,6 +684,7 @@ def _arm_clients(
     Args:
         resolved: Validated config; supplies the Polymarket asset metadata.
         pairs: The eligible pairs, whose legs name the venues to arm.
+        allow_eoa_wallet: Whether to permit a plain EOA Polymarket signature.
 
     Returns:
         The armed venue clients, keyed by venue.
@@ -619,7 +696,7 @@ def _arm_clients(
     venues = {leg.venue for pair in pairs for leg in pair.legs}
     clients: dict[Venue, ExecutionClient] = {}
     if "polymarket" in venues:
-        clients["polymarket"] = _arm_polymarket(resolved)
+        clients["polymarket"] = _arm_polymarket(resolved, allow_eoa_wallet=allow_eoa_wallet)
     if "hyperliquid" in venues:
         clients["hyperliquid"] = _arm_hyperliquid()
     armed = ", ".join(venue for venue in ("polymarket", "hyperliquid") if venue in clients)
@@ -649,8 +726,9 @@ def _log_arm(
     logger.warning(_ARM_BANNER)
     logger.info(
         "armed: {} pair(s) eligible, per-leg size = ceil({} / cheapest leg top ask) rounded up on"
-        " the venue size grid; polymarket TIF FAK, hyperliquid TIF Ioc; no retry, no cancel, no"
-        " sell and no compensating order is ever issued",
+        " the venue size grid; polymarket TIF FAK, hyperliquid TIF Ioc; a latched residual is"
+        " repaired by the configured completion/unwind ladder, and no retry, cancel or sell is"
+        " issued outside that ladder",
         len(pairs),
         target,
     )
@@ -665,6 +743,14 @@ def _log_arm(
             pair.min_size,
             pair.max_size,
         )
+        venues = {leg.venue for leg in pair.legs}
+        if len(venues) > 1:
+            logger.warning(
+                "armed pair {} is cross-venue: this is a basis trade on two venues resolving"
+                " the same event, not a mechanical $1 arbitrage; a wrong or divergent"
+                " resolution can pay 0 or 2",
+                pair.id,
+            )
     venues = ", ".join(venue for venue in ("polymarket", "hyperliquid") if venue in clients)
     logger.info(
         "armed venues: {}; every attempt lands in the execution_report dataset and on telegram",
@@ -678,15 +764,18 @@ def _arm_run(
     flush_rows: int,
     bucket_s: int = DEFAULT_PARTITION_S,
     flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
+    *,
+    allow_eoa_wallet: bool = False,
 ) -> None:
     """Validate every live precondition, then run the mainnet loop with real clients.
 
-    Nothing is armed and no order is built until the pair selection, the
-    telegram sink, both venues' secrets, the account/wallet type and the fixed
-    Polymarket metadata have all been accepted; the first failure exits 1 with
-    the reason. The execution service then seeds its own ledger from those
-    clients at the start of the run and refuses the run, with the same exit,
-    when a venue's balance cannot be read or a configured instrument is not flat.
+    Nothing is armed and no order is built until the single-instance lock, the
+    pair selection, a real Telegram delivery probe, both venues' secrets, the
+    account/wallet type and the fixed Polymarket metadata have all been
+    accepted; the first failure exits 1 with the reason. The execution service
+    then seeds its own ledger from those clients at the start of the run and
+    refuses the run, with the same exit, when a venue's balance cannot be read
+    or a configured instrument is not flat.
 
     Args:
         resolved: Validated arb-execution configuration.
@@ -694,16 +783,18 @@ def _arm_run(
         flush_rows: Sink-wide buffered-row budget before a flush-all.
         bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
         flush_interval_s: Closed-bucket sweep cadence in seconds.
+        allow_eoa_wallet: Whether to permit a plain EOA Polymarket signature.
 
     Raises:
         SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
             clean stop.
     """
-    if not _telegram_available():
-        logger.error("--arm refused before any order: {}", _ARM_TELEGRAM_HINT)
-        raise SystemExit(1)
+    lock_fd: int | None = None
     try:
-        clients = _arm_clients(resolved, pairs)
+        lock_fd = _acquire_instance_lock()
+        message_id = _telegram_delivery_probe()
+        logger.info("telegram delivery probe confirmed: message_id={}", message_id)
+        clients = _arm_clients(resolved, pairs, allow_eoa_wallet=allow_eoa_wallet)
         _log_arm(resolved, pairs, clients)
         ensure_sigint()
         asyncio.run(
@@ -723,6 +814,9 @@ def _arm_run(
         raise SystemExit(1) from None
     except KeyboardInterrupt:
         logger.info("stopped by user")
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
 
 
 def _synthetic_signal(pair: ResolvedPair) -> ArbSignal:
@@ -1037,6 +1131,12 @@ def main(argv: Sequence[str]) -> None:
         " telegram sink, all checked before any order",
     )
     parser.add_argument(
+        "--allow-eoa-wallet",
+        action="store_true",
+        help="Permit a plain EOA Polymarket signature; the venue normally rejects these"
+        " orders, so an armed run refuses the wallet without this explicit override",
+    )
+    parser.add_argument(
         "--pair",
         type=int,
         default=None,
@@ -1067,13 +1167,21 @@ def main(argv: Sequence[str]) -> None:
         _self_test(
             resolved,
             args.flush_rows,
+            out_dir=DATA_DIR / "_test" / time.strftime("%Y%m%d-%H%M%S"),
             bucket_s=args.bucket_s,
             flush_interval_s=args.flush_interval_s,
             pairs=pairs,
         )
         return
     if args.arm:
-        _arm_run(resolved, pairs, args.flush_rows, args.bucket_s, args.flush_interval_s)
+        _arm_run(
+            resolved,
+            pairs,
+            args.flush_rows,
+            args.bucket_s,
+            args.flush_interval_s,
+            allow_eoa_wallet=args.allow_eoa_wallet,
+        )
         return
     logger.info(
         "observation mode{}: feeds, detection, parquet and telegram run; no venue execution client",
