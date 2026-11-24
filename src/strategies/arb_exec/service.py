@@ -172,6 +172,7 @@ from src.strategies.arb_exec.exposure import (
     unproven_hold,
     unproven_value,
 )
+from src.strategies.arb_exec.lifecycle import LegEvidence, LegPhase, LifecycleLog
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
     ExecutionLegStatus,
@@ -739,6 +740,12 @@ class ArbExecutionService(Publisher, Subscriber):
     pass publishes one ``failed`` report naming the exhausted budget. A
     non-terminal completion or exit keeps the pair latched instead of certifying
     it flat.
+
+    When ``execution.lifecycle_events`` is on, every transition above is also
+    recorded as one ``LegLifecycleEvent`` or ``PairLifecycleEvent`` on the
+    write-only audit stream (:class:`~src.strategies.arb_exec.lifecycle.LifecycleLog`).
+    The stream is audit only: the in-memory ledger stays authoritative and no
+    decision reads, folds or replays it.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal, Book)
@@ -818,7 +825,11 @@ class ArbExecutionService(Publisher, Subscriber):
         self._latched_trigger: dict[int, ExecutionReport] = {}
         self._watching: set[int] = set()
         self._repairing: set[int] = set()
+        self._resolve_unavailable: set[tuple[str, Venue, str, str | None]] = set()
         super().__init__(bus)
+        self._lifecycle: LifecycleLog = LifecycleLog(
+            self.publish if execution.lifecycle_events else None
+        )
         self._queue: asyncio.Queue[ArbSignal] = self.subscribe({ArbSignal})
         self._book_queue: asyncio.Queue[Book] = self.subscribe({Book})
         self._inflight: dict[int, asyncio.Task[None]] = {}
@@ -1022,15 +1033,23 @@ class ArbExecutionService(Publisher, Subscriber):
     def _dispatch(self, signal: ArbSignal) -> None:
         """Start the one attempt a pair may have in flight, or report the pair busy.
 
+        The pair's lifecycle episode is opened here, before the busy check, so a
+        signal refused because its pair is already in flight is recorded on the
+        episode that pair already owns.
+
         Args:
             signal: The fired arb signal to act on.
         """
+        self._lifecycle.begin(signal.pair_id)
         task = self._inflight.get(signal.pair_id)
         if task is not None and not task.done():
-            self._publish(
-                self._skipped(
-                    signal, _now_ms(), f"pair {signal.pair_id} already has an execution in flight"
-                )
+            reason = f"pair {signal.pair_id} already has an execution in flight"
+            self._publish(self._skipped(signal, _now_ms(), reason))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=reason,
             )
             return
         self._inflight[signal.pair_id] = asyncio.create_task(
@@ -1088,17 +1107,41 @@ class ArbExecutionService(Publisher, Subscriber):
             signal: The fired arb signal to act on.
         """
         started_ms = _now_ms()
+        self._lifecycle.emit_pair(
+            pair_id=signal.pair_id,
+            phase="detected",
+            detected_ts_ms=signal.detected_ts_ms,
+        )
         blocked = self._blocked_reason(signal.pair_id)
         if blocked is not None:
             self._publish(self._skipped(signal, started_ms, blocked))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=blocked,
+            )
             return
         try:
             plan = self._plan(signal, started_ms)
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=str(exc),
+            )
             return
         if self._clients is None:
-            self._publish(self._planned(signal, plan, started_ms))
+            report = self._planned(signal, plan, started_ms)
+            self._publish(report)
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="planned",
+                detected_ts_ms=signal.detected_ts_ms,
+                report_status=report.status,
+            )
             return
         ledger = self._ledger
         reservation: int | None = None
@@ -1106,17 +1149,26 @@ class ArbExecutionService(Publisher, Subscriber):
             reservation = await self._balance_gate(ledger, plan)
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=str(exc),
+            )
             return
         admitted = self._admitted_notional + plan.total_notional
         if admitted > self._execution.max_run_notional:
             self._release_reservation(reservation)
-            self._publish(
-                self._skipped(
-                    signal,
-                    started_ms,
-                    f"run notional {admitted} would exceed execution.max_run_notional"
-                    f" {self._execution.max_run_notional}: attempt skipped",
-                )
+            reason = (
+                f"run notional {admitted} would exceed execution.max_run_notional"
+                f" {self._execution.max_run_notional}: attempt skipped"
+            )
+            self._publish(self._skipped(signal, started_ms, reason))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=reason,
             )
             return
         self._admitted_notional = admitted
@@ -1124,14 +1176,37 @@ class ArbExecutionService(Publisher, Subscriber):
         detected: ExposureReport | None = None
         try:
             report = await self._attempt(signal, plan, started_ms)
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="placed",
+                detected_ts_ms=signal.detected_ts_ms,
+                report_status=report.status,
+            )
             report = await self._resolve_report(report)
             detected = self._detect_exposure(report)
             self._publish(report)
             if detected is not None:
                 self._publish_exposure(detected)
+                self._lifecycle.emit_pair(
+                    pair_id=signal.pair_id,
+                    phase="latched",
+                    detected_ts_ms=signal.detected_ts_ms,
+                    report_status=report.status,
+                    exposure_before=detected.exposure_before,
+                    exposure_after=detected.exposure_after,
+                )
                 halted = self._trip_breaker(signal, detected)
                 if halted is not None:
                     self._publish_exposure(halted)
+                    self._lifecycle.emit_pair(
+                        pair_id=signal.pair_id,
+                        phase="halted",
+                        detected_ts_ms=signal.detected_ts_ms,
+                        report_status=report.status,
+                        exposure_before=halted.exposure_before,
+                        exposure_after=halted.exposure_after,
+                        error=halted.error,
+                    )
         finally:
             if reservation is not None:
                 await self._settle(ledger, report, reservation)
@@ -1337,14 +1412,14 @@ class ArbExecutionService(Publisher, Subscriber):
         legs: list[ExecutionLegReport] = []
         changed = False
         for leg in report.legs:
-            resolved = await self._resolve_leg(leg)
+            resolved = await self._resolve_leg(leg, report.pair_id)
             legs.append(resolved)
             changed = changed or resolved is not leg
         if not changed:
             return report
         return structs.replace(report, legs=legs)
 
-    async def _resolve_leg(self, leg: ExecutionLegReport) -> ExecutionLegReport:
+    async def _resolve_leg(self, leg: ExecutionLegReport, pair_id: int) -> ExecutionLegReport:
         """Ask the venue what became of one unresolved leg.
 
         A venue that answers ``absent`` — no record of the order id at all — is
@@ -1357,6 +1432,7 @@ class ArbExecutionService(Publisher, Subscriber):
 
         Args:
             leg: A leg report from the attempt or the stored repair trigger.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
 
         Returns:
             The leg with the venue's resolved status and fill numbers, the leg
@@ -1370,17 +1446,28 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         client = None if self._clients is None else self._clients.get(leg.venue)
         if not isinstance(client, OrderResolvable):
+            self._emit_resolve_unavailable(pair_id, leg)
             return leg
-        result = await self._read_order(client, leg.oid_text)
+        result = await self._read_order(client, pair_id, leg)
         if result is None:
             return leg
         if result.absent:
-            return await self._absent_leg(leg, client, result)
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.observed",
+                evidence="record_absent",
+                status=leg.status,
+                venue_phase=result.venue_phase,
+                age_ms=self._submission_age_ms(leg),
+                error=result.error,
+            )
+            return await self._absent_leg(leg, client, result, pair_id)
         requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
         status = _leg_status(result, requested)
         error = result.error
         if status == "resting":
-            cancel_note = await self._cancel_stuck_fak(leg)
+            cancel_note = await self._cancel_stuck_fak(leg, pair_id)
             if cancel_note is not None:
                 error = f"{error}; {cancel_note}" if error else cancel_note
         logger.info(
@@ -1402,7 +1489,7 @@ class ArbExecutionService(Publisher, Subscriber):
             resolved_ts_ms=_now_ms(),
         )
 
-    async def _cancel_stuck_fak(self, leg: ExecutionLegReport) -> str | None:
+    async def _cancel_stuck_fak(self, leg: ExecutionLegReport, pair_id: int) -> str | None:
         """Cancel an order the venue reports as still working despite its FAK.
 
         Every buy and sell this service submits is immediate-or-cancel, so a
@@ -1425,6 +1512,7 @@ class ArbExecutionService(Publisher, Subscriber):
 
         Args:
             leg: The unresolved leg whose venue still reports it as working.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle events.
 
         Returns:
             One line of evidence for the leg's ``error`` text — the cancel
@@ -1446,10 +1534,26 @@ class ArbExecutionService(Publisher, Subscriber):
         if client is None:
             return None
         self._cancelled.add(key)
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="cancel.requested",
+            age_ms=age_ms,
+            detail=f"venue still reports the FAK working after {age_ms}ms",
+        )
         try:
             cancelled = await client.cancel(leg.venue, leg.asset_id, leg.oid_text)
         except ExecutionRejection as exc:
             self._cancelled.discard(key)
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="cancel.settled",
+                evidence="cancel_refused",
+                age_ms=age_ms,
+                detail="cancel refused before transmission; the one-cancel claim was released",
+                error=str(exc),
+            )
             logger.warning(
                 "stuck FAK {} {} oid={}: cancel refused before transmission: {}",
                 leg.venue,
@@ -1459,6 +1563,15 @@ class ArbExecutionService(Publisher, Subscriber):
             )
             return f"stuck FAK cancel refused before transmission: {exc}"
         except Exception as exc:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="cancel.settled",
+                evidence="transport_unknown",
+                age_ms=age_ms,
+                detail="cancel transport failed; the cancel outcome is unconfirmed",
+                error=repr(exc),
+            )
             logger.warning(
                 "stuck FAK {} {} oid={}: cancel after {}ms failed: {!r}",
                 leg.venue,
@@ -1481,6 +1594,15 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         else:
             held = _text(positions.get(leg.asset_id))
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="cancel.settled",
+            evidence="cancel_accepted",
+            age_ms=age_ms,
+            detail=f"{cancelled.status}, holding {held}",
+            error=cancelled.error,
+        )
         logger.info(
             "stuck FAK {} {} oid={}: LIVE after {}ms; cancel {} ({}), holding {}",
             leg.venue,
@@ -1517,7 +1639,11 @@ class ArbExecutionService(Publisher, Subscriber):
         ]
 
     async def _absent_leg(
-        self, leg: ExecutionLegReport, client: ExecutionClient, result: OrderResult
+        self,
+        leg: ExecutionLegReport,
+        client: ExecutionClient,
+        result: OrderResult,
+        pair_id: int,
     ) -> ExecutionLegReport:
         """Clear an unproven hold only when absence is old enough and corroborated.
 
@@ -1544,6 +1670,7 @@ class ArbExecutionService(Publisher, Subscriber):
             leg: The unresolved leg whose venue answered ``absent``.
             client: The armed client for that venue, used for the position read.
             result: The venue's absent answer, whose error text names the fact.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle events.
 
         Returns:
             The leg as a resolved ``error`` naming both evidence facts, or the
@@ -1551,6 +1678,15 @@ class ArbExecutionService(Publisher, Subscriber):
             the venue still reports a holding.
         """
         if leg.submitted_ts_ms is None:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="no_submission_stamp",
+                status=leg.status,
+                age_ms=None,
+                detail="leg has no submission stamp, so its age cannot be proven",
+            )
             logger.info(
                 "absent {} {} oid={}: no submission stamp, leg stays unresolved",
                 leg.venue,
@@ -1560,6 +1696,15 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         age_ms = _now_ms() - leg.submitted_ts_ms
         if age_ms < self._risk.unresolved_grace_ms:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="age_under_grace",
+                status=leg.status,
+                age_ms=age_ms,
+                detail=f"{age_ms}ms old < grace {self._risk.unresolved_grace_ms}ms",
+            )
             logger.info(
                 "absent {} {} oid={}: {}ms old < grace {}ms, leg stays unresolved",
                 leg.venue,
@@ -1572,6 +1717,16 @@ class ArbExecutionService(Publisher, Subscriber):
         try:
             positions = await client.open_positions([leg.asset_id])
         except Exception as exc:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="position_read_failed",
+                status=leg.status,
+                age_ms=age_ms,
+                detail="position read failed, so absence is uncorroborated",
+                error=repr(exc),
+            )
             logger.warning(
                 "absent {} {} oid={}: position read failed: {!r}; leg stays unresolved",
                 leg.venue,
@@ -1582,6 +1737,15 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         held = positions.get(leg.asset_id)
         if held is None:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="position_unreported",
+                status=leg.status,
+                age_ms=age_ms,
+                detail="position read returned no holding for the instrument",
+            )
             logger.warning(
                 "absent {} {} oid={}: no holding returned; leg stays unresolved",
                 leg.venue,
@@ -1590,6 +1754,15 @@ class ArbExecutionService(Publisher, Subscriber):
             )
             return leg
         if held != 0:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="position_nonzero",
+                status=leg.status,
+                age_ms=age_ms,
+                detail=f"venue reports {held} held, so the order did fill or is filling",
+            )
             logger.info(
                 "absent {} {} oid={}: venue reports {} held, so the order did fill or is"
                 " filling; leg stays unresolved and the pair latched",
@@ -1601,6 +1774,17 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         error = (
             f"{result.error or 'order record not found'}; {leg.venue} holding 0 after {age_ms}ms"
+        )
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="absent.cleared",
+            evidence="none",
+            status="error",
+            venue_phase=result.venue_phase,
+            age_ms=age_ms,
+            detail="no order record and the venue reports holding 0",
+            error=error,
         )
         logger.info(
             "absent {} {} oid={}: no order record and {} holding 0 after {}ms;"
@@ -1620,7 +1804,9 @@ class ArbExecutionService(Publisher, Subscriber):
             resolved_ts_ms=_now_ms(),
         )
 
-    async def _read_order(self, client: OrderResolvable, oid: str) -> OrderResult | None:
+    async def _read_order(
+        self, client: OrderResolvable, pair_id: int, leg: ExecutionLegReport
+    ) -> OrderResult | None:
         """Poll one order's status a bounded number of times.
 
         The first terminal answer wins. A deadline is not a failure: the last
@@ -1631,13 +1817,21 @@ class ArbExecutionService(Publisher, Subscriber):
         is fail-closed: the leg keeps its original unresolved status and the pair
         latches exactly as it did before resolution existed.
 
+        One ``leg.resolve.read`` is emitted per call — never one per internal
+        retry — carrying the answer the caller uses, or the transport failure it
+        does not.
+
         Args:
             client: The order-resolving client for the leg's venue.
-            oid: The venue order id to read.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
+            leg: The unresolved leg whose order id is read.
 
         Returns:
             The last order result, or None when a read failed.
         """
+        oid = leg.oid_text
+        if oid is None:
+            return None
         attempts = max(1, self._risk.pending_resolve_attempts)
         interval_s = self._risk.pending_resolve_interval_ms / 1000
         result: OrderResult | None = None
@@ -1654,9 +1848,32 @@ class ArbExecutionService(Publisher, Subscriber):
                     attempts,
                     exc,
                 )
+                self._emit_leg_state(
+                    pair_id,
+                    leg,
+                    phase="resolve.read",
+                    evidence="transport_unknown",
+                    age_ms=self._submission_age_ms(leg),
+                    detail="the status read failed, so the leg stays unresolved",
+                    error=repr(exc),
+                )
                 return None
             if result.status in _TERMINAL_RESOLVE_STATUSES:
-                return result
+                break
+        if result is not None:
+            requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="resolve.read",
+                evidence="record_absent" if result.absent else "none",
+                status=None if result.absent else _leg_status(result, requested),
+                filled_size=result.filled_size,
+                avg_price=result.avg_price,
+                venue_phase=result.venue_phase,
+                age_ms=self._submission_age_ms(leg),
+                error=result.error,
+            )
         return result
 
     def _record_unproven(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
@@ -1792,7 +2009,7 @@ class ArbExecutionService(Publisher, Subscriber):
         fence = self._exit_fence.get(pair_id)
         if fence is None:
             return
-        resolved = await self._resolve_leg(fence)
+        resolved = await self._resolve_leg(fence, pair_id)
         if resolved.status in UNPROVEN_LEG_STATUSES:
             self._exit_fence[pair_id] = resolved
             return
@@ -2035,6 +2252,10 @@ class ArbExecutionService(Publisher, Subscriber):
         non-terminal exit, so it can never forget a live hold. The dust itself is
         left at the venue.
 
+        Each pass is recorded on the audit stream as ``repair.pass`` with its rung,
+        ladder length and ceiling, and the pass's ending as ``repair.completed``,
+        ``repair.unwound``, ``repair.exhausted`` or ``watching``.
+
         Args:
             trigger: The settled attempt that created the live exposure, or the
                 resolved copy stored by the previous pass.
@@ -2046,6 +2267,14 @@ class ArbExecutionService(Publisher, Subscriber):
         total = len(self._risk.repair_costs)
         ceiling = self._risk.repair_costs[min(attempt, total) - 1]
         self._repair_attempts[pair.id] = attempt
+        self._lifecycle.emit_pair(
+            pair_id=pair.id,
+            phase="repair.pass",
+            detected_ts_ms=trigger.detected_ts_ms,
+            rung=attempt,
+            rung_count=total,
+            ceiling=ceiling,
+        )
         unverified_basis = any(leg.status in UNPROVEN_LEG_STATUSES for leg in trigger.legs)
         trigger = await self._resolve_report(trigger)
         self._latched_trigger[pair.id] = trigger
@@ -2064,6 +2293,11 @@ class ArbExecutionService(Publisher, Subscriber):
                 and leg.filled_size > 0
                 for leg in trigger.legs
             )
+            error = (
+                self._exhaustion_error(pair, attempt, reasons, proven=proven_held)
+                if exhausted_unproven
+                else "; ".join(reasons)
+            )
             self._publish_exposure(
                 ExposureReport(
                     pair_id=pair.id,
@@ -2075,16 +2309,31 @@ class ArbExecutionService(Publisher, Subscriber):
                     started_ts_ms=started_ms,
                     completed_ts_ms=_now_ms(),
                     legs=self._cancel_witnesses(trigger),
-                    error=(
-                        self._exhaustion_error(pair, attempt, reasons, proven=proven_held)
-                        if exhausted_unproven
-                        else "; ".join(reasons)
-                    ),
+                    error=error,
                 )
             )
             if exhausted_unproven:
                 self._repair_attempts.pop(pair.id, None)
                 self._watching.add(pair.id)
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="repair.exhausted",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    rung=attempt,
+                    rung_count=total,
+                    ceiling=ceiling,
+                    exposure_before=before,
+                    exposure_after=after,
+                    error=error,
+                )
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="watching",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    detail="unproven quantity keeps the pair latched",
+                )
                 logger.info(
                     "pair {} exhausted its ladder with unproven quantity; watching its"
                     " order ids without trading",
@@ -2106,7 +2355,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 requests, refusals = self._completion_candidates(pair, trigger_legs, ceiling)
                 reasons.extend(refusals)
                 if requests:
-                    legs, refusal = await self._complete(pair, requests)
+                    legs, refusal = await self._complete(pair, requests, attempt)
                     completion_legs = legs
                     repairs.extend(legs)
                     self._apply_legs(pair.id, legs)
@@ -2119,7 +2368,7 @@ class ArbExecutionService(Publisher, Subscriber):
                         )
         exits: list[ExecutionLegReport] = []
         if not self._pair_is_flat(pair):
-            exits = await self._unwind(pair, trigger_legs, reasons, proven)
+            exits = await self._unwind(pair, trigger_legs, reasons, proven, attempt)
             repairs.extend(exits)
             self._apply_legs(pair.id, exits)
         after = self._pair_exposure_value(pair)
@@ -2162,6 +2411,30 @@ class ArbExecutionService(Publisher, Subscriber):
                     error=error,
                 )
             )
+            if flat:
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="repair.unwound" if action == "unwound" else "repair.completed",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    rung=attempt,
+                    rung_count=total,
+                    ceiling=ceiling,
+                    detail=error,
+                )
+            elif exhausted:
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="repair.exhausted",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    rung=attempt,
+                    rung_count=total,
+                    ceiling=ceiling,
+                    error=error,
+                )
         else:
             logger.info(
                 "repair attempt {}/{} ceiling {}: {}",
@@ -2183,6 +2456,14 @@ class ArbExecutionService(Publisher, Subscriber):
                 self._drop_unproven(pair.id)
             else:
                 self._watching.add(pair.id)
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="watching",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    detail="ladder exhausted while still latched",
+                )
                 logger.info(
                     "pair {} exhausted its ladder while still {} USDC latched; watching"
                     " its order ids without trading",
@@ -2211,7 +2492,8 @@ class ArbExecutionService(Publisher, Subscriber):
         normal flat pass — and a dust residual also gets its one write-off log
         line. A pair that still holds an unproven quantity or an unresolved exit
         keeps the latch :meth:`_blocked_reason` reads, so a market that moves back
-        inside the edge is still refused until the venue answers.
+        inside the edge is still refused until the venue answers. Leaving the
+        watch set flat is recorded on the audit stream as ``pair.flat``.
 
         Args:
             trigger: The stored trigger of the exhausted pair, as last resolved.
@@ -2268,6 +2550,14 @@ class ArbExecutionService(Publisher, Subscriber):
                 legs=[],
                 error=None,
             )
+        )
+        self._lifecycle.emit_pair(
+            pair_id=pair.id,
+            phase="flat",
+            detected_ts_ms=resolved.detected_ts_ms,
+            exposure_before=before,
+            exposure_after=after,
+            detail="watch resolution left the pair flat",
         )
 
     def _confirmed_owner(self, pair: ResolvedPair) -> tuple[Venue, str, Decimal] | None:
@@ -2558,7 +2848,7 @@ class ArbExecutionService(Publisher, Subscriber):
         ], dust
 
     async def _complete(
-        self, pair: ResolvedPair, requests: Sequence[PlannedLeg]
+        self, pair: ResolvedPair, requests: Sequence[PlannedLeg], attempt: int
     ) -> tuple[list[ExecutionLegReport], str | None]:
         """Submit one IOC buy per missing leg through the balance gate.
 
@@ -2570,6 +2860,8 @@ class ArbExecutionService(Publisher, Subscriber):
         Args:
             pair: The latched pair being completed.
             requests: The IOC buy requests, one per missing leg.
+            attempt: The repair rung submitting the completion, recorded on each
+                leg's lifecycle event.
 
         Returns:
             The placed legs and a refusal reason when the gate or the armed
@@ -2603,7 +2895,14 @@ class ArbExecutionService(Publisher, Subscriber):
         try:
             placed = await asyncio.gather(
                 *(
-                    self._place(request, client, direction="buy", reduce_only=False)
+                    self._place(
+                        request,
+                        client,
+                        pair_id=pair.id,
+                        direction="buy",
+                        reduce_only=False,
+                        rung=attempt,
+                    )
                     for request, client in placed_pairs
                 )
             )
@@ -2619,6 +2918,7 @@ class ArbExecutionService(Publisher, Subscriber):
         trigger_legs: Mapping[str, ExecutionLegReport],
         reasons: list[str],
         proven: set[str],
+        attempt: int,
     ) -> list[ExecutionLegReport]:
         """Sell every over-held confirmed leg that a venue can prove it holds.
 
@@ -2650,6 +2950,8 @@ class ArbExecutionService(Publisher, Subscriber):
             proven: Accumulates the asset id of every residual leg whose holding
                 the venue vouched for, so the terminal report can tell a position
                 to flatten from a hold nothing proves.
+            attempt: The repair rung submitting any sell, recorded on the leg's
+                lifecycle event.
 
         Returns:
             The sell legs that were submitted, in configured leg order.
@@ -2723,8 +3025,10 @@ class ArbExecutionService(Publisher, Subscriber):
             exit_leg, transmitted = await self._place(
                 request,
                 client,
+                pair_id=pair.id,
                 direction="sell",
                 reduce_only=leg.venue == "hyperliquid",
+                rung=attempt,
             )
             if transmitted and exit_leg.status in UNPROVEN_LEG_STATUSES:
                 self._exit_fence[pair.id] = exit_leg
@@ -3336,7 +3640,7 @@ class ArbExecutionService(Publisher, Subscriber):
             plus the pair-level status and error derived from them.
         """
         legs = await asyncio.gather(
-            *(self._submit(leg, self._client(leg.venue)) for leg in plan.legs)
+            *(self._submit(leg, self._client(leg.venue), plan.pair_id) for leg in plan.legs)
         )
         return ExecutionReport(
             pair_id=plan.pair_id,
@@ -3351,7 +3655,9 @@ class ArbExecutionService(Publisher, Subscriber):
             error=_attempt_error(legs),
         )
 
-    async def _submit(self, leg: PlannedLeg, client: ExecutionClient) -> ExecutionLegReport:
+    async def _submit(
+        self, leg: PlannedLeg, client: ExecutionClient, pair_id: int
+    ) -> ExecutionLegReport:
         """Place one leg's buy IOC/FAK order and capture its outcome on its own.
 
         The common order shape is the whole strategy: a buy limit at the
@@ -3365,6 +3671,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Args:
             leg: The planned leg request: the pair's quantity at the top ask.
             client: The armed client for the leg's venue.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
 
         Returns:
             The leg's report from the venue's own result, an ``unknown`` report
@@ -3372,7 +3679,9 @@ class ArbExecutionService(Publisher, Subscriber):
             ``error`` report when the client refused the request before sending
             it.
         """
-        report, _transmitted = await self._place(leg, client, direction="buy", reduce_only=False)
+        report, _transmitted = await self._place(
+            leg, client, pair_id=pair_id, direction="buy", reduce_only=False
+        )
         return report
 
     async def _place(
@@ -3380,8 +3689,10 @@ class ArbExecutionService(Publisher, Subscriber):
         leg: PlannedLeg,
         client: ExecutionClient,
         *,
+        pair_id: int,
         direction: Direction,
         reduce_only: bool,
+        rung: int | None = None,
     ) -> tuple[ExecutionLegReport, bool]:
         """Submit one IOC limit order exactly once and capture the venue's answer.
 
@@ -3393,12 +3704,19 @@ class ArbExecutionService(Publisher, Subscriber):
         buy that would add exposure after a sibling tripped it is refused as a
         local rejection, while a sell is allowed because it reduces risk.
 
+        Every return is also recorded on the lifecycle audit stream as one
+        ``submitted`` (buy) or ``exit.submitted`` (sell) leg event whose
+        ``evidence`` says whether the venue accepted the order, refused it before
+        transmission, or left the outcome unknown.
+
         Args:
             leg: The sized request: quantity, limit price and notional.
             client: The armed client for the leg's venue.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
             direction: Buy for an entry, sell for an unwind.
             reduce_only: Whether the venue must refuse to open new exposure with
                 this order; set on Hyperliquid sells.
+            rung: Repair rung that submitted the leg, or None for an entry.
 
         Returns:
             The leg's report and whether the request was accepted for
@@ -3407,19 +3725,18 @@ class ArbExecutionService(Publisher, Subscriber):
         """
         if direction == "buy" and self._breaker_tripped:
             refused_ms = _now_ms()
-            return (
-                _rejected_leg(
-                    leg,
-                    ExecutionRejection(
-                        "circuit breaker tripped before submission:"
-                        f" {self._breaker_reason(self._aggregate_exposure())}"
-                    ),
-                    refused_ms,
-                    refused_ms,
-                    direction,
+            report = _rejected_leg(
+                leg,
+                ExecutionRejection(
+                    "circuit breaker tripped before submission:"
+                    f" {self._breaker_reason(self._aggregate_exposure())}"
                 ),
-                False,
+                refused_ms,
+                refused_ms,
+                direction,
             )
+            self._emit_leg_submission(pair_id, report, rung=rung, evidence="venue_rejected")
+            return report, False
         order = StandardOrder(
             venue=leg.venue,
             asset_id=leg.asset_id,
@@ -3441,7 +3758,9 @@ class ArbExecutionService(Publisher, Subscriber):
                 leg.asset_id,
                 exc,
             )
-            return _rejected_leg(leg, exc, submitted_ms, _now_ms(), direction), False
+            report = _rejected_leg(leg, exc, submitted_ms, _now_ms(), direction)
+            self._emit_leg_submission(pair_id, report, rung=rung, evidence="venue_rejected")
+            return report, False
         except Exception as exc:
             logger.warning(
                 "execution submission is ambiguous for {} {} {}: {!r}",
@@ -3450,8 +3769,149 @@ class ArbExecutionService(Publisher, Subscriber):
                 leg.asset_id,
                 exc,
             )
-            return _ambiguous_leg(leg, exc, submitted_ms, _now_ms(), direction), True
-        return _submitted_leg(leg, result, submitted_ms, _now_ms(), direction), True
+            report = _ambiguous_leg(leg, exc, submitted_ms, _now_ms(), direction)
+            self._emit_leg_submission(pair_id, report, rung=rung, evidence="transport_unknown")
+            return report, True
+        report = _submitted_leg(leg, result, submitted_ms, _now_ms(), direction)
+        self._emit_leg_submission(
+            pair_id, report, rung=rung, evidence="none", venue_phase=result.venue_phase
+        )
+        return report, True
+
+    def _emit_leg_submission(
+        self,
+        pair_id: int,
+        report: ExecutionLegReport,
+        *,
+        rung: int | None,
+        evidence: LegEvidence,
+        venue_phase: str | None = None,
+    ) -> None:
+        """Record one submission attempt and the venue answer it drew.
+
+        The event is built from the same leg report the attempt publishes, so its
+        status, ids, fills and error text match the report one-to-one; only
+        ``venue_phase`` is extra, carried straight from the venue's own result
+        and never read back by a decision.
+
+        Args:
+            pair_id: The pair the submitted leg belongs to.
+            report: The leg report the submission produced.
+            rung: Repair rung that submitted the leg, or None for an entry.
+            evidence: Whether the venue accepted the order, refused it before
+                transmission, or left the outcome unknown.
+            venue_phase: The venue's own raw status text, unmapped.
+        """
+        self._lifecycle.emit_leg(
+            pair_id=pair_id,
+            venue=report.venue,
+            asset_id=report.asset_id,
+            direction=report.direction,
+            phase="exit.submitted" if report.direction == "sell" else "submitted",
+            status=report.status,
+            oid_text=report.oid_text,
+            client_order_id=report.client_order_id,
+            requested_size=report.requested_size,
+            price=report.price,
+            filled_size=report.filled_size,
+            avg_price=report.avg_price,
+            rung=rung,
+            evidence=evidence,
+            venue_phase=venue_phase,
+            error=report.error,
+        )
+
+    def _submission_age_ms(self, leg: ExecutionLegReport) -> int | None:
+        """Measure how old a leg's submission is, for a resolve or absence event.
+
+        Args:
+            leg: The leg being reported.
+
+        Returns:
+            Milliseconds since submission, or None when the leg was never stamped.
+        """
+        if leg.submitted_ts_ms is None:
+            return None
+        return _now_ms() - leg.submitted_ts_ms
+
+    def _emit_leg_state(
+        self,
+        pair_id: int,
+        leg: ExecutionLegReport,
+        *,
+        phase: LegPhase,
+        evidence: LegEvidence = "none",
+        status: ExecutionLegStatus | None = None,
+        filled_size: Decimal | None = None,
+        avg_price: Decimal | None = None,
+        venue_phase: str | None = None,
+        age_ms: int | None = None,
+        detail: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record one leg state change that is not a fresh submission.
+
+        Identity and request come from the leg report the resolution path already
+        holds, so a resolve, absence or cancel event matches the report it came
+        from; only the venue's answer at this transition is extra data.
+
+        Args:
+            pair_id: The pair the leg belongs to.
+            leg: The leg the transition is about.
+            phase: The leg transition being recorded.
+            evidence: Neutral reason the transition happened.
+            status: Resulting leg status, when the transition settles one.
+            filled_size: Venue-reported fill size, when the answer carried it.
+            avg_price: Venue-reported average, when the answer carried it.
+            venue_phase: The venue's own raw status text, unmapped.
+            age_ms: Submission age at the transition.
+            detail: Free prose for forensics.
+            error: Venue rejection or transport failure text.
+        """
+        self._lifecycle.emit_leg(
+            pair_id=pair_id,
+            venue=leg.venue,
+            asset_id=leg.asset_id,
+            direction=leg.direction,
+            phase=phase,
+            status=status,
+            oid_text=leg.oid_text,
+            client_order_id=leg.client_order_id,
+            requested_size=leg.requested_size,
+            price=leg.price,
+            filled_size=filled_size,
+            avg_price=avg_price,
+            age_ms=age_ms,
+            evidence=evidence,
+            venue_phase=venue_phase,
+            detail=detail,
+            error=error,
+        )
+
+    def _emit_resolve_unavailable(self, pair_id: int, leg: ExecutionLegReport) -> None:
+        """Record that a leg's venue offers no way to read its order back.
+
+        Emitted once per leg per episode: every later repair pass over the same
+        episode would otherwise repeat the same fact, since the leg can never
+        resolve on such a venue.
+
+        Args:
+            pair_id: The pair the leg belongs to.
+            leg: The unresolved leg whose venue cannot resolve orders.
+        """
+        if not self._lifecycle.enabled:
+            return
+        key = (self._lifecycle.begin(pair_id), leg.venue, leg.asset_id, leg.oid_text)
+        if key in self._resolve_unavailable:
+            return
+        self._resolve_unavailable.add(key)
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="resolve.unavailable",
+            age_ms=self._submission_age_ms(leg),
+            detail="venue has no order-resolving client, so the leg cannot be read back",
+        )
 
     def _skipped(self, signal: ArbSignal, now_ms: int, message: str) -> ExecutionReport:
         """Build the report for a signal that produced no order at all.

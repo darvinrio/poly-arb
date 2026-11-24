@@ -703,11 +703,12 @@ def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) 
     order_id = data.get("orderID")
     status = data.get("status")
     error_msg = data.get("errorMsg")
+    venue_phase = status if isinstance(status, str) and status else None
     if success is False:
         message = error_msg if isinstance(error_msg, str) and error_msg else "order rejected"
-        return OrderResult(status="error", error=message)
+        return OrderResult(status="error", error=message, venue_phase=venue_phase)
     if isinstance(error_msg, str) and error_msg:
-        return OrderResult(status="error", error=error_msg)
+        return OrderResult(status="error", error=error_msg, venue_phase=venue_phase)
     if success is not True:
         raise ExecutionError(
             f"ambiguous order response (success={success!r}, body sha256:{digest})"
@@ -723,7 +724,7 @@ def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) 
     except ExecutionError as exc:
         raise ExecutionError(f"{exc} (body sha256:{digest})") from exc
     if status == "live":
-        return OrderResult(status="resting", oid=normalized_oid)
+        return OrderResult(status="resting", oid=normalized_oid, venue_phase=status)
     filled_size = _filled_size(data, side)
     avg_price, partial_note = _basis_fill(signed, filled_size)
     if status == "delayed":
@@ -733,6 +734,7 @@ def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) 
             filled_size=filled_size,
             avg_price=avg_price,
             error=partial_note,
+            venue_phase=status,
         )
     return OrderResult(
         status="filled",
@@ -740,6 +742,7 @@ def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) 
         filled_size=filled_size,
         avg_price=avg_price,
         error=partial_note,
+        venue_phase=status,
     )
 
 
@@ -803,7 +806,9 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
     oid_text = oid if isinstance(oid, str) and oid else None
     matched = _validated_matched(_order_decimal(data, "size_matched"), signed)
     if status == "LIVE":
-        return OrderResult(status="resting", oid=oid_text, filled_size=matched)
+        return OrderResult(
+            status="resting", oid=oid_text, filled_size=matched, venue_phase=raw_status
+        )
     if status == "MATCHED":
         if matched is None or matched <= 0:
             raise ExecutionError(f"MATCHED order status has no positive size_matched: {matched!r}")
@@ -814,6 +819,7 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
             filled_size=matched,
             avg_price=avg_price,
             error=partial_note,
+            venue_phase=raw_status,
         )
     if status in _TERMINAL_ORDER_STATUSES:
         if matched is None:
@@ -828,12 +834,14 @@ def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> Or
                 filled_size=matched,
                 avg_price=avg_price,
                 error=partial_note,
+                venue_phase=raw_status,
             )
         return OrderResult(
             status="error",
             oid=oid_text,
             filled_size=Decimal(0),
             error=raw_status,
+            venue_phase=raw_status,
         )
     raise ExecutionError(f"unrecognized order status: {raw_status!r}")
 

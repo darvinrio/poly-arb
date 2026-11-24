@@ -91,6 +91,9 @@ DEFAULT_UNRESOLVED_GRACE_MS: Final[str] = "5000"
 DEFAULT_CANCEL_STUCK_FAK: Final[bool] = True
 """Default: cancel an immediate-or-cancel order its venue still reports as live."""
 
+DEFAULT_LIFECYCLE_EVENTS: Final[bool] = True
+"""Default: record the audit-only execution lifecycle event stream."""
+
 ExitMode = Literal["complete_else_unwind", "unwind"]
 """How an unmatched residual is repaired; v1 only sells the over-held leg."""
 
@@ -122,6 +125,7 @@ class ExecutionConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     balance_refresh_ms: str = DEFAULT_BALANCE_REFRESH_MS
     max_pair_notional: str = DEFAULT_MAX_PAIR_NOTIONAL
     max_run_notional: str = DEFAULT_MAX_RUN_NOTIONAL
+    lifecycle_events: bool = DEFAULT_LIFECYCLE_EVENTS
 
 
 class ArbDefaults(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -214,6 +218,7 @@ class ResolvedExecution(msgspec.Struct, frozen=True):
     balance_refresh_ms: int
     max_pair_notional: Decimal = Decimal(DEFAULT_MAX_PAIR_NOTIONAL)
     max_run_notional: Decimal = Decimal(DEFAULT_MAX_RUN_NOTIONAL)
+    lifecycle_events: bool = DEFAULT_LIFECYCLE_EVENTS
 
 
 class ResolvedRisk(msgspec.Struct, frozen=True):
@@ -742,8 +747,9 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
         Resolved target, age, balance-refresh and notional-cap values.
 
     Raises:
-        ConfigError: If any execution value is outside its contract, or the
-            per-attempt cap exceeds the per-run cap.
+        ConfigError: If any execution value is outside its contract, the
+            per-attempt cap exceeds the per-run cap, or the lifecycle switch is
+            not a bool.
     """
     target = _parse_decimal(config.leg_notional_target, "execution.leg_notional_target")
     if target < MIN_LEG_NOTIONAL_TARGET:
@@ -764,12 +770,15 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
             "execution.max_pair_notional must be <= execution.max_run_notional:"
             f" {max_pair_notional} > {max_run_notional}"
         )
+    if not isinstance(config.lifecycle_events, bool):
+        raise ConfigError(f"execution.lifecycle_events must be a bool: {config.lifecycle_events!r}")
     return ResolvedExecution(
         leg_notional_target=target,
         max_signal_age_ms=age,
         balance_refresh_ms=refresh_ms,
         max_pair_notional=max_pair_notional,
         max_run_notional=max_run_notional,
+        lifecycle_events=config.lifecycle_events,
     )
 
 

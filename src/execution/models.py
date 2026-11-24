@@ -70,6 +70,12 @@ class OrderResult(Struct):
     malformed body, which still raises. It is only ever evidence *of absence*:
     a caller clearing a hold on it must corroborate with a second witness rather
     than trust the single negative read.
+
+    ``venue_phase`` carries the venue's own raw status text (Polymarket's
+    ``live``/``matched``/``delayed``/``LIVE``/…, Hyperliquid's
+    ``resting``/``waitingForFill``/``filled``/``canceled``/…), unmapped. It is
+    audit data only: no branch reads it, and a client that leaves it ``None``
+    simply writes a null.
     """
 
     status: OrderStatus
@@ -79,6 +85,7 @@ class OrderResult(Struct):
     error: str | None = None
     client_order_id: str | None = None
     absent: bool = False
+    venue_phase: str | None = None
 
 
 class CancelResult(Struct):

@@ -484,21 +484,32 @@ def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
     status = statuses[0]
     if isinstance(status, str):
         if status == "waitingForFill":
-            return OrderResult(status="resting", client_order_id=cloid)
+            return OrderResult(
+                status="resting", client_order_id=cloid, venue_phase="waitingForFill"
+            )
         if status in _CANCELED_ORDER_STATUSES:
-            return OrderResult(status="error", error=status, client_order_id=cloid)
+            return OrderResult(
+                status="error", error=status, client_order_id=cloid, venue_phase=status
+            )
         raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
     if not isinstance(status, dict):
         raise ExecutionError(f"unexpected order status shape: {status!r}", client_order_id=cloid)
     if "resting" in status:
         resting = status["resting"]
         oid = resting.get("oid") if isinstance(resting, dict) else resting
-        return OrderResult(status="resting", oid=_response_oid(oid, cloid), client_order_id=cloid)
+        return OrderResult(
+            status="resting",
+            oid=_response_oid(oid, cloid),
+            client_order_id=cloid,
+            venue_phase="resting",
+        )
     if "waitingForFill" in status:
         waiting = status["waitingForFill"]
         raw_oid = waiting.get("oid") if isinstance(waiting, dict) else None
         oid = _response_oid(raw_oid, cloid) if raw_oid is not None else None
-        return OrderResult(status="resting", oid=oid, client_order_id=cloid)
+        return OrderResult(
+            status="resting", oid=oid, client_order_id=cloid, venue_phase="waitingForFill"
+        )
     if "filled" in status:
         filled = status["filled"]
         if not isinstance(filled, dict):
@@ -511,13 +522,21 @@ def _parse_order_response(body: dict[str, Any], cloid: str) -> OrderResult:
             filled_size=_response_decimal(filled.get("totalSz"), "totalSz", cloid),
             avg_price=_response_decimal(filled.get("avgPx"), "avgPx", cloid),
             client_order_id=cloid,
+            venue_phase="filled",
         )
     if "error" in status:
-        return OrderResult(status="error", error=str(status["error"]), client_order_id=cloid)
+        return OrderResult(
+            status="error",
+            error=str(status["error"]),
+            client_order_id=cloid,
+            venue_phase="error",
+        )
     if "canceled" in status:
         reason = status["canceled"]
         text = reason if isinstance(reason, str) and reason else "order canceled"
-        return OrderResult(status="error", error=text, client_order_id=cloid)
+        return OrderResult(
+            status="error", error=text, client_order_id=cloid, venue_phase="canceled"
+        )
     raise ExecutionError(f"unrecognized order status: {status!r}", client_order_id=cloid)
 
 
