@@ -13,7 +13,10 @@ auth in :mod:`src.venues.polymarket.auth`. :class:`PolymarketExecutionClient`
 owns one lazily created long-lived ``httpx.AsyncClient`` and derives its L2
 credentials once, on first authenticated use. Exactly one POST is issued per
 call and nothing is ever retried: an allowance or transport failure surfaces as
-an :class:`~src.execution.client.ExecutionError`, never a silent resubmit. v1 is
+an :class:`~src.execution.client.ExecutionError`, never a silent resubmit, and a
+request the signing step itself refuses surfaces as
+:class:`~src.execution.client.ExecutionRejection`, which proves nothing reached
+the CLOB. v1 is
 limit-only and mainnet only: ``gtc`` is GTC, ``alo`` is GTC plus post-only, and
 the common ``ioc`` maps to the CLOB's fill-or-kill ``FAK``, whose unfilled
 quantity the exchange cancels itself. FAK is a POST-body control only — the
@@ -23,7 +26,10 @@ stays ``0``, so no deadline is added to an immediate-or-cancel order.
 Live runs do not discover metadata. :meth:`PolymarketExecutionClient.preload_metadata`
 seeds the per-asset cache from the operator's one fixed ``tick_size``/``neg_risk``
 per configured asset, so an order is never signed against a cold-start
-``GET /book`` read.
+``GET /book`` read. The cache still has one refresh path: an order refused
+locally by the price or size grid triggers a single ``GET /book`` read for that
+asset, so a market that re-ticked becomes actionable instead of refusing every
+later order against a stale grid.
 
 The same transport serves two account reads. The signed L2
 ``/balance-allowance`` read backs
@@ -39,7 +45,20 @@ A third signed read, ``GET /data/order/{orderID}``, backs
 :class:`~src.execution.client.OrderResolvable` capability. It is the
 authoritative answer for an order whose submission reply was ``delayed``: the
 reply's amounts may echo the request, while this read reports the CLOB's own
-matched size.
+matched size. The CLOB answers that read with a literal ``null`` body when it
+holds no record of the order id, so a recordless answer is parsed as an
+explicitly *absent* :class:`~src.execution.models.OrderResult` rather than a
+failed read: absence is terminal, and only the caller — with a second witness —
+may act on it.
+
+A fill's average price never comes from an amount ratio the venue reports: both
+the submission reply and the order-status read carry the *limit* price, while a
+fill-or-kill buy spends its signed collateral at whatever price the book matched
+and therefore gets a different share count. The basis is the collateral the order
+was signed for over the venue's filled size, so a price-improved fill is recorded
+at what it actually cost. The client keeps each submitted order's signed amounts
+by order id for exactly that reason, and a matched size below the signed share
+count is reported with the whole signed amount as a conservative bound.
 """
 
 import asyncio
@@ -54,7 +73,8 @@ from eth_utils.address import to_checksum_address
 from loguru import logger
 from msgspec import Struct
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
+from src.execution.grid import GridError, size_step
 from src.execution.models import (
     CancelResult,
     ExecutionVenue,
@@ -83,13 +103,13 @@ from src.venues.polymarket.signing import (
     ProtocolVersion,
     UnsignedOrder,
     compute_limit_order_amounts,
+    compute_market_order_amounts,
     current_timestamp_ms,
     decimal_places,
     generate_salt,
     is_v2_position_id,
     parse_position_id,
     resolve_order_exchange_address,
-    resolve_rounding_config,
     sign_order,
     validate_price_on_tick_grid,
 )
@@ -123,6 +143,12 @@ _ACCEPTED_STATUSES: Final = frozenset({"live", "matched", "delayed"})
 _TERMINAL_ORDER_STATUSES: Final = frozenset({"CANCELED", "INVALID", "CANCELED_MARKET_RESOLVED"})
 """``/data/order`` statuses that mean the order can no longer fill."""
 
+_ABSENT_ORDER_ERROR: Final[str] = "order record not found"
+"""Error text for a ``null`` ``/data/order`` body: the CLOB holds no record of the id."""
+
+_SIGNED_ORDER_LIMIT: Final = 256
+"""Submitted orders whose signed amounts are kept for pricing a later resolution."""
+
 _ORDER_HASH_PATTERN: Final = re.compile(r"0x[0-9a-fA-F]{64}\Z")
 """A CLOB order id: the deterministic ``0x`` + 64-hex order hash."""
 
@@ -137,11 +163,14 @@ class MarketMetadata(Struct):
 class FixedMetadata(Struct):
     """One configured asset's authoritative tick size and neg-risk flag.
 
-    v1 has no metadata discovery or refresh: the operator declares exactly one
-    ``tick_size``/``neg_risk`` pair per configured asset and that declaration is
-    authoritative for both price-grid validation and the EIP-712 verifying
-    contract. :func:`_normalize_fixed_metadata` turns these into a complete,
-    canonical cache before the client is armed.
+    The operator declares exactly one ``tick_size``/``neg_risk`` pair per
+    configured asset and that declaration seeds the cache before the client is
+    armed, so it is authoritative for both price-grid validation and the EIP-712
+    verifying contract. :func:`_normalize_fixed_metadata` turns these into a
+    complete, canonical cache. The one thing that updates the cache afterwards
+    is :meth:`PolymarketExecutionClient._refresh_market_metadata`, a single
+    ``GET /book`` read after an order was refused locally by the price or size
+    grid.
     """
 
     asset_id: str
@@ -218,19 +247,50 @@ def validate_oid(oid: int | str) -> str:
     return oid.lower()
 
 
-def _validate_size(size: Decimal) -> None:
-    """Check an order size is finite and positive.
+def _is_grid_rejection(rejection: ExecutionRejection) -> bool:
+    """Return whether a local refusal was caused by the price or size grid.
+
+    The grid validators are the only ones that prefix their message with the
+    field they refused, so the client can tell a stale-metadata refusal — the one
+    a ``GET /book`` refresh can make actionable — from a malformed id, a
+    reduce-only request or an unsupported time-in-force.
+
+    Args:
+        rejection: The refusal raised while signing.
+
+    Returns:
+        True when the refusal names the price or the size grid.
+    """
+    return str(rejection).startswith(("price", "size"))
+
+
+def _validate_size(size: Decimal, tick_size: Decimal) -> None:
+    """Check an order size is finite, positive and on the market's share grid.
+
+    The share grid is the size step the market's tick implies (0.01 for every
+    configured market). A size off that grid cannot be signed exactly — the CLOB
+    would either refuse it or match a quantity the caller never asked for — so it
+    is rejected here rather than silently floored: the caller's request and the
+    venue's order must describe the same size.
 
     Args:
         size: Candidate order size.
+        tick_size: Market minimum tick size the share grid is derived from.
 
     Raises:
-        ExecutionError: If the size is not finite or not > 0.
+        ExecutionError: If the size is not finite, not > 0, or not a multiple of
+            the market's share grid.
     """
     if not size.is_finite():
         raise ExecutionError(f"size must be finite: {size}")
     if size <= 0:
         raise ExecutionError(f"size must be > 0: {size}")
+    _require_supported_tick(tick_size)
+    step = size_step("polymarket", tick_size)
+    if size % step != 0:
+        raise ExecutionError(
+            f"size {size} is off the market's {step} share grid: it must be a multiple of {step}"
+        )
 
 
 def _validate_price(price: Decimal) -> None:
@@ -308,10 +368,17 @@ def build_signed_order(
 ) -> SignedOrder:
     """Validate and convert a standardized order into a signed CLOB order.
 
-    Validation fails closed: an off-grid price, a size ≤ 0, a price outside
-    ``[0, 1]`` or with more than 3 decimals, a reduce-only request (the CLOB
-    has no such field) or an unsupported time-in-force is rejected rather than
-    silently adjusted.
+    Validation fails closed: an off-grid price, a size ≤ 0 or off the market's
+    share grid, a price outside ``[0, 1]`` or with more than 3 decimals, a
+    reduce-only request (the CLOB has no such field) or an unsupported
+    time-in-force is rejected rather than silently adjusted. Every refusal here
+    happens while the order is being signed, so it raises
+    :class:`~src.execution.client.ExecutionRejection`: the CLOB never saw the
+    request and no share can exist.
+
+    A cost-averaged price market order (``ioc`` → FAK) is signed from its
+    collateral side, at the market-order amount grids; every other order is
+    signed with the limit-order contract.
 
     Args:
         order: The standardized limit order.
@@ -326,21 +393,28 @@ def build_signed_order(
         The signed order with its wire order type and post-only flag.
 
     Raises:
-        ExecutionError: If the venue is unsupported or any constraint is broken.
+        ExecutionRejection: If the venue is unsupported or any constraint is
+            broken before transmission.
     """
     if order.venue != "polymarket":
-        raise ExecutionError(f"unsupported venue: {order.venue!r}")
-    asset_id = validate_asset_id(order.asset_id)
-    _validate_size(order.size)
-    _validate_price(order.price)
+        raise ExecutionRejection(f"unsupported venue: {order.venue!r}")
     if order.reduce_only:
-        raise ExecutionError("reduce_only is not supported for Polymarket")
-    validate_price_on_tick_grid(order.price, tick_size, "price")
-    order_type, post_only = resolve_tif(order.tif)
-    side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
-    maker_amount, taker_amount = compute_limit_order_amounts(
-        price=order.price, size=order.size, side=side, tick_size=tick_size
-    )
+        raise ExecutionRejection("reduce_only is not supported for Polymarket")
+    try:
+        asset_id = validate_asset_id(order.asset_id)
+        _validate_size(order.size, tick_size)
+        _validate_price(order.price)
+        validate_price_on_tick_grid(order.price, tick_size, "price")
+        order_type, post_only = resolve_tif(order.tif)
+        side: OrderSide = "BUY" if order.direction == "buy" else "SELL"
+        compute_amounts = (
+            compute_market_order_amounts if order_type == "FAK" else compute_limit_order_amounts
+        )
+        maker_amount, taker_amount = compute_amounts(
+            price=order.price, size=order.size, side=side, tick_size=tick_size
+        )
+    except ExecutionError as exc:
+        raise ExecutionRejection(str(exc)) from exc
     protocol_version: ProtocolVersion = "3" if is_v2_position_id(asset_id) else "2"
     signature_type = resolve_signature_type(account, wallet)
     unsigned = UnsignedOrder(
@@ -514,7 +588,7 @@ def _normalize_fixed_metadata(
             )
         if not isinstance(entry.neg_risk, bool):
             raise ExecutionError(f"neg_risk must be a bool: {entry.neg_risk!r}")
-        resolve_rounding_config(entry.tick_size)
+        _require_supported_tick(entry.tick_size)
         metadata[asset_id] = MarketMetadata(tick_size=entry.tick_size, neg_risk=entry.neg_risk)
     missing = tuple(asset for asset in configured if asset not in metadata)
     if missing:
@@ -524,20 +598,28 @@ def _normalize_fixed_metadata(
     return {asset: metadata[asset] for asset in configured}
 
 
-def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
+def parse_order_response(body: object, *, side: OrderSide, signed: SignedOrder) -> OrderResult:
     """Map a ``POST /order`` body onto a single-order result.
 
     ``live`` maps to ``resting``, ``matched`` to ``filled`` and ``delayed`` to
-    ``pending``. A ``delayed`` body additionally carries provisional fill numbers
-    from its ``makingAmount``/``takingAmount``: the exchange may be echoing the
-    request rather than a match, so they are a best estimate until
-    :meth:`PolymarketExecutionClient.resolve_order` reports the authoritative
-    state. A body the exchange did not accept (``success`` false or a non-empty
-    ``errorMsg``) becomes an ``error`` result carrying its message.
+    ``pending``. A ``delayed`` body additionally carries provisional fill numbers:
+    the exchange may be echoing the request rather than a match, so they are a
+    best estimate until :meth:`PolymarketExecutionClient.resolve_order` reports
+    the authoritative state. A body the exchange did not accept (``success`` false
+    or a non-empty ``errorMsg``) becomes an ``error`` result carrying its message.
+
+    The fill's average price is derived from the amounts the order was *signed*
+    for — the collateral we committed over the venue's filled size — never from
+    the reply's ``makingAmount``/``takingAmount``, which are the nominal amounts
+    at the limit price. Those body amounts are read only as the venue's evidence
+    that the order was matched and at what size; using them as a price overstates
+    the basis of any price-improved fill.
 
     Args:
         body: Decoded ``POST /order`` response body.
         side: Side of the submitted order, used to size a fill.
+        signed: The order exactly as it was signed and submitted, whose amounts
+            are the fill's basis.
 
     Returns:
         The per-order result.
@@ -566,22 +648,26 @@ def parse_order_response(body: object, *, side: OrderSide) -> OrderResult:
         raise ExecutionError(f"unexpected order response shape: {body!r}")
     if status == "live":
         return OrderResult(status="resting", oid=order_id)
+    filled_size = _filled_size(data, side)
+    avg_price, partial_note = _basis_fill(signed, filled_size)
     if status == "delayed":
         return OrderResult(
             status="pending",
             oid=order_id,
-            filled_size=_filled_size(data, side),
-            avg_price=_fill_price(data, side),
+            filled_size=filled_size,
+            avg_price=avg_price,
+            error=partial_note,
         )
     return OrderResult(
         status="filled",
         oid=order_id,
-        filled_size=_filled_size(data, side),
-        avg_price=_fill_price(data, side),
+        filled_size=filled_size,
+        avg_price=avg_price,
+        error=partial_note,
     )
 
 
-def parse_order_status(body: object) -> OrderResult:
+def parse_order_status(body: object, *, signed: SignedOrder | None = None) -> OrderResult:
     """Map a ``GET /data/order/{orderID}`` body onto a per-order result.
 
     The CLOB reports ``MATCHED`` with the size it matched, ``LIVE`` while the
@@ -593,17 +679,34 @@ def parse_order_status(body: object) -> OrderResult:
     ``error`` carrying the status text. The body's decimal strings are already in
     shares, so no fixed-point scaling is applied.
 
+    The body's ``price`` is the order's *limit* price, not the price it matched,
+    so it is never reported as a fill's average. The average comes from the
+    signed amounts — the collateral we committed over the matched size — when the
+    caller still has the signed order; without it the fill size is reported with
+    no average, and the caller's own notional stands in as the basis bound.
+
+    A literal ``null`` body answers a question the CLOB has no record for: the
+    order id was never seen, or has already been forgotten. That is a terminal
+    *absent* answer — ``status="error"`` with ``absent=True`` — not a malformed
+    body, so the caller can distinguish "the venue says this order does not
+    exist" from "the venue said something we could not read".
+
     Args:
         body: Decoded ``GET /data/order`` response body.
+        signed: The order as it was signed, whose amounts are the fill's basis;
+            None when that record is no longer held.
 
     Returns:
-        The order's resolved result: ``filled``, ``resting`` or ``error``.
+        The order's resolved result: ``filled``, ``resting``, ``error``, or an
+        ``error`` flagged present-but-absent for a recordless body.
 
     Raises:
         ExecutionError: If the body or its status is malformed, so a status the
             service cannot interpret leaves the leg unresolved rather than
             guessed at.
     """
+    if body is None:
+        return OrderResult(status="error", absent=True, error=_ABSENT_ORDER_ERROR)
     if not isinstance(body, dict):
         raise ExecutionError(f"unexpected order status shape: {body!r}")
     data = cast(dict[str, object], body)
@@ -617,22 +720,44 @@ def parse_order_status(body: object) -> OrderResult:
     if status == "LIVE":
         return OrderResult(status="resting", oid=oid_text, filled_size=matched)
     if status == "MATCHED":
+        avg_price, partial_note = _resolved_basis(signed, matched)
         return OrderResult(
             status="filled",
             oid=oid_text,
             filled_size=matched,
-            avg_price=_order_decimal(data, "price"),
+            avg_price=avg_price,
+            error=partial_note,
         )
     if status in _TERMINAL_ORDER_STATUSES:
         if matched is not None and matched > 0:
+            avg_price, partial_note = _resolved_basis(signed, matched)
             return OrderResult(
                 status="filled",
                 oid=oid_text,
                 filled_size=matched,
-                avg_price=_order_decimal(data, "price"),
+                avg_price=avg_price,
+                error=partial_note,
             )
         return OrderResult(status="error", oid=oid_text, error=raw_status)
     raise ExecutionError(f"unrecognized order status: {raw_status!r}")
+
+
+def _resolved_basis(
+    signed: SignedOrder | None, matched: Decimal | None
+) -> tuple[Decimal | None, str | None]:
+    """Derive a resolved fill's average price from the order's signed amounts.
+
+    Args:
+        signed: The order as it was signed, or None when the record is gone.
+        matched: The CLOB's matched share size.
+
+    Returns:
+        ``(average_price, partial_note)``; both None when the signed amounts are
+        unknown, because the limit price is not a fill price.
+    """
+    if signed is None:
+        return None, None
+    return _basis_fill(signed, matched)
 
 
 def _order_decimal(body: Mapping[str, object], key: str) -> Decimal | None:
@@ -712,8 +837,23 @@ def _parse_tick_size(raw: object) -> Decimal:
         tick_size = Decimal(str(raw))
     else:
         raise ExecutionError(f"book tick_size must be numeric: {raw!r}")
-    resolve_rounding_config(tick_size)
+    _require_supported_tick(tick_size)
     return tick_size
+
+
+def _require_supported_tick(tick_size: Decimal) -> None:
+    """Refuse a tick size the venue size grid has no step for.
+
+    Args:
+        tick_size: Candidate market minimum tick size.
+
+    Raises:
+        ExecutionError: If the tick is not in the supported table.
+    """
+    try:
+        size_step("polymarket", tick_size)
+    except GridError as exc:
+        raise ExecutionError(str(exc)) from exc
 
 
 def _filled_size(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
@@ -726,39 +866,73 @@ def _filled_size(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
         return None
 
 
-def _fill_price(body: Mapping[str, object], side: OrderSide) -> Decimal | None:
-    """Derive a fill's average price from a ``POST /order`` body's amounts.
+def _signed_cash(signed: SignedOrder) -> Decimal:
+    """Return the collateral a signed order commits, in USDC.
 
-    Both amounts are USDC-base-unit integer strings, so their ratio is already a
-    per-share price and needs no scaling. A buy pays ``makingAmount`` USDC for
-    ``takingAmount`` shares; a sell receives ``takingAmount`` USDC for
-    ``makingAmount`` shares.
+    A buy spends its ``makerAmount`` USDC however the book prices the match, and
+    a sell signs away its shares for the ``takerAmount`` USDC it asks. That
+    signed amount — not the reply's nominal ratio at the limit price — is what
+    the order actually costs.
 
     Args:
-        body: Decoded ``POST /order`` response body.
-        side: Side of the submitted order.
+        signed: The order as it was signed and submitted.
 
     Returns:
-        ``usdc / shares`` as an exact Decimal, or None when either amount is
-        missing, zero or not a number.
+        The signed collateral amount in USDC.
     """
-    usdc_key, shares_key = (
-        ("makingAmount", "takingAmount") if side == "BUY" else ("takingAmount", "makingAmount")
+    order = signed.order
+    amount = order.maker_amount if order.side == "BUY" else order.taker_amount
+    return Decimal(amount).scaleb(-COLLATERAL_DECIMALS)
+
+
+def _signed_shares(signed: SignedOrder) -> Decimal:
+    """Return the share quantity a signed order commits.
+
+    Args:
+        signed: The order as it was signed and submitted.
+
+    Returns:
+        The signed share quantity, on the venue's 6-decimal share scale.
+    """
+    order = signed.order
+    amount = order.taker_amount if order.side == "BUY" else order.maker_amount
+    return Decimal(amount).scaleb(-COLLATERAL_DECIMALS)
+
+
+def _basis_fill(
+    signed: SignedOrder, filled_size: Decimal | None
+) -> tuple[Decimal | None, str | None]:
+    """Derive a fill's average price from the amounts the order was signed for.
+
+    A full fill's cash is exactly the collateral we signed: the exchange spends
+    that budget at whatever price the book matched, which is why a price-improved
+    fill gets *more* shares than requested and why the reply's nominal amounts
+    (at the limit price) are not the price paid. The average is the signed cash
+    over the venue's filled size.
+
+    A fill short of the signed share quantity is a partial match: there is no
+    answer yet for what part of the budget was spent, so the whole signed amount
+    stands as the conservative bound and the returned note says so for the leg's
+    error text.
+
+    Args:
+        signed: The order as it was signed and submitted.
+        filled_size: The venue's filled share quantity, or None when it gave none.
+
+    Returns:
+        ``(average_price, partial_note)``; both None when the fill size is
+        unknown or not positive.
+    """
+    if filled_size is None or filled_size <= 0:
+        return None, None
+    cash = _signed_cash(signed)
+    shares = _signed_shares(signed)
+    if filled_size >= shares:
+        return cash / filled_size, None
+    note = (
+        f"partial fill {filled_size} of {shares} shares: basis is the full signed {cash} USDC bound"
     )
-    raw_usdc = body.get(usdc_key)
-    raw_shares = body.get(shares_key)
-    if not isinstance(raw_usdc, str) or not raw_usdc:
-        return None
-    if not isinstance(raw_shares, str) or not raw_shares:
-        return None
-    try:
-        usdc = Decimal(raw_usdc)
-        shares = Decimal(raw_shares)
-    except (ValueError, ArithmeticError):
-        return None
-    if shares <= 0:
-        return None
-    return usdc / shares
+    return cash / filled_size, note
 
 
 class PolymarketExecutionClient:
@@ -767,11 +941,12 @@ class PolymarketExecutionClient:
     The client owns one lazily created long-lived ``httpx.AsyncClient`` and is
     used as an async context manager or closed explicitly with :meth:`aclose`.
     L2 credentials are derived once on first authenticated use (or supplied at
-    construction) and reused. Market metadata is cached per asset without
-    expiry; :meth:`preload_metadata` seeds the whole configured asset set before
-    a run is armed, caller-supplied values update the cache, and ``GET /book``
-    is only a cold-start fallback. It performs exactly one POST per call and
-    never retries. It also answers :meth:`available_balance`, the balance duty
+    construction) and reused. Market metadata is cached per asset and
+    :meth:`preload_metadata` seeds the whole configured asset set before a run is
+    armed, so a warm cache never reads on the order path; ``GET /book`` is a
+    cold-start fallback and the one refresh path after a price/size grid
+    rejection. It performs exactly one POST per call and never retries. It also
+    answers :meth:`available_balance`, the balance duty
     :class:`~src.execution.client.ExecutionClient` puts on every client — a
     signed L2 read of the wallet's USDC balance — and :meth:`open_positions`,
     the inventory duty, answered by one public profile Data API positions walk.
@@ -800,6 +975,7 @@ class PolymarketExecutionClient:
         self._http: httpx.AsyncClient | None = None
         self._metadata_cache: dict[str, MarketMetadata] = {}
         self._metadata_locks: dict[str, asyncio.Lock] = {}
+        self._signed_orders: dict[str, SignedOrder] = {}
 
     async def __aenter__(self) -> "PolymarketExecutionClient":
         """Enter the async context, creating the transport on first use.
@@ -927,7 +1103,7 @@ class PolymarketExecutionClient:
         """
         token_id = validate_asset_id(asset_id)
         if tick_size is not None:
-            resolve_rounding_config(tick_size)
+            _require_supported_tick(tick_size)
         if neg_risk is not None and not isinstance(neg_risk, bool):
             raise ExecutionError(f"neg_risk must be a bool: {neg_risk!r}")
 
@@ -959,6 +1135,56 @@ class PolymarketExecutionClient:
             self._metadata_cache[token_id] = metadata
             return metadata
 
+    async def _refresh_market_metadata(
+        self, asset_id: str, rejection: ExecutionRejection
+    ) -> ExecutionRejection:
+        """Re-read one asset's market metadata after a local grid rejection.
+
+        Metadata is cached per asset without expiry, so a market that re-ticked
+        after the cache was seeded would refuse every later order for that asset
+        locally, with a still-valid-looking message naming the old grid. The one
+        read that makes the refusal actionable happens after it: a public
+        ``GET /book`` updates the cache and the refusal is re-raised naming the
+        current tick. The rejected order is never rebuilt or resent — the next
+        signal is signed against the refreshed grid — so this adds one read per
+        rejected attempt and nothing to the order path.
+
+        A refresh that itself fails leaves the cached metadata untouched and the
+        rejection carries that failure, because the local refusal is still the
+        caller's answer either way.
+
+        Args:
+            asset_id: Venue-native ERC-1155 position id the order was for.
+            rejection: The grid refusal raised while signing that order.
+
+        Returns:
+            The rejection to raise, carrying the refreshed tick when the read
+            succeeded and the read's own failure when it did not.
+
+        Raises:
+            ExecutionError: If the asset id itself is malformed.
+        """
+        token_id = validate_asset_id(asset_id)
+        try:
+            fresh = await self._fetch_market_metadata(token_id)
+        except ExecutionError as exc:
+            return ExecutionRejection(f"{rejection}; market metadata refresh failed: {exc}")
+        cached = self._metadata_cache.get(token_id)
+        self._metadata_cache[token_id] = fresh
+        logger.warning(
+            "polymarket grid rejection for {} refreshed the market metadata"
+            " (tick {} -> {}, neg_risk {} -> {})",
+            token_id,
+            None if cached is None else cached.tick_size,
+            fresh.tick_size,
+            None if cached is None else cached.neg_risk,
+            fresh.neg_risk,
+        )
+        return ExecutionRejection(
+            f"{rejection}; market metadata refreshed for {token_id}:"
+            f" tick size is now {fresh.tick_size}, neg_risk {fresh.neg_risk}"
+        )
+
     async def build_order(
         self,
         order: StandardOrder,
@@ -983,11 +1209,13 @@ class PolymarketExecutionClient:
             The signed order with its wire order type and post-only flag.
 
         Raises:
-            ExecutionError: If the venue or order is invalid, or metadata or
-                signing fails.
+            ExecutionRejection: If the venue or order is invalid; nothing was
+                signed away or transmitted.
+            ExecutionError: If market metadata cannot be resolved, or signing
+                itself fails.
         """
         if order.venue != "polymarket":
-            raise ExecutionError(f"unsupported venue: {order.venue!r}")
+            raise ExecutionRejection(f"unsupported venue: {order.venue!r}")
         metadata = await self._resolve_market_metadata(
             order.asset_id, tick_size=tick_size, neg_risk=neg_risk
         )
@@ -1016,14 +1244,30 @@ class PolymarketExecutionClient:
                 asset's cache.
 
         Returns:
-            The per-order result: resting, filled, pending or rejected.
+            The per-order result: resting, filled, pending or rejected. A fill's
+            ``avg_price`` is the collateral the order was signed for over the
+            venue's filled size — never the reply's nominal ratio at the limit
+            price — and a match below the signed share count carries the
+            conservative-bound note in its ``error`` text.
 
         Raises:
-            ExecutionError: On validation failure, transport failure, a non-200
-                response or an auth failure. An allowance rejection carries the
-                CLOB's message, which names the offending spender.
+            ExecutionRejection: If the order is refused locally while being
+                signed — a malformed asset id, an off-grid size or price, a
+                reduce-only request or an unsupported time-in-force. Nothing
+                reached the CLOB and no share can exist. A refusal naming the
+                price or size grid from the cached metadata also triggers one
+                ``GET /book`` refresh for that asset, and the refusal is
+                re-raised naming the current tick.
+            ExecutionError: On metadata read failure, transport failure, a
+                non-200 response or an auth failure. An allowance rejection
+                carries the CLOB's message, which names the offending spender.
         """
-        signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
+        try:
+            signed = await self.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
+        except ExecutionRejection as exc:
+            if tick_size is not None or neg_risk is not None or not _is_grid_rejection(exc):
+                raise
+            raise await self._refresh_market_metadata(order.asset_id, exc) from exc
         credentials = await self._ensure_credentials()
         auth = PolymarketAuth(self._account, credentials)
         payload = build_order_payload(signed, owner_api_key=credentials.key)
@@ -1036,7 +1280,27 @@ class PolymarketExecutionClient:
             base_url=self._config.base_url,
             timeout_s=self._config.timeout_s,
         )
-        return parse_order_response(body, side=signed.order.side)
+        result = parse_order_response(body, side=signed.order.side, signed=signed)
+        if isinstance(result.oid, str):
+            self._remember_signed(result.oid.lower(), signed)
+        return result
+
+    def _remember_signed(self, oid: str, signed: SignedOrder) -> None:
+        """Keep one submitted order's signed amounts so resolution can price it.
+
+        A later ``GET /data/order`` read reports a matched size and the order's
+        *limit* price, never the price it matched, so the collateral we signed is
+        the only honest basis. The record is bounded because a run places a
+        handful of orders; the oldest is dropped once the bound is reached.
+
+        Args:
+            oid: The CLOB order id the submission returned, lowercased so it
+                matches the normalized id :meth:`resolve_order` looks up.
+            signed: The order exactly as it was signed and submitted.
+        """
+        if len(self._signed_orders) >= _SIGNED_ORDER_LIMIT:
+            self._signed_orders.pop(next(iter(self._signed_orders)), None)
+        self._signed_orders[oid] = signed
 
     async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
         """Cancel one resting order by its CLOB order hash, exactly once.
@@ -1082,15 +1346,25 @@ class PolymarketExecutionClient:
         answer for an order whose submission reply was ``delayed``: the reply's
         amounts may echo the request, while this read reports the CLOB's own
         matched size. A ``LIVE`` order is reported ``resting`` rather than
-        treated as final, so the caller can decide how long to keep looking.
+        treated as final, so the caller can decide how long to keep looking; a
+        ``null`` body is reported as an ``error`` result flagged ``absent``,
+        because the CLOB holding no record of the id is itself an answer.
+
+        The read reports the order's limit price, not the price it matched, so
+        the fill's average is derived from the signed amounts of the matching
+        ``place_order`` when this client still holds them. Without that record
+        the result carries the matched size and no average price rather than a
+        limit price dressed as one, and the caller's own notional stands in as
+        the basis bound.
 
         Args:
             oid: CLOB order id as a ``0x`` + 64-hex hash; an ``int`` is rejected.
 
         Returns:
             The order's resolved result: ``filled`` at its matched size,
-            ``resting`` while it is still live, or ``error`` when it can no
-            longer fill.
+            ``resting`` while it is still live, ``error`` when it can no longer
+            fill, or an ``error`` flagged ``absent`` when the CLOB has no record
+            of the order.
 
         Raises:
             ExecutionError: On a malformed order id, transport failure, a non-200
@@ -1107,7 +1381,7 @@ class PolymarketExecutionClient:
             base_url=self._config.base_url,
             timeout_s=self._config.timeout_s,
         )
-        return parse_order_status(body)
+        return parse_order_status(body, signed=self._signed_orders.get(normalized))
 
     async def available_balance(self) -> Decimal:
         """Fetch the account-level USDC balance unencumbered for trading.

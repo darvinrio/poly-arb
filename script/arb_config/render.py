@@ -32,14 +32,17 @@ from script.arb_config.models import (
     decode_card,
 )
 from script.arb_exec.config import (
+    DEFAULT_CANCEL_STUCK_FAK,
     DEFAULT_EXIT_BOOK_MAX_AGE_MS,
     DEFAULT_EXIT_MODE,
     DEFAULT_MAX_EXIT_SLIPPAGE,
+    DEFAULT_MAX_UNMATCHED_DUST_USDC,
     DEFAULT_MAX_UNMATCHED_USDC,
     DEFAULT_PENDING_RESOLVE_ATTEMPTS,
     DEFAULT_PENDING_RESOLVE_INTERVAL_MS,
     DEFAULT_REPAIR_COSTS,
     DEFAULT_REPAIR_INTERVAL_MS,
+    DEFAULT_UNRESOLVED_GRACE_MS,
     ConfigError,
     ResolvedArbExec,
     load_config,
@@ -343,10 +346,13 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             "",
             "# Exposure safety. A pair holding unmatched inventory latches until an",
             "# exit leaves the venue flat; the run halts when aggregate unmatched",
-            "# notional reaches max_unmatched_usdc.",
+            "# notional reaches max_unmatched_usdc. A residual too small for any",
+            "# venue size grid is written off as dust instead of being traded.",
             "[risk]",
             f'max_unmatched_usdc = "{DEFAULT_MAX_UNMATCHED_USDC}"'
             "   # aggregate unmatched-exposure breaker",
+            f'max_unmatched_dust_usdc = "{DEFAULT_MAX_UNMATCHED_DUST_USDC}"'
+            "   # residual a pair may write off as dust and leave at the venue",
             f'exit_mode = "{DEFAULT_EXIT_MODE}"  # complete the missing leg first, else unwind',
             f'max_exit_slippage = "{DEFAULT_MAX_EXIT_SLIPPAGE}"'
             "   # bid may sit this far below the entry price",
@@ -361,6 +367,10 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             + "]  # one completion ceiling per repair attempt; length = attempts",
             f'repair_interval_ms = "{DEFAULT_REPAIR_INTERVAL_MS}"'
             "   # spacing between persistent repair passes",
+            f'unresolved_grace_ms = "{DEFAULT_UNRESOLVED_GRACE_MS}"'
+            "   # age a missing order record must reach before a hold may clear",
+            f"cancel_stuck_fak = {'true' if DEFAULT_CANCEL_STUCK_FAK else 'false'}"
+            "   # cancel a FAK the venue still reports live after the grace",
             "",
             "[polymarket]",
             "assets = [",

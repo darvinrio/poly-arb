@@ -1,9 +1,16 @@
 """The venue-agnostic execution seam: the client protocol and its error boundary.
 
-``ExecutionError`` is raised for everything that fails before a venue returns a
-per-order result — transport failures, non-200 responses and top-level
-``{"status": "err"}`` payloads. It carries the offending order's client order id
-when one exists, because an ambiguous timed-out place is only recoverable via
+Two failure types share this boundary, and the difference is the whole point.
+:class:`ExecutionRejection` means a client refused the request *before* handing
+anything to the transport: nothing was signed away and nothing was sent, so no
+quantity can have been bought. :class:`ExecutionError` is raised for everything
+that fails after a request may have left the process — transport failures,
+non-200 responses and top-level ``{"status": "err"}`` payloads — so its outcome
+is unknown. They are separate types, not one hierarchy, because a caller that
+holds quantity on a rejection invents a position no venue ever filled.
+
+``ExecutionError`` carries the offending order's client order id when one
+exists, because an ambiguous timed-out place is only recoverable via
 ``cancel_by_cloid``; the protocol itself never retries. Client-order-id cancels
 are an optional capability, declared separately by :class:`CloidCancellable`,
 since only venues that let the caller choose a cloid can support them. Post-hoc
@@ -24,12 +31,14 @@ from src.execution.models import CancelResult, ExecutionVenue, OrderResult, Stan
 
 
 class ExecutionError(Exception):
-    """A place or cancel failed before a venue per-order result could be produced.
+    """A place or cancel may have reached the venue and its outcome is unknown.
 
     Covers transport failures, non-200 responses and top-level
     ``{"status": "err"}`` payloads (bad signature, rate limit). When the failure
     belongs to a place, ``client_order_id`` holds the cloid that was sent (or
-    generated) so an ambiguous submission can be reconciled or cancelled.
+    generated) so an ambiguous submission can be reconciled or cancelled. A
+    request the client itself refused before transmission raises
+    :class:`ExecutionRejection` instead, never this.
     """
 
     def __init__(self, message: str, client_order_id: str | None = None) -> None:
@@ -41,6 +50,23 @@ class ExecutionError(Exception):
         """
         super().__init__(message)
         self.client_order_id = client_order_id
+
+
+class ExecutionRejection(Exception):
+    """A venue client refused a request before anything reached the transport.
+
+    Raised only from a client's conversion step: an unsupported venue, an
+    unknown time-in-force, an asset id the venue cannot parse, a size or price
+    off the venue's grid, or a notional below the venue's minimum. The refusal
+    happens while the request is being signed, so nothing was transmitted and no
+    fill is possible: a caller may report the leg as an outright failure and
+    hold nothing for it.
+
+    This is deliberately a sibling of :class:`ExecutionError`, never a subclass.
+    ``ExecutionError`` means the request may have left the process and its
+    outcome is unknown; the two outcomes must never be confused, so a handler
+    that decides whether quantity may exist must catch this type first.
+    """
 
 
 class ExecutionClient(Protocol):
@@ -66,8 +92,12 @@ class ExecutionClient(Protocol):
             The per-order result: resting, filled or rejected.
 
         Raises:
+            ExecutionRejection: If the client refused the order before any
+                transmission — off grid, unsupported venue, malformed asset id
+                or an unsupported time-in-force. Nothing can have filled.
             ExecutionError: On transport failure, a non-200 response or a
-                top-level ``{"status": "err"}`` payload.
+                top-level ``{"status": "err"}`` payload, i.e. once the order may
+                have reached the venue.
         """
         ...
 

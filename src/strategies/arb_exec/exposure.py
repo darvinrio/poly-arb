@@ -4,7 +4,10 @@ The execution ledger records what each pair holds per venue-native instrument
 from the venues' own confirmed fills. A pair is flat when every leg's quantity is
 equal, so its unmatched quantity on one leg is that leg's quantity above the
 smallest leg quantity of the same pair. That residual, valued at the leg's
-average entry price, is the exposure the safety layer acts on.
+average entry price, is the exposure the safety layer acts on. A caller may also
+pass a tolerance, in which case a residual valued at entry prices no larger than
+that tolerance counts as flat: two grids that never meet would otherwise latch a
+pair on a quantity no venue can trade.
 
 The helpers are deliberately pure and synchronous: the service updates its
 ledger immediately after an attempt resolves, before any further ``await``, so a
@@ -275,17 +278,52 @@ def pair_residuals(pair: ResolvedPair, held: Mapping[PositionKey, Decimal]) -> l
     return [max(ZERO, quantity - floor) for quantity in quantities]
 
 
-def pair_is_flat(pair: ResolvedPair, held: Mapping[PositionKey, Decimal]) -> bool:
-    """Report whether the pair has no unmatched quantity on any leg.
+def pair_is_flat(
+    pair: ResolvedPair,
+    held: Mapping[PositionKey, Decimal],
+    cost_basis: Mapping[PositionKey, Decimal] | None = None,
+    tolerance: Decimal = ZERO,
+) -> bool:
+    """Report whether the pair's unmatched quantity is flat, or only dust.
+
+    An exact test compares quantities, which two venues never make equal once
+    one leg trades on a 0.01-share grid and the other on an integral one: a
+    residual below either grid has no matching trade. A tolerance therefore
+    judges the *valued* residual instead — USDC at the leg's entry price — since
+    0.2 shares and 0.2 contracts are not comparable units. A leg that has a
+    residual but no cost basis cannot be valued, so it stays unflattened rather
+    than being written off blind.
 
     Args:
         pair: The resolved pair being checked.
         held: Held quantity per ledger key.
+        cost_basis: Cash paid per ledger key; only read when ``tolerance`` is
+            positive.
+        tolerance: Largest valued residual in USDC that still counts as flat.
+            Zero — the default — keeps the exact quantity test.
 
     Returns:
-        True when every residual is zero, including the all-zero case.
+        True when every residual is zero, or when ``tolerance`` is positive and
+        the residual valued at entry prices is at or below it.
     """
-    return all(residual == 0 for residual in pair_residuals(pair, held))
+    residuals = pair_residuals(pair, held)
+    if all(residual == 0 for residual in residuals):
+        return True
+    if tolerance <= 0:
+        return False
+    total = ZERO
+    for leg, residual in zip(pair.legs, residuals, strict=True):
+        if residual == 0:
+            continue
+        key = (pair.id, leg.asset_id)
+        quantity = held.get(key, ZERO)
+        basis = ZERO if cost_basis is None else cost_basis.get(key, ZERO)
+        if quantity <= 0 or basis <= 0:
+            return False
+        total += residual * (basis / quantity)
+        if total > tolerance:
+            return False
+    return True
 
 
 def missing_quantities(

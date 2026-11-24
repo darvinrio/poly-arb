@@ -62,6 +62,14 @@ class OrderResult(Struct):
     Hyperliquid and a ``0x``-prefixed 64-hex hash ``str`` on Polymarket; each
     client rejects the other's form. ``client_order_id`` echoes the cloid sent
     (or generated), tying the result back to the submission.
+
+    ``absent`` marks the one negative answer a venue can give about an order it
+    was asked to describe: the venue has no record of it at all. That is a
+    terminal answer, not a read failure, so it is reported as ``status="error"``
+    with ``absent=True`` and the evidence named in ``error`` — distinct from a
+    malformed body, which still raises. It is only ever evidence *of absence*:
+    a caller clearing a hold on it must corroborate with a second witness rather
+    than trust the single negative read.
     """
 
     status: OrderStatus
@@ -70,6 +78,7 @@ class OrderResult(Struct):
     avg_price: Decimal | None = None
     error: str | None = None
     client_order_id: str | None = None
+    absent: bool = False
 
 
 class CancelResult(Struct):

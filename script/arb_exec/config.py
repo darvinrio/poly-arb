@@ -49,6 +49,9 @@ DEFAULT_BALANCE_REFRESH_MS: Final[str] = "60000"
 DEFAULT_MAX_UNMATCHED_USDC: Final[str] = "20"
 """Default aggregate unmatched-exposure breaker threshold in USDC."""
 
+DEFAULT_MAX_UNMATCHED_DUST_USDC: Final[str] = "0.10"
+"""Default valued residual per pair a run writes off as dust instead of repairing."""
+
 DEFAULT_EXIT_MODE: Final[str] = "complete_else_unwind"
 """Default repair mode: complete the missing leg first, else sell the over-held one."""
 
@@ -69,6 +72,12 @@ DEFAULT_REPAIR_COSTS: Final[tuple[str, ...]] = ("0.98", "0.99", "1.00")
 
 DEFAULT_REPAIR_INTERVAL_MS: Final[str] = "2000"
 """Default spacing between persistent repair passes for a latched pair."""
+
+DEFAULT_UNRESOLVED_GRACE_MS: Final[str] = "5000"
+"""Default age a missing order record must reach before a hold may be cleared."""
+
+DEFAULT_CANCEL_STUCK_FAK: Final[bool] = True
+"""Default: cancel an immediate-or-cancel order its venue still reports as live."""
 
 ExitMode = Literal["complete_else_unwind", "unwind"]
 """How an unmatched residual is repaired; v1 only sells the over-held leg."""
@@ -103,6 +112,7 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     """Strict fields from the optional ``[risk]`` section."""
 
     max_unmatched_usdc: str = DEFAULT_MAX_UNMATCHED_USDC
+    max_unmatched_dust_usdc: str = DEFAULT_MAX_UNMATCHED_DUST_USDC
     exit_mode: str = DEFAULT_EXIT_MODE
     max_exit_slippage: str = DEFAULT_MAX_EXIT_SLIPPAGE
     exit_book_max_age_ms: str = DEFAULT_EXIT_BOOK_MAX_AGE_MS
@@ -110,6 +120,8 @@ class RiskConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     pending_resolve_interval_ms: str = DEFAULT_PENDING_RESOLVE_INTERVAL_MS
     repair_costs: list[str] = msgspec.field(default_factory=lambda: list(DEFAULT_REPAIR_COSTS))
     repair_interval_ms: str = DEFAULT_REPAIR_INTERVAL_MS
+    unresolved_grace_ms: str = DEFAULT_UNRESOLVED_GRACE_MS
+    cancel_stuck_fak: bool = DEFAULT_CANCEL_STUCK_FAK
 
 
 class PolymarketMarketConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -181,6 +193,7 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     """
 
     max_unmatched_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_USDC)
+    max_unmatched_dust_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_DUST_USDC)
     exit_mode: ExitMode = DEFAULT_EXIT_MODE
     max_exit_slippage: Decimal = Decimal(DEFAULT_MAX_EXIT_SLIPPAGE)
     exit_book_max_age_ms: int = int(DEFAULT_EXIT_BOOK_MAX_AGE_MS)
@@ -188,6 +201,8 @@ class ResolvedRisk(msgspec.Struct, frozen=True):
     pending_resolve_interval_ms: int = int(DEFAULT_PENDING_RESOLVE_INTERVAL_MS)
     repair_costs: tuple[Decimal, ...] = tuple(Decimal(cost) for cost in DEFAULT_REPAIR_COSTS)
     repair_interval_ms: int = int(DEFAULT_REPAIR_INTERVAL_MS)
+    unresolved_grace_ms: int = int(DEFAULT_UNRESOLVED_GRACE_MS)
+    cancel_stuck_fak: bool = DEFAULT_CANCEL_STUCK_FAK
 
 
 class ResolvedPolymarketMarket(msgspec.Struct, frozen=True):
@@ -670,12 +685,14 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         The resolved exposure-safety limits.
 
     Raises:
-        ConfigError: If the breaker threshold is not strictly positive, the exit
-            mode is unknown, the slippage is negative, the book age limit or
-            resolve cadence is not a positive integer, or the repair ladder is
-            empty or not non-decreasing.
+        ConfigError: If the breaker threshold is not strictly positive, the dust
+            tolerance is negative, the exit mode is unknown, the slippage is
+            negative, the book age limit, the resolve cadence or the unresolved
+            grace is not a positive integer, or the repair ladder is empty or
+            not non-decreasing.
     """
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
+    dust = _parse_non_negative(config.max_unmatched_dust_usdc, "risk.max_unmatched_dust_usdc")
     if config.exit_mode not in ("complete_else_unwind", "unwind"):
         raise ConfigError(
             f"risk.exit_mode must be 'complete_else_unwind' or 'unwind': {config.exit_mode!r}"
@@ -703,8 +720,14 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
     repair_interval_ms = _parse_integer(config.repair_interval_ms, "risk.repair_interval_ms")
     if repair_interval_ms <= 0:
         raise ConfigError(f"risk.repair_interval_ms must be > 0: {config.repair_interval_ms!r}")
+    unresolved_grace_ms = _parse_integer(config.unresolved_grace_ms, "risk.unresolved_grace_ms")
+    if unresolved_grace_ms <= 0:
+        raise ConfigError(f"risk.unresolved_grace_ms must be > 0: {config.unresolved_grace_ms!r}")
+    if not isinstance(config.cancel_stuck_fak, bool):
+        raise ConfigError(f"risk.cancel_stuck_fak must be a bool: {config.cancel_stuck_fak!r}")
     return ResolvedRisk(
         max_unmatched_usdc=threshold,
+        max_unmatched_dust_usdc=dust,
         exit_mode=exit_mode,
         max_exit_slippage=slippage,
         exit_book_max_age_ms=age,
@@ -712,6 +735,8 @@ def _resolve_risk(config: RiskConfig) -> ResolvedRisk:
         pending_resolve_interval_ms=resolve_interval_ms,
         repair_costs=repair_costs,
         repair_interval_ms=repair_interval_ms,
+        unresolved_grace_ms=unresolved_grace_ms,
+        cancel_stuck_fak=config.cancel_stuck_fak,
     )
 
 

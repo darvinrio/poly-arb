@@ -25,7 +25,7 @@ examples, as a known execution risk in spec/012-arb-execution-demo.md.
 """
 
 from collections.abc import Mapping, Sequence
-from decimal import ROUND_CEILING, Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Final
 
 from msgspec import Struct
@@ -37,12 +37,8 @@ from script.arb_exec.config import (
     ResolvedPolymarketMarket,
 )
 from src.common.models import Venue
+from src.execution.grid import GridError, ceil_to_step, coarsest_step, size_step
 from src.strategies.arb.models import ArbSignal, SignalLeg
-from src.venues.polymarket.execution import ExecutionError
-from src.venues.polymarket.signing import resolve_rounding_config
-
-HL_SIZE_DECIMALS: Final = 0
-"""Hyperliquid HIP-4 outcome sizes are integral, so the size grid step is one."""
 
 UNIT_WEIGHT: Final[Decimal] = Decimal("1")
 """The only leg weight v1 executes: one equal quantity on every leg."""
@@ -101,9 +97,8 @@ def _size_step(
 ) -> Decimal:
     """Return the smallest size increment one venue accepts for one instrument.
 
-    Hyperliquid HIP-4 sizes are integral, so its step is one contract. A
-    Polymarket market's step is the size grid its configured tick size implies,
-    which the signing module rounds share sizes onto.
+    The arithmetic lives in :mod:`src.execution.grid`; this only supplies the
+    market metadata the shared module cannot know about.
 
     Args:
         venue: Leg's venue.
@@ -118,7 +113,7 @@ def _size_step(
             size is unsupported and its size grid cannot be derived.
     """
     if venue == "hyperliquid":
-        return Decimal(1).scaleb(-HL_SIZE_DECIMALS)
+        return size_step("hyperliquid")
     market = markets.get(asset_id)
     if market is None:
         raise PreflightError(
@@ -126,12 +121,11 @@ def _size_step(
             " the leg's size grid is unknown, refusing to size the order"
         )
     try:
-        config = resolve_rounding_config(market.tick_size)
-    except ExecutionError as exc:
+        return size_step("polymarket", market.tick_size)
+    except GridError as exc:
         raise PreflightError(
             f"unsupported polymarket tick size {market.tick_size} for asset {asset_id}: {exc}"
         ) from exc
-    return Decimal(1).scaleb(-config.size)
 
 
 def _common_size_step(
@@ -154,7 +148,7 @@ def _common_size_step(
     Raises:
         PreflightError: If any leg's size grid cannot be derived.
     """
-    return max(_size_step(leg.venue, leg.asset_id, markets) for leg in legs)
+    return coarsest_step([_size_step(leg.venue, leg.asset_id, markets) for leg in legs])
 
 
 def _ceil_to_step(value: Decimal, step: Decimal) -> Decimal:
@@ -169,7 +163,9 @@ def _ceil_to_step(value: Decimal, step: Decimal) -> Decimal:
 
     The quantization happens once, here, so every leg is sized from the same
     already-grid-valid value and the equal-quantity contract does not depend on
-    how any venue treats an off-grid size.
+    how any venue treats an off-grid size. The arithmetic is
+    :func:`src.execution.grid.ceil_to_step`; this wrapper only reports a skip
+    instead of a grid error.
 
     The cost of rounding up is deliberate and bounded by one step: the plan may
     overspend the target by up to a step of notional, and may push the quantity
@@ -188,14 +184,10 @@ def _ceil_to_step(value: Decimal, step: Decimal) -> Decimal:
         PreflightError: If the quantity is not a positive finite decimal, or is
             too large to represent on the grid.
     """
-    if not value.is_finite() or value <= 0:
-        raise PreflightError(f"derived order quantity is not a positive finite number: {value}")
     try:
-        return value.quantize(step, rounding=ROUND_CEILING)
-    except InvalidOperation as exc:
-        raise PreflightError(
-            f"cannot round the derived order quantity {value} onto the {step} size grid"
-        ) from exc
+        return ceil_to_step(value, step)
+    except GridError as exc:
+        raise PreflightError(str(exc)) from exc
 
 
 def _check_legs_match(signal: ArbSignal, pair: ResolvedPair) -> None:
