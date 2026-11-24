@@ -47,6 +47,7 @@ from script.arb_config.outcomes import (
     outcome_coin,
     outcome_sides,
     pair_fixtures,
+    resolve_orientation,
 )
 from script.arb_config.render import (
     BuildError,
@@ -528,24 +529,29 @@ class HyperliquidTripletTests(unittest.TestCase):
 
         self.assertEqual(pairings[0].status, MatchStatus.UNMATCHED)
 
-    def test_manual_choice_swaps_coins_by_name(self) -> None:
+    def test_manual_choice_maps_reversed_triplet(self) -> None:
         """Orient a reversed operator-picked triplet onto the fixture slots."""
         reversed_contest = _contest(22240, first="Liverpool", second="Fenerbahce")
 
-        match = match_from_contest(reversed_contest, _fixture())
+        match = match_from_contest(reversed_contest, _fixture(), home_first=False)
 
         self.assertEqual(match.home, "Fenerbahce")
         self.assertEqual(match.away, "Liverpool")
         self.assertEqual(match.home_win, outcome_sides(22242))
         self.assertEqual(match.away_win, outcome_sides(22240))
 
-    def test_manual_choice_rejects_unrelated_teams(self) -> None:
-        """Raise rather than map a triplet that shares no participants."""
-        with self.assertRaisesRegex(MatchError, "lists Arsenal vs Chelsea"):
-            match_from_contest(
-                _contest(22240, first="Arsenal", second="Chelsea"),
-                _fixture(),
-            )
+    def test_unresolvable_names_need_explicit_orientation(self) -> None:
+        """Leave unknown names unresolved, then honour the operator's orientation."""
+        contest = _contest(22240, first="Fenerbahce", second="Milan")
+
+        self.assertIsNone(resolve_orientation(contest, _fixture()))
+
+        match = match_from_contest(contest, _fixture(), home_first=True)
+
+        self.assertEqual(match.home, "Fenerbahce")
+        self.assertEqual(match.away, "Milan")
+        self.assertEqual(match.home_win, outcome_sides(22240))
+        self.assertEqual(match.away_win, outcome_sides(22242))
 
     def test_contest_lookup_reports_unknown_start_id(self) -> None:
         """Fail loudly when the reviewed card names a triplet that vanished."""

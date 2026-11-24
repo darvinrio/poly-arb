@@ -9,6 +9,26 @@
 - **msgspec** — no `pydantic` or `dataclasses`
 - **loguru** — no `print` or `logging`; use `loguru` for structured logging.
 
+### Environment facts
+
+This host is not a standard dev container; these gaps recur every session.
+
+- **No `rg`.** The `grep`/`glob` tools fail with `ripgrep execution failed`. Do not retry them: use `git grep -n <pattern>` for tracked files and `grep -rn <pattern> <dir>` otherwise.
+- **BusyBox tools.** `grep` rejects `--include`/`--exclude-dir`; `find` rejects `-printf`/`-newermt`; `ps` rejects `-p`/`-o`. Use `git grep`, `find -mmin -N`, and `/proc/<pid>/status` (`VmRSS`) instead.
+- **Missing binaries.** No system `python3`, `jq`, `gh`, `sshpass`, or GNU `timeout`. Use `uv run python -c`, `curl` against the GitHub API, `uv run --with paramiko`, and background + `kill` respectively.
+- **Signals.** SIGINT sent to `uv run` never reaches the Python child, and a plain `cmd &` is reaped when the tool call ends. Use `( cmd & )` and signal the `.venv/bin/python` pid or its process group; send exactly one SIGINT or `run_all`'s flush is cancelled.
+- **Script mode.** `uv run python /tmp/x.py` does not put the repo on `sys.path`; run `uv run python -m <module>` or prefix `PYTHONPATH=.`.
+- **Cold starts.** The first `uv run` after an idle gap can exceed the 120s tool timeout while it syncs; re-run once before treating it as a hang.
+
+### Code gotchas
+
+- **polars** — static dtype classes are not instances: write `pl.String()` in schemas, never `pl.String`. Pass `empty_as_null=True` to `Series.explode()`. Renaming a hive key needs one scan per key name joined with `pl.concat(..., how="diagonal_relaxed")`; a single schema cannot bridge old and new key names.
+- **msgspec** — tag fields (`tag_field=`) never exist as instance attributes, only in encode/decode. `forbid_unknown_fields` is a `Struct` definition option, not a decode kwarg. Required fields cannot follow optional ones; use `kw_only=True` on the subclass.
+- **httpx** — `AsyncClient` has `aclose()`, not `close()`.
+- **Protocols** — a capability protocol must be `@runtime_checkable` before any `isinstance` probe.
+- **loguru** — the console sink writes to stderr, so capture `2>&1` when asserting CLI output; pass `format="{message}"` to callable sinks.
+- **dotenv** — never call `load_dotenv()` from a heredoc/stdin script; `find_dotenv` inspects the caller frame and raises `AssertionError`.
+
 ## Requirements
 
 ### Transaction guardrail
@@ -34,10 +54,16 @@
     - Function before theme - wire data, route, behaviour first, add theme next - plain page better than broken page
     - Each new integration is a new step - debug one new dependency at a time - especially when too many new parts are involved
     - Each todo has a human reviewer criterion
+    - Before starting task N+1, back-fill task N's commit hash and mark partially-done rows; a landed task must never still show `—`
+    - Every verifiable command must run offline: no secrets, network, Telegram, or live venue. If the live path is the only check, name the offline equivalent
+    - Quote shell-hostile arguments (`'#12090'`, not `#12090`) and keep one command per line
+  - A `Base branch:` header naming where the first task starts; when the spec builds on unmerged work, branch from the dependency tip, not `main`, and ask if no base is named
+  - A touched-files table verified against the working tree: every path either exists or is explicitly new, and the table names every file a criterion exercises, CLI parsers included
   - Zero Code
   - Any key constants or config values (colors, endpoints)
 - Do not progress past a task without explicit permission from the human (this includes spec generation and saving too)
 - Only the Human can commit code
+- Work on the current branch. Do not create a branch, commit, or push unless the human asks; sub-agent prompts inherit this rule.
 
 ### Strict typing
 
@@ -68,9 +94,12 @@
 - Use `f`-string
 - After completing any task, run the full checklist below.
 
-### No tests
+### Tests
 
-- Do not implement any testing. Saving tokens is paramount
+- Do not add new test files. Saving tokens is paramount.
+- When a change invalidates an existing test or fixture, update it in the same change.
+- The full suite is currently red on known-stale economics fixtures (`tests/test_arb_exec.py`: `pair 3 target must be exactly 1`). Do not treat unrelated red as a regression.
+- Verify with the test modules for your touched files (`uv run python -m unittest tests.test_<module>`) and record the command and result in the spec. The full `uv run python -m unittest discover -s tests` run becomes a gate once the fixtures are repaired.
 
 #### Verification checklist
 
@@ -80,9 +109,11 @@ Run before finishing any change:
 2. `uv run ruff check . --fix`
 3. `uv run ruff check .`
 4. `uv run ty check`
+5. `git diff --check`
 
-All four must pass.
+All five must pass. With more than one agent in the working tree, scope steps 1-3 to your touched files during the task; run the repo-wide checklist once at the end, after the other agents have stopped.
 
 ### Retrospective:
 - Upon completion confirmation from the user, review and offer feedback on user input, better framing that would have made the task easier.
 - When you hit a small friction while working-a tool call that missed and had to be retried, a confusing or undocumented setup step, a flaky command, a stale cache, a misleading error, a non-obvious gotcha-log it to `PAPERCUTS.md`. One or two sentences: what you were doing what got in the way (a guess at the cause/fix is a bonus). Do this proactively, in the moment, even though none of these are blocking-logged together they show where the repo needs sanding down. This is distinct from LOG.md (what you accomplished) and from Linear issues (real bugs / tracked work).
+- Land the `PAPERCUTS.md` entry in the same commit as the task that caused it, or in a `docs: papercuts` commit immediately after. Never carry an uncommitted entry into the next task.

@@ -13,7 +13,8 @@ token's ``tick_size``/``neg_risk``.
 
 No home/away swap action exists: Hyperliquid lists a contest in the same order
 as the Gamma title, so a reversed triplet is left unmatched in the automatic
-join and is mapped by participant name only when the operator picks it here.
+join. The operator's manual pick is authoritative; when the participant names
+do not resolve, the review asks which side is home before mapping the coins.
 """
 
 import sys
@@ -46,6 +47,7 @@ from script.arb_config.outcomes import (
     MatchError,
     contest_by_start_id,
     match_from_contest,
+    resolve_orientation,
 )
 from src.venues.polymarket.auth import CLOB_BASE_URL
 from src.venues.polymarket.execution import (
@@ -516,6 +518,10 @@ def _edit_token(pairing: Pairing) -> Pairing:
 def _choose_triplet(pairing: Pairing, contests: list[HyperliquidContest]) -> Pairing:
     """Let the human pick a Hyperliquid contest and map it onto the fixture.
 
+    The pick is authoritative. When the participant names do not resolve, the
+    human states which side is home instead of the choice being rejected by the
+    same comparison that left the fixture unmatched.
+
     Args:
         pairing: Fixture being reviewed.
         contests: Every reconstructed contest.
@@ -525,7 +531,7 @@ def _choose_triplet(pairing: Pairing, contests: list[HyperliquidContest]) -> Pai
 
     Raises:
         ReviewError: If a prompt was cancelled.
-        MatchError: If the contest does not list the fixture's two teams.
+        MatchError: If no contest was loaded.
     """
     if not contests:
         raise MatchError("no Hyperliquid contests were loaded; rerun without --no-hyperliquid")
@@ -541,7 +547,18 @@ def _choose_triplet(pairing: Pairing, contests: list[HyperliquidContest]) -> Pai
     start_id = _ask(
         questionary.select("Hyperliquid triplet", choices=choices, default=default).ask()
     )
-    match = match_from_contest(contest_by_start_id(contests, start_id), pairing.fixture)
+    contest = contest_by_start_id(contests, start_id)
+    home_first = resolve_orientation(contest, pairing.fixture)
+    if home_first is None:
+        picked = _ask(
+            questionary.select(
+                f"Triplet lists {contest.first} vs {contest.second}."
+                f" Which side is home in {pairing.fixture.title}?",
+                choices=[contest.first, contest.second],
+            ).ask()
+        )
+        home_first = picked == contest.first
+    match = match_from_contest(contest, pairing.fixture, home_first=home_first)
     return msgspec.structs.replace(
         pairing,
         status=MatchStatus.MATCHED,
