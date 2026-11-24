@@ -2109,6 +2109,10 @@ class ArbExecutionService(Publisher, Subscriber):
         non-terminal exit, so it can never forget a live hold. The dust itself is
         left at the venue.
 
+        Each pass is recorded on the audit stream as ``repair.pass`` with its rung,
+        ladder length and ceiling, and the pass's ending as ``repair.completed``,
+        ``repair.unwound``, ``repair.exhausted`` or ``watching``.
+
         Args:
             trigger: The settled attempt that created the live exposure, or the
                 resolved copy stored by the previous pass.
@@ -2120,6 +2124,14 @@ class ArbExecutionService(Publisher, Subscriber):
         total = len(self._risk.repair_costs)
         ceiling = self._risk.repair_costs[min(attempt, total) - 1]
         self._repair_attempts[pair.id] = attempt
+        self._lifecycle.emit_pair(
+            pair_id=pair.id,
+            phase="repair.pass",
+            detected_ts_ms=trigger.detected_ts_ms,
+            rung=attempt,
+            rung_count=total,
+            ceiling=ceiling,
+        )
         unverified_basis = any(leg.status in UNPROVEN_LEG_STATUSES for leg in trigger.legs)
         trigger = await self._resolve_report(trigger)
         self._latched_trigger[pair.id] = trigger
@@ -2138,6 +2150,11 @@ class ArbExecutionService(Publisher, Subscriber):
                 and leg.filled_size > 0
                 for leg in trigger.legs
             )
+            error = (
+                self._exhaustion_error(pair, attempt, reasons, proven=proven_held)
+                if exhausted_unproven
+                else "; ".join(reasons)
+            )
             self._publish_exposure(
                 ExposureReport(
                     pair_id=pair.id,
@@ -2149,16 +2166,31 @@ class ArbExecutionService(Publisher, Subscriber):
                     started_ts_ms=started_ms,
                     completed_ts_ms=_now_ms(),
                     legs=self._cancel_witnesses(trigger),
-                    error=(
-                        self._exhaustion_error(pair, attempt, reasons, proven=proven_held)
-                        if exhausted_unproven
-                        else "; ".join(reasons)
-                    ),
+                    error=error,
                 )
             )
             if exhausted_unproven:
                 self._repair_attempts.pop(pair.id, None)
                 self._watching.add(pair.id)
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="repair.exhausted",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    rung=attempt,
+                    rung_count=total,
+                    ceiling=ceiling,
+                    exposure_before=before,
+                    exposure_after=after,
+                    error=error,
+                )
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="watching",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    detail="unproven quantity keeps the pair latched",
+                )
                 logger.info(
                     "pair {} exhausted its ladder with unproven quantity; watching its"
                     " order ids without trading",
@@ -2236,6 +2268,30 @@ class ArbExecutionService(Publisher, Subscriber):
                     error=error,
                 )
             )
+            if flat:
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="repair.unwound" if action == "unwound" else "repair.completed",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    rung=attempt,
+                    rung_count=total,
+                    ceiling=ceiling,
+                    detail=error,
+                )
+            elif exhausted:
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="repair.exhausted",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    rung=attempt,
+                    rung_count=total,
+                    ceiling=ceiling,
+                    error=error,
+                )
         else:
             logger.info(
                 "repair attempt {}/{} ceiling {}: {}",
@@ -2257,6 +2313,14 @@ class ArbExecutionService(Publisher, Subscriber):
                 self._drop_unproven(pair.id)
             else:
                 self._watching.add(pair.id)
+                self._lifecycle.emit_pair(
+                    pair_id=pair.id,
+                    phase="watching",
+                    detected_ts_ms=trigger.detected_ts_ms,
+                    exposure_before=before,
+                    exposure_after=after,
+                    detail="ladder exhausted while still latched",
+                )
                 logger.info(
                     "pair {} exhausted its ladder while still {} USDC latched; watching"
                     " its order ids without trading",
@@ -2285,7 +2349,8 @@ class ArbExecutionService(Publisher, Subscriber):
         normal flat pass — and a dust residual also gets its one write-off log
         line. A pair that still holds an unproven quantity or an unresolved exit
         keeps the latch :meth:`_blocked_reason` reads, so a market that moves back
-        inside the edge is still refused until the venue answers.
+        inside the edge is still refused until the venue answers. Leaving the
+        watch set flat is recorded on the audit stream as ``pair.flat``.
 
         Args:
             trigger: The stored trigger of the exhausted pair, as last resolved.
@@ -2342,6 +2407,14 @@ class ArbExecutionService(Publisher, Subscriber):
                 legs=[],
                 error=None,
             )
+        )
+        self._lifecycle.emit_pair(
+            pair_id=pair.id,
+            phase="flat",
+            detected_ts_ms=resolved.detected_ts_ms,
+            exposure_before=before,
+            exposure_after=after,
+            detail="watch resolution left the pair flat",
         )
 
     def _confirmed_owner(self, pair: ResolvedPair) -> tuple[Venue, str, Decimal] | None:
