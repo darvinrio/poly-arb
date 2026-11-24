@@ -129,3 +129,36 @@ eg:
   }
 }
 ```
+
+## compressed deltas (since 2026-11-13)
+
+Since 2026-11-13 the venue sometimes sends the delta as one compressed blob
+under `data.c` instead of under `data.u`. The blob is standard base64 over a
+**raw DEFLATE** stream (RFC 1951, no zlib or gzip wrapper) — the same codec
+`fastAssetCtxs` uses, see `docs/hyperliquid/websockets/subscriptions.md`.
+
+Captured from production (a `#426570` DRAW YES delta):
+
+```json
+{"channel":"l2","data":{"c":"Vc0xDsIwDAXQu3xWq7KTOE5ylcoTKwMCtip3xyBK1cn6erb/hisGLiVVNQbhhSHWVZW7tV6EcMNY1w33WOOFreUEwjOStMiYTn+VWrX9NH+R9kOxsoMsjHlA1xO4Ex6fykRCHM85ZiZ1n28="}}
+```
+
+inflating it:
+
+```python
+zlib.decompress(base64.standard_b64decode(payload), -15)
+```
+
+yields the ordinary delta (a bare body — no `u` wrapper):
+
+```json
+{"c":"#426570","t":1795550978941,"l":[[{"p":"0.07832","s":"180.0"}],[{"p":"0.16658","s":"30.0"},{"p":"0.174","s":"31.0"},{"p":"0.195","s":"31.0"}]],"r":[[2,1,0],[0,1,3,5]]}
+```
+
+one bid upsert, three ask upserts and removals `[[2,1,0],[0,1,3,5]]`.
+
+The venue has not promised which variant it compresses, so the feed also
+accepts an inflated bare book snapshot (`{"coin","time","levels"}`) and a
+`{"s": {...}}` snapshot wrapper. Anything else is undecodable: the feed logs it
+and publishes nothing, because a delta applied to a wrong baseline is worse
+than a book that waits for the next `l2Book` snapshot.
