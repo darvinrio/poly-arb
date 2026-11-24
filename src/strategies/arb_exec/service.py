@@ -172,7 +172,7 @@ from src.strategies.arb_exec.exposure import (
     unproven_hold,
     unproven_value,
 )
-from src.strategies.arb_exec.lifecycle import LegEvidence, LifecycleLog
+from src.strategies.arb_exec.lifecycle import LegEvidence, LegPhase, LifecycleLog
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
     ExecutionLegStatus,
@@ -825,6 +825,7 @@ class ArbExecutionService(Publisher, Subscriber):
         self._latched_trigger: dict[int, ExecutionReport] = {}
         self._watching: set[int] = set()
         self._repairing: set[int] = set()
+        self._resolve_unavailable: set[tuple[str, Venue, str, str | None]] = set()
         super().__init__(bus)
         self._lifecycle: LifecycleLog = LifecycleLog(
             self.publish if execution.lifecycle_events else None
@@ -1411,14 +1412,14 @@ class ArbExecutionService(Publisher, Subscriber):
         legs: list[ExecutionLegReport] = []
         changed = False
         for leg in report.legs:
-            resolved = await self._resolve_leg(leg)
+            resolved = await self._resolve_leg(leg, report.pair_id)
             legs.append(resolved)
             changed = changed or resolved is not leg
         if not changed:
             return report
         return structs.replace(report, legs=legs)
 
-    async def _resolve_leg(self, leg: ExecutionLegReport) -> ExecutionLegReport:
+    async def _resolve_leg(self, leg: ExecutionLegReport, pair_id: int) -> ExecutionLegReport:
         """Ask the venue what became of one unresolved leg.
 
         A venue that answers ``absent`` — no record of the order id at all — is
@@ -1431,6 +1432,7 @@ class ArbExecutionService(Publisher, Subscriber):
 
         Args:
             leg: A leg report from the attempt or the stored repair trigger.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
 
         Returns:
             The leg with the venue's resolved status and fill numbers, the leg
@@ -1444,17 +1446,28 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         client = None if self._clients is None else self._clients.get(leg.venue)
         if not isinstance(client, OrderResolvable):
+            self._emit_resolve_unavailable(pair_id, leg)
             return leg
-        result = await self._read_order(client, leg.oid_text)
+        result = await self._read_order(client, pair_id, leg)
         if result is None:
             return leg
         if result.absent:
-            return await self._absent_leg(leg, client, result)
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.observed",
+                evidence="record_absent",
+                status=leg.status,
+                venue_phase=result.venue_phase,
+                age_ms=self._submission_age_ms(leg),
+                error=result.error,
+            )
+            return await self._absent_leg(leg, client, result, pair_id)
         requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
         status = _leg_status(result, requested)
         error = result.error
         if status == "resting":
-            cancel_note = await self._cancel_stuck_fak(leg)
+            cancel_note = await self._cancel_stuck_fak(leg, pair_id)
             if cancel_note is not None:
                 error = f"{error}; {cancel_note}" if error else cancel_note
         logger.info(
@@ -1476,7 +1489,7 @@ class ArbExecutionService(Publisher, Subscriber):
             resolved_ts_ms=_now_ms(),
         )
 
-    async def _cancel_stuck_fak(self, leg: ExecutionLegReport) -> str | None:
+    async def _cancel_stuck_fak(self, leg: ExecutionLegReport, pair_id: int) -> str | None:
         """Cancel an order the venue reports as still working despite its FAK.
 
         Every buy and sell this service submits is immediate-or-cancel, so a
@@ -1499,6 +1512,7 @@ class ArbExecutionService(Publisher, Subscriber):
 
         Args:
             leg: The unresolved leg whose venue still reports it as working.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle events.
 
         Returns:
             One line of evidence for the leg's ``error`` text — the cancel
@@ -1520,10 +1534,26 @@ class ArbExecutionService(Publisher, Subscriber):
         if client is None:
             return None
         self._cancelled.add(key)
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="cancel.requested",
+            age_ms=age_ms,
+            detail=f"venue still reports the FAK working after {age_ms}ms",
+        )
         try:
             cancelled = await client.cancel(leg.venue, leg.asset_id, leg.oid_text)
         except ExecutionRejection as exc:
             self._cancelled.discard(key)
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="cancel.settled",
+                evidence="cancel_refused",
+                age_ms=age_ms,
+                detail="cancel refused before transmission; the one-cancel claim was released",
+                error=str(exc),
+            )
             logger.warning(
                 "stuck FAK {} {} oid={}: cancel refused before transmission: {}",
                 leg.venue,
@@ -1533,6 +1563,15 @@ class ArbExecutionService(Publisher, Subscriber):
             )
             return f"stuck FAK cancel refused before transmission: {exc}"
         except Exception as exc:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="cancel.settled",
+                evidence="transport_unknown",
+                age_ms=age_ms,
+                detail="cancel transport failed; the cancel outcome is unconfirmed",
+                error=repr(exc),
+            )
             logger.warning(
                 "stuck FAK {} {} oid={}: cancel after {}ms failed: {!r}",
                 leg.venue,
@@ -1555,6 +1594,15 @@ class ArbExecutionService(Publisher, Subscriber):
             )
         else:
             held = _text(positions.get(leg.asset_id))
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="cancel.settled",
+            evidence="cancel_accepted",
+            age_ms=age_ms,
+            detail=f"{cancelled.status}, holding {held}",
+            error=cancelled.error,
+        )
         logger.info(
             "stuck FAK {} {} oid={}: LIVE after {}ms; cancel {} ({}), holding {}",
             leg.venue,
@@ -1591,7 +1639,11 @@ class ArbExecutionService(Publisher, Subscriber):
         ]
 
     async def _absent_leg(
-        self, leg: ExecutionLegReport, client: ExecutionClient, result: OrderResult
+        self,
+        leg: ExecutionLegReport,
+        client: ExecutionClient,
+        result: OrderResult,
+        pair_id: int,
     ) -> ExecutionLegReport:
         """Clear an unproven hold only when absence is old enough and corroborated.
 
@@ -1618,6 +1670,7 @@ class ArbExecutionService(Publisher, Subscriber):
             leg: The unresolved leg whose venue answered ``absent``.
             client: The armed client for that venue, used for the position read.
             result: The venue's absent answer, whose error text names the fact.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle events.
 
         Returns:
             The leg as a resolved ``error`` naming both evidence facts, or the
@@ -1625,6 +1678,15 @@ class ArbExecutionService(Publisher, Subscriber):
             the venue still reports a holding.
         """
         if leg.submitted_ts_ms is None:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="no_submission_stamp",
+                status=leg.status,
+                age_ms=None,
+                detail="leg has no submission stamp, so its age cannot be proven",
+            )
             logger.info(
                 "absent {} {} oid={}: no submission stamp, leg stays unresolved",
                 leg.venue,
@@ -1634,6 +1696,15 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         age_ms = _now_ms() - leg.submitted_ts_ms
         if age_ms < self._risk.unresolved_grace_ms:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="age_under_grace",
+                status=leg.status,
+                age_ms=age_ms,
+                detail=f"{age_ms}ms old < grace {self._risk.unresolved_grace_ms}ms",
+            )
             logger.info(
                 "absent {} {} oid={}: {}ms old < grace {}ms, leg stays unresolved",
                 leg.venue,
@@ -1646,6 +1717,16 @@ class ArbExecutionService(Publisher, Subscriber):
         try:
             positions = await client.open_positions([leg.asset_id])
         except Exception as exc:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="position_read_failed",
+                status=leg.status,
+                age_ms=age_ms,
+                detail="position read failed, so absence is uncorroborated",
+                error=repr(exc),
+            )
             logger.warning(
                 "absent {} {} oid={}: position read failed: {!r}; leg stays unresolved",
                 leg.venue,
@@ -1656,6 +1737,15 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         held = positions.get(leg.asset_id)
         if held is None:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="position_unreported",
+                status=leg.status,
+                age_ms=age_ms,
+                detail="position read returned no holding for the instrument",
+            )
             logger.warning(
                 "absent {} {} oid={}: no holding returned; leg stays unresolved",
                 leg.venue,
@@ -1664,6 +1754,15 @@ class ArbExecutionService(Publisher, Subscriber):
             )
             return leg
         if held != 0:
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="absent.refused",
+                evidence="position_nonzero",
+                status=leg.status,
+                age_ms=age_ms,
+                detail=f"venue reports {held} held, so the order did fill or is filling",
+            )
             logger.info(
                 "absent {} {} oid={}: venue reports {} held, so the order did fill or is"
                 " filling; leg stays unresolved and the pair latched",
@@ -1675,6 +1774,17 @@ class ArbExecutionService(Publisher, Subscriber):
             return leg
         error = (
             f"{result.error or 'order record not found'}; {leg.venue} holding 0 after {age_ms}ms"
+        )
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="absent.cleared",
+            evidence="none",
+            status="error",
+            venue_phase=result.venue_phase,
+            age_ms=age_ms,
+            detail="no order record and the venue reports holding 0",
+            error=error,
         )
         logger.info(
             "absent {} {} oid={}: no order record and {} holding 0 after {}ms;"
@@ -1694,7 +1804,9 @@ class ArbExecutionService(Publisher, Subscriber):
             resolved_ts_ms=_now_ms(),
         )
 
-    async def _read_order(self, client: OrderResolvable, oid: str) -> OrderResult | None:
+    async def _read_order(
+        self, client: OrderResolvable, pair_id: int, leg: ExecutionLegReport
+    ) -> OrderResult | None:
         """Poll one order's status a bounded number of times.
 
         The first terminal answer wins. A deadline is not a failure: the last
@@ -1705,13 +1817,21 @@ class ArbExecutionService(Publisher, Subscriber):
         is fail-closed: the leg keeps its original unresolved status and the pair
         latches exactly as it did before resolution existed.
 
+        One ``leg.resolve.read`` is emitted per call — never one per internal
+        retry — carrying the answer the caller uses, or the transport failure it
+        does not.
+
         Args:
             client: The order-resolving client for the leg's venue.
-            oid: The venue order id to read.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
+            leg: The unresolved leg whose order id is read.
 
         Returns:
             The last order result, or None when a read failed.
         """
+        oid = leg.oid_text
+        if oid is None:
+            return None
         attempts = max(1, self._risk.pending_resolve_attempts)
         interval_s = self._risk.pending_resolve_interval_ms / 1000
         result: OrderResult | None = None
@@ -1728,9 +1848,32 @@ class ArbExecutionService(Publisher, Subscriber):
                     attempts,
                     exc,
                 )
+                self._emit_leg_state(
+                    pair_id,
+                    leg,
+                    phase="resolve.read",
+                    evidence="transport_unknown",
+                    age_ms=self._submission_age_ms(leg),
+                    detail="the status read failed, so the leg stays unresolved",
+                    error=repr(exc),
+                )
                 return None
             if result.status in _TERMINAL_RESOLVE_STATUSES:
-                return result
+                break
+        if result is not None:
+            requested = leg.requested_size if leg.requested_size is not None else Decimal(0)
+            self._emit_leg_state(
+                pair_id,
+                leg,
+                phase="resolve.read",
+                evidence="record_absent" if result.absent else "none",
+                status=None if result.absent else _leg_status(result, requested),
+                filled_size=result.filled_size,
+                avg_price=result.avg_price,
+                venue_phase=result.venue_phase,
+                age_ms=self._submission_age_ms(leg),
+                error=result.error,
+            )
         return result
 
     def _record_unproven(self, pair_id: int, legs: Sequence[ExecutionLegReport]) -> None:
@@ -1866,7 +2009,7 @@ class ArbExecutionService(Publisher, Subscriber):
         fence = self._exit_fence.get(pair_id)
         if fence is None:
             return
-        resolved = await self._resolve_leg(fence)
+        resolved = await self._resolve_leg(fence, pair_id)
         if resolved.status in UNPROVEN_LEG_STATUSES:
             self._exit_fence[pair_id] = resolved
             return
@@ -3676,6 +3819,98 @@ class ArbExecutionService(Publisher, Subscriber):
             evidence=evidence,
             venue_phase=venue_phase,
             error=report.error,
+        )
+
+    def _submission_age_ms(self, leg: ExecutionLegReport) -> int | None:
+        """Measure how old a leg's submission is, for a resolve or absence event.
+
+        Args:
+            leg: The leg being reported.
+
+        Returns:
+            Milliseconds since submission, or None when the leg was never stamped.
+        """
+        if leg.submitted_ts_ms is None:
+            return None
+        return _now_ms() - leg.submitted_ts_ms
+
+    def _emit_leg_state(
+        self,
+        pair_id: int,
+        leg: ExecutionLegReport,
+        *,
+        phase: LegPhase,
+        evidence: LegEvidence = "none",
+        status: ExecutionLegStatus | None = None,
+        filled_size: Decimal | None = None,
+        avg_price: Decimal | None = None,
+        venue_phase: str | None = None,
+        age_ms: int | None = None,
+        detail: str | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Record one leg state change that is not a fresh submission.
+
+        Identity and request come from the leg report the resolution path already
+        holds, so a resolve, absence or cancel event matches the report it came
+        from; only the venue's answer at this transition is extra data.
+
+        Args:
+            pair_id: The pair the leg belongs to.
+            leg: The leg the transition is about.
+            phase: The leg transition being recorded.
+            evidence: Neutral reason the transition happened.
+            status: Resulting leg status, when the transition settles one.
+            filled_size: Venue-reported fill size, when the answer carried it.
+            avg_price: Venue-reported average, when the answer carried it.
+            venue_phase: The venue's own raw status text, unmapped.
+            age_ms: Submission age at the transition.
+            detail: Free prose for forensics.
+            error: Venue rejection or transport failure text.
+        """
+        self._lifecycle.emit_leg(
+            pair_id=pair_id,
+            venue=leg.venue,
+            asset_id=leg.asset_id,
+            direction=leg.direction,
+            phase=phase,
+            status=status,
+            oid_text=leg.oid_text,
+            client_order_id=leg.client_order_id,
+            requested_size=leg.requested_size,
+            price=leg.price,
+            filled_size=filled_size,
+            avg_price=avg_price,
+            age_ms=age_ms,
+            evidence=evidence,
+            venue_phase=venue_phase,
+            detail=detail,
+            error=error,
+        )
+
+    def _emit_resolve_unavailable(self, pair_id: int, leg: ExecutionLegReport) -> None:
+        """Record that a leg's venue offers no way to read its order back.
+
+        Emitted once per leg per episode: every later repair pass over the same
+        episode would otherwise repeat the same fact, since the leg can never
+        resolve on such a venue.
+
+        Args:
+            pair_id: The pair the leg belongs to.
+            leg: The unresolved leg whose venue cannot resolve orders.
+        """
+        if not self._lifecycle.enabled:
+            return
+        key = (self._lifecycle.begin(pair_id), leg.venue, leg.asset_id, leg.oid_text)
+        if key in self._resolve_unavailable:
+            return
+        self._resolve_unavailable.add(key)
+        self._emit_leg_state(
+            pair_id,
+            leg,
+            phase="resolve.unavailable",
+            age_ms=self._submission_age_ms(leg),
+            detail="venue has no order-resolving client, so the leg cannot be read back",
         )
 
     def _skipped(self, signal: ArbSignal, now_ms: int, message: str) -> ExecutionReport:
