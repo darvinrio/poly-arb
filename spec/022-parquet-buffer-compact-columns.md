@@ -183,7 +183,7 @@ The flush transient is larger than the buffer because Arrow `decimal128` is
 | `pyproject.toml`, `uv.lock` | add `pyarrow`, `numpy` |
 | `src/sinks/parquet/columns.py` | new: schema-derived column plan, typed leaf buffers, append, Arrow assembly, decimal codec |
 | `src/sinks/parquet/service.py` | `_buffers` holds column plans; `_route` appends; `_flush`/`_write` assemble and write |
-| `src/sinks/parquet/schema.py` | keep `polars_schema`; `row_builder` used only by the legacy path during migration |
+| `src/sinks/parquet/schema.py` | keep `polars_schema`; `row_builder` retained only as the prototype's dict parity reference |
 | `script/prototypes/compact_book_buffer.py` | measured prototype, not production code |
 | `spec/022-parquet-buffer-compact-columns.md` | this file |
 
@@ -195,7 +195,7 @@ The flush transient is larger than the buffer because Arrow `decimal128` is
 | 2 | **Add dependencies and the generic column module.** `pyarrow`/`numpy` in `pyproject.toml`; `columns.py` compiles the column plan from `msgspec.inspect` for all field shapes used by the nine models; decimal codec; assemble→`pl.DataFrame`. Sink still on the legacy buffer. | `uv run python -c "import pyarrow, numpy"` succeeds; the prototype rebuilt against `columns.py` produces a `pl.DataFrame` with a schema identical to `polars_schema` for every model; repo checklist passes. | `94be231` |
 | 3 | **Wire `Book` only.** `_ModelConfig` gains a column plan; `_route` appends `Book` into arrays and all other models into the legacy list; `_flush` handles both; `_write` assembles in the worker thread. Log buffered bytes and rows per partition at flush. | 10-minute observation run: `data/book` parquet schema and sampled values match a legacy baseline; log shows `Book` bytes/row ≤ 2 KB; process RSS stays under 1 GB; file naming and flush cadence unchanged. | `7d36786` |
 | 4 | **Migrate the remaining models**, one commit-sized group at a time: (a) `StampedPriceChangeEvent`, (b) `StampedBookEvent`, (c) `StampedL2Snapshot`, `StampedL2Update`, `StampedL2BookSnapshot`, (d) `ArbSignal`, `ExecutionReport`, `ExposureReport`. Each keeps the legacy path for models not yet migrated. | After each group: the folder's parquet schema, row count and sampled values match baseline; only migrated folders appear in the compact-buffer log; no OOM. | `76922cb`, `2e98745`, `ac6f306`, `a96a155` |
-| 5 | **Delete the legacy row path and soak.** Remove `build_row` from `_route`/`_buffers`, remove the fallback flag, run ≥2 h across both venues and ≥24 bucket boundaries at the 100k cap. | Soak log: no OOM, peak RSS ≤ 1 GB, flush lines/parts not worse than the 2026-11-22 baseline, all folders readable by the analytics scan, full verification checklist clean. | _pending_ |
+| 5 | **Delete the legacy row path and soak.** Remove `build_row` from `_route`/`_buffers`, remove the fallback flag, run ≥2 h across both venues and ≥24 bucket boundaries at the 100k cap. | Soak log: no OOM, peak RSS ≤ 1 GB, flush lines/parts not worse than the 2026-11-22 baseline, all folders readable by the analytics scan, full verification checklist clean. | `d31b89e` — code landed; soak outstanding |
 
 Tasks 3–5 are permission gates: do not start one until the previous criterion
 is reviewed and the human commits it.
