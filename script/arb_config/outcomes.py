@@ -190,29 +190,57 @@ def _match(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch | 
     )
 
 
-def match_from_contest(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch:
-    """Orient an operator-chosen contest onto a fixture's home/away slots.
+def resolve_orientation(contest: HyperliquidContest, fixture: Fixture) -> bool | None:
+    """Decide whether a contest lists the fixture's home side first.
 
-    The automatic join requires venue order, but a manually chosen triplet is
-    mapped by participant name in either direction, so a reversed listing still
-    assigns the right coins to the fixture's own slots.
+    The automatic join and this check share :func:`normalize_team`, so names it
+    cannot resolve return ``None``. The review stage then asks the operator
+    which side is home instead of rejecting a deliberately chosen triplet.
 
     Args:
-        contest: The contest the operator picked.
+        contest: Reconstructed Hyperliquid contest.
         fixture: Polymarket fixture with its Gamma home/away order.
 
     Returns:
-        The match oriented to the fixture's home and away slots.
-
-    Raises:
-        MatchError: If the contest does not list exactly the fixture's two
-            teams, in either order.
+        ``True`` when the contest lists home then away, ``False`` when it lists
+        them in reverse, or ``None`` when the names do not resolve.
     """
     home = normalize_team(fixture.home)
     away = normalize_team(fixture.away)
     first = normalize_team(contest.first)
     second = normalize_team(contest.second)
+    if not home or not away or home == away:
+        return None
     if first == home and second == away:
+        return True
+    if first == away and second == home:
+        return False
+    return None
+
+
+def match_from_contest(
+    contest: HyperliquidContest,
+    fixture: Fixture,
+    *,
+    home_first: bool,
+) -> HyperliquidMatch:
+    """Orient an operator-chosen contest onto a fixture's home/away slots.
+
+    The operator's choice is authoritative: the only decision left is whether
+    the contest lists the fixture's home side first. A reversed listing still
+    assigns the right coins to the fixture's own slots.
+
+    Args:
+        contest: The contest the operator picked.
+        fixture: Polymarket fixture with its Gamma home/away order, used only to
+            name the fixture when a reversed listing is logged.
+        home_first: True when ``contest.first`` is the fixture's home side,
+            False when it is the away side.
+
+    Returns:
+        The match oriented to the fixture's home and away slots.
+    """
+    if home_first:
         return HyperliquidMatch(
             start_id=contest.start_id,
             home=contest.first,
@@ -221,24 +249,20 @@ def match_from_contest(contest: HyperliquidContest, fixture: Fixture) -> Hyperli
             draw=contest.draw_coins,
             away_win=contest.second_coins,
         )
-    if first == away and second == home:
-        logger.warning(
-            "Hyperliquid triplet {} lists {} vs {} in reverse; mapping coins by name",
-            contest.start_id,
-            contest.first,
-            contest.second,
-        )
-        return HyperliquidMatch(
-            start_id=contest.start_id,
-            home=contest.second,
-            away=contest.first,
-            home_win=contest.second_coins,
-            draw=contest.draw_coins,
-            away_win=contest.first_coins,
-        )
-    raise MatchError(
-        f"triplet {contest.start_id} lists {contest.first} vs {contest.second},"
-        f" not {fixture.home} vs {fixture.away}"
+    logger.warning(
+        "Hyperliquid triplet {} lists {} vs {} in reverse of fixture {}; mapping coins by name",
+        contest.start_id,
+        contest.first,
+        contest.second,
+        fixture.slug,
+    )
+    return HyperliquidMatch(
+        start_id=contest.start_id,
+        home=contest.second,
+        away=contest.first,
+        home_win=contest.second_coins,
+        draw=contest.draw_coins,
+        away_win=contest.first_coins,
     )
 
 
