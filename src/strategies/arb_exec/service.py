@@ -1032,15 +1032,23 @@ class ArbExecutionService(Publisher, Subscriber):
     def _dispatch(self, signal: ArbSignal) -> None:
         """Start the one attempt a pair may have in flight, or report the pair busy.
 
+        The pair's lifecycle episode is opened here, before the busy check, so a
+        signal refused because its pair is already in flight is recorded on the
+        episode that pair already owns.
+
         Args:
             signal: The fired arb signal to act on.
         """
+        self._lifecycle.begin(signal.pair_id)
         task = self._inflight.get(signal.pair_id)
         if task is not None and not task.done():
-            self._publish(
-                self._skipped(
-                    signal, _now_ms(), f"pair {signal.pair_id} already has an execution in flight"
-                )
+            reason = f"pair {signal.pair_id} already has an execution in flight"
+            self._publish(self._skipped(signal, _now_ms(), reason))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=reason,
             )
             return
         self._inflight[signal.pair_id] = asyncio.create_task(
@@ -1098,17 +1106,41 @@ class ArbExecutionService(Publisher, Subscriber):
             signal: The fired arb signal to act on.
         """
         started_ms = _now_ms()
+        self._lifecycle.emit_pair(
+            pair_id=signal.pair_id,
+            phase="detected",
+            detected_ts_ms=signal.detected_ts_ms,
+        )
         blocked = self._blocked_reason(signal.pair_id)
         if blocked is not None:
             self._publish(self._skipped(signal, started_ms, blocked))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=blocked,
+            )
             return
         try:
             plan = self._plan(signal, started_ms)
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=str(exc),
+            )
             return
         if self._clients is None:
-            self._publish(self._planned(signal, plan, started_ms))
+            report = self._planned(signal, plan, started_ms)
+            self._publish(report)
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="planned",
+                detected_ts_ms=signal.detected_ts_ms,
+                report_status=report.status,
+            )
             return
         ledger = self._ledger
         reservation: int | None = None
@@ -1116,17 +1148,26 @@ class ArbExecutionService(Publisher, Subscriber):
             reservation = await self._balance_gate(ledger, plan)
         except PreflightError as exc:
             self._publish(self._skipped(signal, started_ms, str(exc)))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=str(exc),
+            )
             return
         admitted = self._admitted_notional + plan.total_notional
         if admitted > self._execution.max_run_notional:
             self._release_reservation(reservation)
-            self._publish(
-                self._skipped(
-                    signal,
-                    started_ms,
-                    f"run notional {admitted} would exceed execution.max_run_notional"
-                    f" {self._execution.max_run_notional}: attempt skipped",
-                )
+            reason = (
+                f"run notional {admitted} would exceed execution.max_run_notional"
+                f" {self._execution.max_run_notional}: attempt skipped"
+            )
+            self._publish(self._skipped(signal, started_ms, reason))
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="skipped",
+                detected_ts_ms=signal.detected_ts_ms,
+                detail=reason,
             )
             return
         self._admitted_notional = admitted
@@ -1134,14 +1175,37 @@ class ArbExecutionService(Publisher, Subscriber):
         detected: ExposureReport | None = None
         try:
             report = await self._attempt(signal, plan, started_ms)
+            self._lifecycle.emit_pair(
+                pair_id=signal.pair_id,
+                phase="placed",
+                detected_ts_ms=signal.detected_ts_ms,
+                report_status=report.status,
+            )
             report = await self._resolve_report(report)
             detected = self._detect_exposure(report)
             self._publish(report)
             if detected is not None:
                 self._publish_exposure(detected)
+                self._lifecycle.emit_pair(
+                    pair_id=signal.pair_id,
+                    phase="latched",
+                    detected_ts_ms=signal.detected_ts_ms,
+                    report_status=report.status,
+                    exposure_before=detected.exposure_before,
+                    exposure_after=detected.exposure_after,
+                )
                 halted = self._trip_breaker(signal, detected)
                 if halted is not None:
                     self._publish_exposure(halted)
+                    self._lifecycle.emit_pair(
+                        pair_id=signal.pair_id,
+                        phase="halted",
+                        detected_ts_ms=signal.detected_ts_ms,
+                        report_status=report.status,
+                        exposure_before=halted.exposure_before,
+                        exposure_after=halted.exposure_after,
+                        error=halted.error,
+                    )
         finally:
             if reservation is not None:
                 await self._settle(ledger, report, reservation)
