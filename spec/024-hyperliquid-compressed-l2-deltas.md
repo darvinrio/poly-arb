@@ -12,11 +12,19 @@ deltas as a **base64 + raw-DEFLATE compressed blob** under `data.c`:
 {"channel":"l2","data":{"c":"Vc0xDsIwDAXQu3xWq7KTOE5ylcoTKwMCtip3xyBK1cn6erb/hisGLiVVNQbhhSHWVZW7tV6EcMNY1w33WOOFreUEwjOStMiYTn+VWrX9NH+R9kOxsoMsjHlA1xO4Ex6fykRCHM85ZiZ1n28="}}
 ```
 
-decoding (base64 → `zlib.decompress(raw, -15)`) to a normal delta:
+decoding (`base64.standard_b64decode` → `zlib.decompress(raw, -15)`) to a normal
+delta. That literal blob is the fixture: it is one captured production message
+for `#426570` (DRAW YES, live in `script/arb_exec/ars_mnc_ucl.toml`) and decodes
+to:
 
 ```json
-{"c":"#426620","t":1795550341843,"l":[[{"p":"0.08882","s":"1470.0"},{"p":"0.0826","s":"3498.0"}],[{"p":"0.09","s":"232.0"}]],"r":[[],[]]}
+{"c":"#426570","t":1795550978941,"l":[[{"p":"0.07832","s":"180.0"}],[{"p":"0.16658","s":"30.0"},{"p":"0.174","s":"31.0"},{"p":"0.195","s":"31.0"}]],"r":[[2,1,0],[0,1,3,5]]}
 ```
+
+i.e. one bid upsert, three ask upserts and removals `[[2,1,0],[0,1,3,5]]`. A
+draft of this spec paired the same blob with an unrelated `#426620` delta that
+carried `r:[[],[]]`; the real decode above is authoritative and is what the doc
+note and the tests must use.
 
 `src/venues/hyperliquid/models.py:89` (`L2Data`) has only `s` (snapshot) and `u`
 (delta), so msgspec decodes such a message to `L2Data(s=None, u=None)`;
@@ -135,7 +143,7 @@ review gate is task 0.
 | # | Task | Human reviewer criterion | Commit |
 |---|---|---|---|
 | 0 | Review and approve this spec: the compressed wire form and its codec, fail-closed decoding, the two counters, and the fail-closed removal guard | Human confirms the decoded sample in `docs/notes/hyperliquid_l2.md` matches the payload captured from production, that no config key or downstream contract changes, and that `stale_assets` gating is explicitly deferred | — |
-| 1 | **Decode the compressed delta.** `L2Data.c`, the base64 + raw-DEFLATE + `msgspec.json` helper, route `c` → `L2Delta` → `L2Update`, keep `s` routing, document the wire form with a captured sample | Offline: `uv run python -m unittest tests.test_arb_exec` green, including a case that unwraps the literal captured payload into `L2Update(coin="#426620", time=1795550341843)` with two bid upserts, one ask upsert and `removals=([],[])`, and a case whose payload carries `r:[[4,0],[4]]` decoded to those removals; a truncated blob returns `None` and increments `_undecodable_messages` | — |
+| 1 | **Decode the compressed delta.** `L2Data.c`, the base64 + raw-DEFLATE + `msgspec.json` helper, route `c` → `L2Delta` → `L2Update`, keep `s` routing, document the wire form with a captured sample | Offline: `uv run python -m unittest tests.test_arb_exec.L2FeedTests` green (new class in the existing file; the full module is red on the stale `pair 3` config fixture, so scope the command), including a case that unwraps the literal captured payload into `L2Update(coin="#426570", time=1795550978941)` with one bid upsert, three ask upserts and `removals=([2,1,0],[0,1,3,5])`, a case whose compressed body carries `s` and is routed as a snapshot, and a truncated blob that returns `None` and publishes nothing | — |
 | 2 | **Make drops loud.** `_undecodable_messages`, one `WARNING` per connection per 60 s, the `feed_health` INFO line with `compressed/undecodable/malformed/reconnects` | Offline: a case asserts a good payload leaves both counters at zero while a garbage `c` increments `undecodable` once and returns `None`; `uv run python -m script.arb_exec script/arb_exec/ars_mnc_ucl.toml --validate` still passes and logs no new wiring; grep of the diff shows no `DEBUG` on the drop path | — |
 | 3 | **Fail closed on an unusable removal.** Out-of-range index clears and unprimes the coin instead of keeping the level | Offline: a case applies a delta whose removal index equals the side length and asserts the coin's book is empty, `stale_assets` contains it, and no `Book` is published until a fresh snapshot primes it again | — |
 | 4 | **Prove it at the venue.** Restart the armed bot for one session and watch the HL legs | Live (venue, read-only reads only): `feed_health` shows `compressed>0 undecodable=0`; `book_health` drift stops climbing; the next HL leg either fills or is rejected for a reason other than `iocCancelRejected`, confirmed with `orderStatus` by cloid. **Offline equivalent:** re-running task 1's cases plus `uv run python -m unittest tests.test_arb_exec`, which must show the captured payload applied rather than dropped | — |
@@ -171,3 +179,8 @@ the human commits.
 ## Amendment log
 
 - 2026-11-24 — draft, from the read-only investigation of the live host.
+- 2026-11-24 — the captured blob's real decode (`#426570`, `t=1795550978941`,
+  1 bid / 3 ask upserts, `r:[[2,1,0],[0,1,3,5]]`) replaces the unrelated
+  `#426620` example; task 1's criterion is scoped to a new `L2FeedTests` class
+  because the full `tests.test_arb_exec` module is red on a stale config
+  fixture.
