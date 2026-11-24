@@ -172,7 +172,7 @@ from src.strategies.arb_exec.exposure import (
     unproven_hold,
     unproven_value,
 )
-from src.strategies.arb_exec.lifecycle import LifecycleLog
+from src.strategies.arb_exec.lifecycle import LegEvidence, LifecycleLog
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
     ExecutionLegStatus,
@@ -2212,7 +2212,7 @@ class ArbExecutionService(Publisher, Subscriber):
                 requests, refusals = self._completion_candidates(pair, trigger_legs, ceiling)
                 reasons.extend(refusals)
                 if requests:
-                    legs, refusal = await self._complete(pair, requests)
+                    legs, refusal = await self._complete(pair, requests, attempt)
                     completion_legs = legs
                     repairs.extend(legs)
                     self._apply_legs(pair.id, legs)
@@ -2225,7 +2225,7 @@ class ArbExecutionService(Publisher, Subscriber):
                         )
         exits: list[ExecutionLegReport] = []
         if not self._pair_is_flat(pair):
-            exits = await self._unwind(pair, trigger_legs, reasons, proven)
+            exits = await self._unwind(pair, trigger_legs, reasons, proven, attempt)
             repairs.extend(exits)
             self._apply_legs(pair.id, exits)
         after = self._pair_exposure_value(pair)
@@ -2705,7 +2705,7 @@ class ArbExecutionService(Publisher, Subscriber):
         ], dust
 
     async def _complete(
-        self, pair: ResolvedPair, requests: Sequence[PlannedLeg]
+        self, pair: ResolvedPair, requests: Sequence[PlannedLeg], attempt: int
     ) -> tuple[list[ExecutionLegReport], str | None]:
         """Submit one IOC buy per missing leg through the balance gate.
 
@@ -2717,6 +2717,8 @@ class ArbExecutionService(Publisher, Subscriber):
         Args:
             pair: The latched pair being completed.
             requests: The IOC buy requests, one per missing leg.
+            attempt: The repair rung submitting the completion, recorded on each
+                leg's lifecycle event.
 
         Returns:
             The placed legs and a refusal reason when the gate or the armed
@@ -2750,7 +2752,14 @@ class ArbExecutionService(Publisher, Subscriber):
         try:
             placed = await asyncio.gather(
                 *(
-                    self._place(request, client, direction="buy", reduce_only=False)
+                    self._place(
+                        request,
+                        client,
+                        pair_id=pair.id,
+                        direction="buy",
+                        reduce_only=False,
+                        rung=attempt,
+                    )
                     for request, client in placed_pairs
                 )
             )
@@ -2766,6 +2775,7 @@ class ArbExecutionService(Publisher, Subscriber):
         trigger_legs: Mapping[str, ExecutionLegReport],
         reasons: list[str],
         proven: set[str],
+        attempt: int,
     ) -> list[ExecutionLegReport]:
         """Sell every over-held confirmed leg that a venue can prove it holds.
 
@@ -2797,6 +2807,8 @@ class ArbExecutionService(Publisher, Subscriber):
             proven: Accumulates the asset id of every residual leg whose holding
                 the venue vouched for, so the terminal report can tell a position
                 to flatten from a hold nothing proves.
+            attempt: The repair rung submitting any sell, recorded on the leg's
+                lifecycle event.
 
         Returns:
             The sell legs that were submitted, in configured leg order.
@@ -2870,8 +2882,10 @@ class ArbExecutionService(Publisher, Subscriber):
             exit_leg, transmitted = await self._place(
                 request,
                 client,
+                pair_id=pair.id,
                 direction="sell",
                 reduce_only=leg.venue == "hyperliquid",
+                rung=attempt,
             )
             if transmitted and exit_leg.status in UNPROVEN_LEG_STATUSES:
                 self._exit_fence[pair.id] = exit_leg
@@ -3483,7 +3497,7 @@ class ArbExecutionService(Publisher, Subscriber):
             plus the pair-level status and error derived from them.
         """
         legs = await asyncio.gather(
-            *(self._submit(leg, self._client(leg.venue)) for leg in plan.legs)
+            *(self._submit(leg, self._client(leg.venue), plan.pair_id) for leg in plan.legs)
         )
         return ExecutionReport(
             pair_id=plan.pair_id,
@@ -3498,7 +3512,9 @@ class ArbExecutionService(Publisher, Subscriber):
             error=_attempt_error(legs),
         )
 
-    async def _submit(self, leg: PlannedLeg, client: ExecutionClient) -> ExecutionLegReport:
+    async def _submit(
+        self, leg: PlannedLeg, client: ExecutionClient, pair_id: int
+    ) -> ExecutionLegReport:
         """Place one leg's buy IOC/FAK order and capture its outcome on its own.
 
         The common order shape is the whole strategy: a buy limit at the
@@ -3512,6 +3528,7 @@ class ArbExecutionService(Publisher, Subscriber):
         Args:
             leg: The planned leg request: the pair's quantity at the top ask.
             client: The armed client for the leg's venue.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
 
         Returns:
             The leg's report from the venue's own result, an ``unknown`` report
@@ -3519,7 +3536,9 @@ class ArbExecutionService(Publisher, Subscriber):
             ``error`` report when the client refused the request before sending
             it.
         """
-        report, _transmitted = await self._place(leg, client, direction="buy", reduce_only=False)
+        report, _transmitted = await self._place(
+            leg, client, pair_id=pair_id, direction="buy", reduce_only=False
+        )
         return report
 
     async def _place(
@@ -3527,8 +3546,10 @@ class ArbExecutionService(Publisher, Subscriber):
         leg: PlannedLeg,
         client: ExecutionClient,
         *,
+        pair_id: int,
         direction: Direction,
         reduce_only: bool,
+        rung: int | None = None,
     ) -> tuple[ExecutionLegReport, bool]:
         """Submit one IOC limit order exactly once and capture the venue's answer.
 
@@ -3540,12 +3561,19 @@ class ArbExecutionService(Publisher, Subscriber):
         buy that would add exposure after a sibling tripped it is refused as a
         local rejection, while a sell is allowed because it reduces risk.
 
+        Every return is also recorded on the lifecycle audit stream as one
+        ``submitted`` (buy) or ``exit.submitted`` (sell) leg event whose
+        ``evidence`` says whether the venue accepted the order, refused it before
+        transmission, or left the outcome unknown.
+
         Args:
             leg: The sized request: quantity, limit price and notional.
             client: The armed client for the leg's venue.
+            pair_id: The pair the leg belongs to, stamped on its lifecycle event.
             direction: Buy for an entry, sell for an unwind.
             reduce_only: Whether the venue must refuse to open new exposure with
                 this order; set on Hyperliquid sells.
+            rung: Repair rung that submitted the leg, or None for an entry.
 
         Returns:
             The leg's report and whether the request was accepted for
@@ -3554,19 +3582,18 @@ class ArbExecutionService(Publisher, Subscriber):
         """
         if direction == "buy" and self._breaker_tripped:
             refused_ms = _now_ms()
-            return (
-                _rejected_leg(
-                    leg,
-                    ExecutionRejection(
-                        "circuit breaker tripped before submission:"
-                        f" {self._breaker_reason(self._aggregate_exposure())}"
-                    ),
-                    refused_ms,
-                    refused_ms,
-                    direction,
+            report = _rejected_leg(
+                leg,
+                ExecutionRejection(
+                    "circuit breaker tripped before submission:"
+                    f" {self._breaker_reason(self._aggregate_exposure())}"
                 ),
-                False,
+                refused_ms,
+                refused_ms,
+                direction,
             )
+            self._emit_leg_submission(pair_id, report, rung=rung, evidence="venue_rejected")
+            return report, False
         order = StandardOrder(
             venue=leg.venue,
             asset_id=leg.asset_id,
@@ -3588,7 +3615,9 @@ class ArbExecutionService(Publisher, Subscriber):
                 leg.asset_id,
                 exc,
             )
-            return _rejected_leg(leg, exc, submitted_ms, _now_ms(), direction), False
+            report = _rejected_leg(leg, exc, submitted_ms, _now_ms(), direction)
+            self._emit_leg_submission(pair_id, report, rung=rung, evidence="venue_rejected")
+            return report, False
         except Exception as exc:
             logger.warning(
                 "execution submission is ambiguous for {} {} {}: {!r}",
@@ -3597,8 +3626,57 @@ class ArbExecutionService(Publisher, Subscriber):
                 leg.asset_id,
                 exc,
             )
-            return _ambiguous_leg(leg, exc, submitted_ms, _now_ms(), direction), True
-        return _submitted_leg(leg, result, submitted_ms, _now_ms(), direction), True
+            report = _ambiguous_leg(leg, exc, submitted_ms, _now_ms(), direction)
+            self._emit_leg_submission(pair_id, report, rung=rung, evidence="transport_unknown")
+            return report, True
+        report = _submitted_leg(leg, result, submitted_ms, _now_ms(), direction)
+        self._emit_leg_submission(
+            pair_id, report, rung=rung, evidence="none", venue_phase=result.venue_phase
+        )
+        return report, True
+
+    def _emit_leg_submission(
+        self,
+        pair_id: int,
+        report: ExecutionLegReport,
+        *,
+        rung: int | None,
+        evidence: LegEvidence,
+        venue_phase: str | None = None,
+    ) -> None:
+        """Record one submission attempt and the venue answer it drew.
+
+        The event is built from the same leg report the attempt publishes, so its
+        status, ids, fills and error text match the report one-to-one; only
+        ``venue_phase`` is extra, carried straight from the venue's own result
+        and never read back by a decision.
+
+        Args:
+            pair_id: The pair the submitted leg belongs to.
+            report: The leg report the submission produced.
+            rung: Repair rung that submitted the leg, or None for an entry.
+            evidence: Whether the venue accepted the order, refused it before
+                transmission, or left the outcome unknown.
+            venue_phase: The venue's own raw status text, unmapped.
+        """
+        self._lifecycle.emit_leg(
+            pair_id=pair_id,
+            venue=report.venue,
+            asset_id=report.asset_id,
+            direction=report.direction,
+            phase="exit.submitted" if report.direction == "sell" else "submitted",
+            status=report.status,
+            oid_text=report.oid_text,
+            client_order_id=report.client_order_id,
+            requested_size=report.requested_size,
+            price=report.price,
+            filled_size=report.filled_size,
+            avg_price=report.avg_price,
+            rung=rung,
+            evidence=evidence,
+            venue_phase=venue_phase,
+            error=report.error,
+        )
 
     def _skipped(self, signal: ArbSignal, now_ms: int, message: str) -> ExecutionReport:
         """Build the report for a signal that produced no order at all.
