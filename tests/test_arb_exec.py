@@ -1,10 +1,13 @@
 """Tests for the arb-execution config, the planner gates, the composition and the self-test."""
 
 import asyncio
+import base64
 import importlib
 import io
+import json
 import time
 import unittest
+import zlib
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager, redirect_stderr
 from decimal import Decimal
@@ -76,7 +79,9 @@ from src.strategies.arb_exec.service import (
     ExposureNotFlatError,
     ExposureSeedError,
 )
+from src.venues.hyperliquid.feed import L2Feed
 from src.venues.hyperliquid.models import (
+    DeltaLevel,
     StampedL2BookSnapshot,
     StampedL2Snapshot,
     StampedL2Update,
@@ -3741,6 +3746,114 @@ class ArbExecSelfTestTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 1)
             self.assertIn("--test-alert needs a working telegram sink", "\n".join(lines))
             self.assertEqual(list(out_dir.iterdir()), [])
+
+
+_CAPTURED_COMPRESSED_L2: Final = (
+    '{"channel":"l2","data":{"c":"Vc0xDsIwDAXQu3xWq7KTOE5ylcoTKwMCtip3xyBK1cn6erb/'
+    'hisGLiVVNQbhhSHWVZW7tV6EcMNY1w33WOOFreUEwjOStMiYTn+VWrX9NH+R9kOxsoMsjHlA1xO4Ex6fykRCHM85ZiZ1n28="}}'
+)
+"""One compressed ``l2`` delta captured from production for ``#426570`` (DRAW YES)."""
+
+
+def _compressed_l2(body: str) -> str:
+    """Wrap one JSON body as the venue's base64 + raw-DEFLATE ``data.c`` message.
+
+    Args:
+        body: The JSON text the venue compresses.
+
+    Returns:
+        A complete ``l2`` channel message whose ``data.c`` carries ``body``.
+    """
+    deflater = zlib.compressobj(9, zlib.DEFLATED, -15)
+    raw = deflater.compress(body.encode()) + deflater.flush()
+    return f'{{"channel":"l2","data":{{"c":"{base64.b64encode(raw).decode()}"}}}}'
+
+
+class L2FeedTests(unittest.TestCase):
+    """Compressed HIP-4 l2 bodies are inflated and routed like their plain variants."""
+
+    def _feed(self) -> tuple[L2Feed, EventBus]:
+        """Build a feed for the captured coin with no connection attached.
+
+        Returns:
+            The feed and the bus it publishes stamped events to.
+        """
+        bus = EventBus()
+        return L2Feed(["#426570"], bus), bus
+
+    def test_captured_compressed_delta_is_applied(self) -> None:
+        """Inflate the production blob into the delta it carries, not a drop."""
+        feed, bus = self._feed()
+        updates: asyncio.Queue[StampedL2Update] = bus.subscribe({StampedL2Update})
+        feed._handle(_CAPTURED_COMPRESSED_L2, 1_795_550_978_900)
+        self.assertEqual(updates.qsize(), 1)
+        update = updates.get_nowait()
+        self.assertEqual(update.coin, "#426570")
+        self.assertEqual(update.time, 1_795_550_978_941)
+        self.assertEqual(
+            update.upserts,
+            (
+                [DeltaLevel(p=Decimal("0.07832"), s=Decimal("180.0"))],
+                [
+                    DeltaLevel(p=Decimal("0.16658"), s=Decimal("30.0")),
+                    DeltaLevel(p=Decimal("0.174"), s=Decimal("31.0")),
+                    DeltaLevel(p=Decimal("0.195"), s=Decimal("31.0")),
+                ],
+            ),
+        )
+        self.assertEqual(update.removals, ([2, 1, 0], [0, 1, 3, 5]))
+        self.assertEqual(update.received_ts_ms, 1_795_550_978_900)
+        self.assertEqual(feed.last_book_ts_ms, 1_795_550_978_941)
+        self.assertEqual(feed._malformed_messages, 0)
+
+    def test_compressed_snapshot_is_routed_as_a_snapshot(self) -> None:
+        """A compressed ``{"s": {...}}`` body primes the book instead of being dropped."""
+        feed, bus = self._feed()
+        snapshots: asyncio.Queue[StampedL2Snapshot] = bus.subscribe({StampedL2Snapshot})
+        body = (
+            '{"s":{"coin":"#426570","time":1795550980000,"levels":['
+            '[{"px":"0.44","sz":"12.0","n":1}],[{"px":"0.45","sz":"7.0","n":1}]]}}'
+        )
+        feed._handle(_compressed_l2(body), 1_795_550_980_050)
+        self.assertEqual(snapshots.qsize(), 1)
+        snapshot = snapshots.get_nowait()
+        self.assertEqual(snapshot.coin, "#426570")
+        self.assertEqual(snapshot.time, 1_795_550_980_000)
+        self.assertEqual(
+            [(level.px, level.sz) for level in snapshot.bids],
+            [(Decimal("0.44"), Decimal("12.0"))],
+        )
+        self.assertEqual(
+            [(level.px, level.sz) for level in snapshot.asks],
+            [(Decimal("0.45"), Decimal("7.0"))],
+        )
+
+    def test_truncated_compressed_body_is_undecodable_and_publishes_nothing(self) -> None:
+        """Fail closed on a truncated blob instead of publishing a half-decoded book."""
+        feed, bus = self._feed()
+        updates: asyncio.Queue[StampedL2Update] = bus.subscribe({StampedL2Update})
+        snapshots: asyncio.Queue[StampedL2Snapshot] = bus.subscribe({StampedL2Snapshot})
+        truncated = json.loads(_CAPTURED_COMPRESSED_L2)["data"]["c"][:60]
+        with _feed_logs() as lines:
+            feed._handle(f'{{"channel":"l2","data":{{"c":"{truncated}"}}}}', 1_795_550_978_900)
+        self.assertEqual(updates.qsize(), 0)
+        self.assertEqual(snapshots.qsize(), 0)
+        self.assertIn("undecodable compressed l2 payload", "\n".join(lines))
+
+
+@contextmanager
+def _feed_logs() -> Iterator[list[str]]:
+    """Collect loguru output from the feed's drop paths.
+
+    Yields:
+        The list every emitted log line is appended to.
+    """
+    lines: list[str] = []
+    handler_id = logger.add(lines.append, format="{message}")
+    try:
+        yield lines
+    finally:
+        logger.remove(handler_id)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
 """Hyperliquid HIP-4 outcome L2 websocket feed client."""
 
 import asyncio
+import base64
 import time
+import zlib
 from collections.abc import Sequence
 from contextlib import suppress
 from typing import Final
@@ -20,6 +22,7 @@ from src.venues.hyperliquid.models import (
     L2BookEvent,
     L2BookSnapshot,
     L2BookSubscribeRequest,
+    L2Delta,
     L2Snapshot,
     L2SubscribeRequest,
     L2Update,
@@ -32,6 +35,7 @@ from src.venues.hyperliquid.models import (
     SubscriptionResponseEvent,
     WireEnvelope,
     WireEvent,
+    WsBook,
 )
 
 WS_URL: Final = "wss://api.hyperliquid.xyz/ws"
@@ -41,6 +45,8 @@ RECONNECT_START_S: Final = 2.0
 RECONNECT_MAX_S: Final = 30.0
 RECONNECT_MULTIPLIER: Final = 2.0
 STABLE_CONNECTION_S: Final = 60.0
+DEFLATE_WBITS: Final = -15
+"""Raw DEFLATE (RFC 1951) window bits: no zlib or gzip wrapper on ``data.c``."""
 
 
 class FeedProtocolError(Exception):
@@ -63,6 +69,60 @@ class _AckEnvelope(msgspec.Struct, frozen=True):
     """Minimal ``subscriptionResponse`` shape used to record acknowledged coins."""
 
     data: _AckData | None = None
+
+
+class _CompressedSnapshot(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Snapshot wrapper inside a compressed ``l2`` body: ``{"s": {...}}``."""
+
+    s: WsBook
+
+
+def _snapshot_event(book: WsBook) -> L2Snapshot:
+    """Unwrap a wire book payload into the stampable snapshot event.
+
+    Args:
+        book: Wire book whose ``levels`` is the best-first ``[bids, asks]`` pair.
+
+    Returns:
+        The unwrapped snapshot event.
+    """
+    return L2Snapshot(coin=book.coin, time=book.time, bids=book.levels[0], asks=book.levels[1])
+
+
+def _decode_compressed(payload: str) -> L2Snapshot | L2Update | None:
+    """Inflate and decode a compressed ``l2`` body into an unwrapped wire event.
+
+    Args:
+        payload: The ``data.c`` value, standard-alphabet base64 over a raw
+            DEFLATE (RFC 1951) stream whose JSON is a delta or a book snapshot.
+
+    Returns:
+        The snapshot or delta the body carries, or None when the base64, the
+        DEFLATE stream or the JSON shape cannot be applied. The venue has not
+        promised which variant it compresses, so a bare ``L2Delta``, a
+        ``{"s": {...}}`` snapshot wrapper and a bare ``WsBook`` are all accepted.
+    """
+    try:
+        raw = zlib.decompress(base64.standard_b64decode(payload), DEFLATE_WBITS)
+    except (ValueError, zlib.error):
+        return None
+    try:
+        delta = msgspec.json.decode(raw, type=L2Delta)
+    except msgspec.DecodeError:
+        delta = None
+    if delta is not None:
+        return L2Update(coin=delta.c, time=delta.t, upserts=delta.l, removals=delta.r)
+    try:
+        wrapper = msgspec.json.decode(raw, type=_CompressedSnapshot)
+    except msgspec.DecodeError:
+        wrapper = None
+    if wrapper is not None:
+        return _snapshot_event(wrapper.s)
+    try:
+        book = msgspec.json.decode(raw, type=WsBook)
+    except msgspec.DecodeError:
+        return None
+    return _snapshot_event(book)
 
 
 def _now_ms() -> int:
@@ -329,6 +389,9 @@ class L2Feed(Publisher):
     def _unwrap(self, envelope: WireEnvelope, text: str) -> WireEvent | None:
         """Convert a decoded envelope into a stampable wire event.
 
+        A compressed ``data.c`` body is inflated and routed exactly like the
+        plain ``data.s`` snapshot and ``data.u`` delta bodies.
+
         Args:
             envelope: Decoded channel-tagged envelope.
             text: Raw JSON text, used for warning messages.
@@ -346,19 +409,26 @@ class L2Feed(Publisher):
                 bids=envelope.data.levels[0],
                 asks=envelope.data.levels[1],
             )
-        snapshot = envelope.data.s
-        delta = envelope.data.u
+        data = envelope.data
+        if data.c is not None:
+            if data.s is not None or data.u is not None:
+                self._malformed_messages += 1
+                logger.debug("l2 message with both a compressed and a plain body: {}", text[:200])
+                return None
+            event = _decode_compressed(data.c)
+            if event is None:
+                logger.warning(
+                    "undecodable compressed l2 payload on conn={}: {}", self._conn_id, text[:120]
+                )
+            return event
+        snapshot = data.s
+        delta = data.u
         if snapshot is not None and delta is not None:
             self._malformed_messages += 1
             logger.debug("l2 message with both snapshot and delta: {}", text[:200])
             return None
         if snapshot is not None:
-            return L2Snapshot(
-                coin=snapshot.coin,
-                time=snapshot.time,
-                bids=snapshot.levels[0],
-                asks=snapshot.levels[1],
-            )
+            return _snapshot_event(snapshot)
         if delta is not None:
             return L2Update(coin=delta.c, time=delta.t, upserts=delta.l, removals=delta.r)
         self._malformed_messages += 1
