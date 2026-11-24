@@ -172,6 +172,7 @@ from src.strategies.arb_exec.exposure import (
     unproven_hold,
     unproven_value,
 )
+from src.strategies.arb_exec.lifecycle import LifecycleLog
 from src.strategies.arb_exec.models import (
     ExecutionLegReport,
     ExecutionLegStatus,
@@ -739,6 +740,12 @@ class ArbExecutionService(Publisher, Subscriber):
     pass publishes one ``failed`` report naming the exhausted budget. A
     non-terminal completion or exit keeps the pair latched instead of certifying
     it flat.
+
+    When ``execution.lifecycle_events`` is on, every transition above is also
+    recorded as one ``LegLifecycleEvent`` or ``PairLifecycleEvent`` on the
+    write-only audit stream (:class:`~src.strategies.arb_exec.lifecycle.LifecycleLog`).
+    The stream is audit only: the in-memory ledger stays authoritative and no
+    decision reads, folds or replays it.
     """
 
     SUBSCRIBES_TO: ServiceMessages = (ArbSignal, Book)
@@ -819,6 +826,9 @@ class ArbExecutionService(Publisher, Subscriber):
         self._watching: set[int] = set()
         self._repairing: set[int] = set()
         super().__init__(bus)
+        self._lifecycle: LifecycleLog = LifecycleLog(
+            self.publish if execution.lifecycle_events else None
+        )
         self._queue: asyncio.Queue[ArbSignal] = self.subscribe({ArbSignal})
         self._book_queue: asyncio.Queue[Book] = self.subscribe({Book})
         self._inflight: dict[int, asyncio.Task[None]] = {}

@@ -58,17 +58,19 @@ _STAMP_FIELDS: tuple[str, ...] = (
     "timestamp_ms",
     "time",
     "timestamp",
+    "ts_ms",
     "detected_ts_ms",
     "trigger_detected_ts_ms",
     "started_ts_ms",
 )
 """Model field names consulted in order for the partition bucket; string ms or int ms.
 
-``detected_ts_ms`` covers signal-style events whose only stamp is the local
-detection time (e.g. ``ArbSignal``), ``trigger_detected_ts_ms`` covers an
-exposure report's originating signal and ``started_ts_ms`` is the fallback for
-the repair action itself. Without these an ``ExposureReport`` has no usable
-stamp and lands in the epoch bucket.
+``ts_ms`` is the emission stamp of the lifecycle events, so they bucket at
+emission time; no other model carries it. ``detected_ts_ms`` covers signal-style
+events whose only stamp is the local detection time (e.g. ``ArbSignal``),
+``trigger_detected_ts_ms`` covers an exposure report's originating signal and
+``started_ts_ms`` is the fallback for the repair action itself. Without these an
+``ExposureReport`` has no usable stamp and lands in the epoch bucket.
 """
 
 _RECEIVED_FIELD: str = "received_ts_ms"

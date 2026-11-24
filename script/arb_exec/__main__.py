@@ -83,6 +83,7 @@ from src.sinks.parquet.service import (
 )
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
+from src.strategies.arb_exec.lifecycle import LegLifecycleEvent, PairLifecycleEvent
 from src.strategies.arb_exec.models import ExecutionReport, ExposureReport
 from src.strategies.arb_exec.service import (
     ArbExecutionService,
@@ -187,6 +188,8 @@ PARQUET_MODELS: Final[tuple[ModelSpec, ...]] = (
     (ArbSignal, "arb_signal"),
     (ExecutionReport, "execution_report"),
     (ExposureReport, "exposure_report"),
+    (LegLifecycleEvent, "leg_lifecycle_event"),
+    (PairLifecycleEvent, "pair_lifecycle_event"),
 )
 """Every dataset the observation run records, one folder per event model."""
 
@@ -250,6 +253,11 @@ def _log_validation(resolved: ResolvedArbExec) -> None:
         "execution: leg_notional_target={} max_signal_age_ms={}",
         resolved.execution.leg_notional_target,
         resolved.execution.max_signal_age_ms,
+    )
+    logger.info(
+        "execution: lifecycle_events={} (audit-only datasets leg_lifecycle_event,"
+        " pair_lifecycle_event)",
+        resolved.execution.lifecycle_events,
     )
     logger.info(
         "polymarket: {} asset(s): {}",
@@ -755,6 +763,10 @@ def _log_arm(
     logger.info(
         "armed venues: {}; every attempt lands in the execution_report dataset and on telegram",
         venues or "none",
+    )
+    logger.info(
+        "armed: lifecycle_events={} (audit only: no decision reads the lifecycle stream)",
+        resolved.execution.lifecycle_events,
     )
 
 

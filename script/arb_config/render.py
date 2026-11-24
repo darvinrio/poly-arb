@@ -36,6 +36,7 @@ from script.arb_exec.config import (
     DEFAULT_EXIT_BOOK_MAX_AGE_MS,
     DEFAULT_EXIT_MODE,
     DEFAULT_FEE_BUFFER,
+    DEFAULT_LIFECYCLE_EVENTS,
     DEFAULT_MAX_EXIT_SLIPPAGE,
     DEFAULT_MAX_PAIR_NOTIONAL,
     DEFAULT_MAX_RUN_NOTIONAL,
@@ -352,6 +353,8 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
             "   # cap on one attempt's total leg notional",
             f'max_run_notional = "{DEFAULT_MAX_RUN_NOTIONAL}"'
             "   # cap on a run's admitted entry/completion notional",
+            f"lifecycle_events = {'true' if DEFAULT_LIFECYCLE_EVENTS else 'false'}"
+            "   # audit-only lifecycle event datasets; false keeps the old row volume",
             "",
             "# Exposure safety. A pair holding unmatched inventory latches until an",
             "# exit leaves the venue flat; the run halts when aggregate unmatched",
