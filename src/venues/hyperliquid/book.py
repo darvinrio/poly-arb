@@ -231,7 +231,10 @@ class OutcomeBookService(Publisher, Subscriber):
         dropped; the next l2 snapshot primes the state. A delta older than the
         last applied event is also dropped, so the maintained state only moves
         forward. An all-empty delta is a heartbeat: the book is unchanged, so
-        nothing is applied or published.
+        nothing is applied or published. A removal index outside the maintained
+        side means the index space no longer matches the venue's book, so the
+        coin is cleared and unprimed rather than keeping a level the venue has
+        already deleted; it prices again only after a fresh snapshot.
         """
         coin = event.coin
         if coin not in self._primed:
@@ -270,13 +273,16 @@ class OutcomeBookService(Publisher, Subscriber):
                     del levels[ordered[index]]
                 else:
                     logger.warning(
-                        "out-of-range removal index {} for {} side with {} levels (conn={} seq={})",
+                        "out-of-range removal index {} for {} side with {} levels (conn={} seq={});"
+                        " clearing until a fresh snapshot",
                         index,
                         coin,
                         len(ordered),
                         event.conn_id,
                         event.seq_id,
                     )
+                    self._clear_levels(coin)
+                    return
         for upserts, levels in (
             (event.upserts[0], self._bids[coin]),
             (event.upserts[1], self._asks[coin]),

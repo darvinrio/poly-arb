@@ -79,12 +79,14 @@ from src.strategies.arb_exec.service import (
     ExposureNotFlatError,
     ExposureSeedError,
 )
+from src.venues.hyperliquid.book import OutcomeBookService
 from src.venues.hyperliquid.feed import L2Feed
 from src.venues.hyperliquid.models import (
     DeltaLevel,
     StampedL2BookSnapshot,
     StampedL2Snapshot,
     StampedL2Update,
+    WsLevel,
 )
 from src.venues.polymarket.execution import FixedMetadata
 from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
@@ -3863,6 +3865,84 @@ class L2FeedTests(unittest.TestCase):
             " reconnects=0",
             joined,
         )
+
+
+class OutcomeBookTests(unittest.TestCase):
+    """A removal index outside the maintained side fails the book closed."""
+
+    def _service(self) -> tuple[OutcomeBookService, asyncio.Queue[Book]]:
+        """Build a book service for the test coin and the queue its books reach.
+
+        Returns:
+            The service and the queue subscribed to its published ``Book`` events.
+        """
+        bus = EventBus()
+        return OutcomeBookService(["#426570"], bus), bus.subscribe({Book})
+
+    def _snapshot(self, time_ms: int, seq_id: int) -> StampedL2Snapshot:
+        """Build a stamped l2 snapshot with two levels per side.
+
+        Args:
+            time_ms: Venue timestamp of the snapshot.
+            seq_id: Per-connection sequence number.
+
+        Returns:
+            A snapshot for the test coin carrying two bids and two asks.
+        """
+        return StampedL2Snapshot(
+            coin="#426570",
+            time=time_ms,
+            bids=[
+                WsLevel(px=Decimal("0.40"), sz=Decimal("10")),
+                WsLevel(px=Decimal("0.39"), sz=Decimal("20")),
+            ],
+            asks=[
+                WsLevel(px=Decimal("0.60"), sz=Decimal("10")),
+                WsLevel(px=Decimal("0.61"), sz=Decimal("20")),
+            ],
+            conn_id="conn-a",
+            seq_id=seq_id,
+            received_ts_ms=time_ms,
+        )
+
+    def test_out_of_range_removal_clears_and_waits_for_a_snapshot(self) -> None:
+        """A removal index equal to the side length empties the book and unprimes the coin."""
+        service, books = self._service()
+        service.handle_event(self._snapshot(1_795_550_978_000, 1))
+        self.assertEqual(books.qsize(), 1)
+        self.assertEqual(len(books.get_nowait().asks), 2)
+        with _feed_logs() as lines:
+            service.handle_event(
+                StampedL2Update(
+                    coin="#426570",
+                    time=1_795_550_979_000,
+                    upserts=([], []),
+                    removals=([], [2]),
+                    conn_id="conn-a",
+                    seq_id=2,
+                    received_ts_ms=1_795_550_979_100,
+                )
+            )
+        self.assertEqual(books.qsize(), 0)
+        self.assertIn("#426570", service.stale_assets)
+        self.assertEqual(service._bids["#426570"], {})
+        self.assertEqual(service._asks["#426570"], {})
+        self.assertIn("out-of-range removal index 2", "\n".join(lines))
+        service.handle_event(
+            StampedL2Update(
+                coin="#426570",
+                time=1_795_550_979_500,
+                upserts=([DeltaLevel(p=Decimal("0.41"), s=Decimal("5"))], []),
+                removals=([], []),
+                conn_id="conn-a",
+                seq_id=3,
+                received_ts_ms=1_795_550_979_600,
+            )
+        )
+        self.assertEqual(books.qsize(), 0)
+        service.handle_event(self._snapshot(1_795_550_980_000, 4))
+        self.assertEqual(books.qsize(), 1)
+        self.assertNotIn("#426570", service.stale_assets)
 
 
 @contextmanager
