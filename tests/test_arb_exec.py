@@ -3805,6 +3805,8 @@ class L2FeedTests(unittest.TestCase):
         self.assertEqual(update.received_ts_ms, 1_795_550_978_900)
         self.assertEqual(feed.last_book_ts_ms, 1_795_550_978_941)
         self.assertEqual(feed._malformed_messages, 0)
+        self.assertEqual(feed._undecodable_messages, 0)
+        self.assertEqual(feed._compressed_messages, 1)
 
     def test_compressed_snapshot_is_routed_as_a_snapshot(self) -> None:
         """A compressed ``{"s": {...}}`` body primes the book instead of being dropped."""
@@ -3838,7 +3840,29 @@ class L2FeedTests(unittest.TestCase):
             feed._handle(f'{{"channel":"l2","data":{{"c":"{truncated}"}}}}', 1_795_550_978_900)
         self.assertEqual(updates.qsize(), 0)
         self.assertEqual(snapshots.qsize(), 0)
-        self.assertIn("undecodable compressed l2 payload", "\n".join(lines))
+        self.assertEqual(feed._undecodable_messages, 1)
+        self.assertIn("dropped 1 l2 message(s)", "\n".join(lines))
+
+    def test_garbage_compressed_body_counts_one_undecodable_and_reports_health(self) -> None:
+        """One garbage ``data.c`` increments ``undecodable`` once and publishes nothing."""
+        feed, bus = self._feed()
+        updates: asyncio.Queue[StampedL2Update] = bus.subscribe({StampedL2Update})
+        snapshots: asyncio.Queue[StampedL2Snapshot] = bus.subscribe({StampedL2Snapshot})
+        with _feed_logs() as lines:
+            feed._handle('{"channel":"l2","data":{"c":"bm90LWRlZmxhdGU="}}', 1_795_550_979_000)
+        self.assertEqual(feed._undecodable_messages, 1)
+        self.assertEqual(feed._malformed_messages, 0)
+        self.assertEqual(feed._compressed_messages, 0)
+        self.assertEqual(feed._reconnects, 0)
+        self.assertEqual(updates.qsize(), 0)
+        self.assertEqual(snapshots.qsize(), 0)
+        joined = "\n".join(lines)
+        self.assertIn("dropped 1 l2 message(s)", joined)
+        self.assertIn(
+            "feed_health venue=hyperliquid coins=1 compressed=0 undecodable=1 malformed=0"
+            " reconnects=0",
+            joined,
+        )
 
 
 @contextmanager
