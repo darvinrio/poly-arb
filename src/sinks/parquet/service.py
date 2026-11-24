@@ -2,14 +2,13 @@
 
 The sink takes an event bus and a list of msgspec event models — optionally as
 ``(Model, "label")`` pairs for the output folder — and derives everything per
-model from the type itself: polars schema, row builder, column plan, partition
-keys and output folder. It subscribes to the bus with a type filter derived from
-the same model list, buffers rows per ``(model, venue, bucket, asset)`` partition
-— flat typed columns for compact models, legacy row dicts for the rest — and
-releases them when the sink-wide buffered row count reaches ``flush_rows``,
-when a timer sweep finds their bucket closed, when a newer bucket for the same
-instrument arrives, or at shutdown. The registry drop on unknown types stays
-as a safety net for unfiltered/replay/test queues.
+model from the type itself: column plan, partition keys and output folder. It
+subscribes to the bus with a type filter derived from the same model list,
+buffers events per ``(model, venue, bucket, asset)`` partition as flat typed
+columns, and releases them when the sink-wide buffered row count reaches
+``flush_rows``, when a timer sweep finds their bucket closed, when a newer
+bucket for the same instrument arrives, or at shutdown. The registry drop on
+unknown types stays as a safety net for unfiltered/replay/test queues.
 
 A partition bucket is the event-stamp floor divided by ``bucket_s`` seconds
 (default 5 minutes) and rendered ``bucket=YYYY-MM-DDTHH-MM``, replacing the
@@ -20,7 +19,7 @@ time key separately — one hive scan rejects mixed ``hour``/``bucket`` keys.
 import asyncio
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -28,19 +27,9 @@ import msgspec
 import polars as pl
 from loguru import logger
 
-from src.common.models import Book
 from src.core.bus import EventBus
 from src.core.service import Subscriber
 from src.sinks.parquet.columns import ColumnPlan, RowBuffer, compile_column_plan
-from src.sinks.parquet.schema import polars_schema, row_builder
-from src.strategies.arb.models import ArbSignal
-from src.strategies.arb_exec.models import ExecutionReport, ExposureReport
-from src.venues.hyperliquid.models import (
-    StampedL2BookSnapshot,
-    StampedL2Snapshot,
-    StampedL2Update,
-)
-from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
 
 DATA_DIR: Path = Path("data")
 """Root directory for recorded parquet partitions."""
@@ -94,41 +83,16 @@ type ModelSpec = type[msgspec.Struct] | tuple[type[msgspec.Struct], str]
 type _PartitionKey = tuple[type[msgspec.Struct], str | None, str, str]
 """Buffer key: (model type, venue or None, UTC bucket label, partition asset id)."""
 
-type _PartitionBuffer = list[dict[str, object]] | RowBuffer
-"""Buffered rows for one partition: legacy column dicts or a flat column buffer."""
-
-_COMPACT_MODELS: tuple[type[msgspec.Struct], ...] = (
-    Book,
-    StampedPriceChangeEvent,
-    StampedBookEvent,
-    StampedL2Snapshot,
-    StampedL2Update,
-    StampedL2BookSnapshot,
-    ArbSignal,
-    ExecutionReport,
-    ExposureReport,
-)
-"""Models buffered as flat typed columns instead of legacy dict rows.
-
-Migrated model by model under spec 022; every other model keeps the legacy
-``list[dict]`` path. Pass an empty sequence to the sink to force the legacy
-path for a single run.
-"""
-
 
 class _ModelConfig(msgspec.Struct, frozen=True):
-    """Derived per-model state: output folder, schema, row builder and field names."""
+    """Derived per-model state: output folder, column plan and field names."""
 
     folder: str
     """Output folder name under the data root."""
-    schema: dict[str, pl.DataType]
-    """Polars schema derived from the model's msgspec types."""
-    build_row: Callable[[msgspec.Struct], dict[str, object]]
-    """Recursive row builder walking an instance to a column dict."""
     names: frozenset[str]
     """Field names of the model, used for partition-key extraction."""
-    columns: ColumnPlan | None = None
-    """Flat column plan when the model buffers compactly, else None (legacy rows)."""
+    columns: ColumnPlan
+    """Flat column plan holding the model's schema and per-field buffer factories."""
 
 
 _SNAKE_CASE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
@@ -266,19 +230,6 @@ def _atomic_write(frame: pl.DataFrame, path: Path) -> None:
         raise
 
 
-def _write_parquet(
-    rows: list[dict[str, object]], schema: dict[str, pl.DataType], path: Path
-) -> None:
-    """Build a frame from legacy row dicts and write it atomically.
-
-    Args:
-        rows: Column dicts matching the schema.
-        schema: Polars schema for the frame.
-        path: Destination parquet path.
-    """
-    _atomic_write(pl.DataFrame(rows, schema=schema), path)
-
-
 def _write_compact(buffer: RowBuffer, path: Path) -> None:
     """Assemble a flat column buffer into a frame and write it atomically.
 
@@ -292,30 +243,17 @@ def _write_compact(buffer: RowBuffer, path: Path) -> None:
     _atomic_write(buffer.frame(), path)
 
 
-def _buffer_rows(buffer: _PartitionBuffer) -> int:
-    """Return the number of rows held by a partition buffer.
-
-    Args:
-        buffer: Legacy row list or flat column buffer.
-
-    Returns:
-        Buffered row count.
-    """
-    return len(buffer)
-
-
 class ParquetSink(Subscriber):
     """Buffers stamped events per (model, venue, bucket, asset) partition and flushes each to disk.
 
     The sink subscribes to the bus with an exact-type filter derived from its
-    model registry and buffers derived rows per partition. Compact models
-    (spec 022) buffer flat typed columns instead of row dicts; every other
-    model keeps the legacy dict path until migrated. When the sink-wide
-    buffered row count reaches ``flush_rows`` every non-empty partition rotates
-    to ``part-{n:06d}.parquet``; a timer sweep and an instrument rollover also
-    flush partitions whose bucket has closed. Part numbers are seeded by
-    scanning the partition directory on first flush, so restarts never
-    overwrite. Writes run in a worker thread so the ws loop never blocks.
+    model registry and buffers events per partition as flat typed columns. When
+    the sink-wide buffered row count reaches ``flush_rows`` every non-empty
+    partition rotates to ``part-{n:06d}.parquet``; a timer sweep and an
+    instrument rollover also flush partitions whose bucket has closed. Part
+    numbers are seeded by scanning the partition directory on first flush, so
+    restarts never overwrite. Writes run in a worker thread so the ws loop never
+    blocks.
     """
 
     def __init__(
@@ -326,7 +264,6 @@ class ParquetSink(Subscriber):
         flush_rows: int = DEFAULT_FLUSH_ROWS,
         bucket_s: int = DEFAULT_PARTITION_S,
         flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
-        compact_models: Sequence[type[msgspec.Struct]] = _COMPACT_MODELS,
     ) -> None:
         """Derive per-model state and subscribe to the bus, filtered to the models.
 
@@ -342,9 +279,6 @@ class ParquetSink(Subscriber):
                 floored to this width for the ``bucket=`` folder.
             flush_interval_s: Closed-bucket sweep cadence in seconds; stored for
                 the timer sweep.
-            compact_models: Models buffered as flat typed columns; every other
-                model keeps the legacy row-dict buffer. Pass an empty sequence to
-                revert a single run to the legacy path.
 
         Raises:
             ValueError: If ``flush_rows`` is not positive, ``bucket_s`` is below
@@ -361,7 +295,6 @@ class ParquetSink(Subscriber):
         self._flush_rows = flush_rows
         self._bucket_s = bucket_s
         self._flush_interval_s = flush_interval_s
-        compact = frozenset(compact_models)
         self._registry: dict[type, _ModelConfig] = {}
         model_types: set[type[msgspec.Struct]] = set()
         for spec in models:
@@ -371,10 +304,8 @@ class ParquetSink(Subscriber):
                 raise TypeError(f"event model must be a msgspec Struct: {model}")
             self._registry[model] = _ModelConfig(
                 folder=folder,
-                schema=polars_schema(model),
-                build_row=row_builder(model),
                 names=frozenset(f.name for f in info.fields),
-                columns=compile_column_plan(model) if model in compact else None,
+                columns=compile_column_plan(model),
             )
             model_types.add(model)
         self.SUBSCRIBES_TO = tuple(self._registry)
@@ -384,7 +315,7 @@ class ParquetSink(Subscriber):
             len(model_types),
             ", ".join(sorted(t.__name__ for t in model_types)),
         )
-        self._buffers: dict[_PartitionKey, _PartitionBuffer] = {}
+        self._buffers: dict[_PartitionKey, RowBuffer] = {}
         self._buffered_rows: int = 0
         self._pending: dict[_PartitionKey, asyncio.Task[None]] = {}
         self._counters: dict[Path, int] = {}
@@ -473,11 +404,10 @@ class ParquetSink(Subscriber):
     def _route(self, event: object) -> list[tuple[_PartitionKey, _ModelConfig]]:
         """Buffer one event and request flushes when needed.
 
-        A compact model's fields are appended straight into its flat column
-        buffers; every other model builds a legacy column dict. A row stamped
-        into a newer bucket makes every older buffered bucket for the same
-        ``(model, venue, asset)`` closed, so those are requested for an immediate
-        flush without waiting for the timer sweep.
+        The event's fields are appended straight into its partition's flat
+        column buffers. A row stamped into a newer bucket makes every older
+        buffered bucket for the same ``(model, venue, asset)`` closed, so those
+        are requested for an immediate flush without waiting for the timer sweep.
 
         Args:
             event: A published event of any type.
@@ -502,30 +432,11 @@ class ParquetSink(Subscriber):
             if key[0] is model and key[1] == venue and key[3] == asset and key[2] < bucket
         ]
         key: _PartitionKey = (model, venue, bucket, asset)
-        if config.columns is None:
-            self._legacy_buffer(key).append(config.build_row(event))
-        else:
-            self._compact_buffer(key, config.columns).append(event)
+        self._compact_buffer(key, config.columns).append(event)
         self._buffered_rows += 1
         if self._buffered_rows < self._flush_rows:
             return [(k, self._registry[k[0]]) for k in stale]
         return [(k, self._registry[k[0]]) for k in self._buffers]
-
-    def _legacy_buffer(self, key: _PartitionKey) -> list[dict[str, object]]:
-        """Return the partition's legacy row list, creating it when absent.
-
-        Args:
-            key: Buffer key identifying the partition.
-
-        Returns:
-            Mutable list of column dicts for the partition.
-        """
-        buffer = self._buffers.get(key)
-        if buffer is None or isinstance(buffer, RowBuffer):
-            rows: list[dict[str, object]] = []
-            self._buffers[key] = rows
-            return rows
-        return buffer
 
     def _compact_buffer(self, key: _PartitionKey, plan: ColumnPlan) -> RowBuffer:
         """Return the partition's flat column buffer, creating it when absent.
@@ -538,7 +449,7 @@ class ParquetSink(Subscriber):
             Mutable row buffer for the partition.
         """
         buffer = self._buffers.get(key)
-        if isinstance(buffer, RowBuffer):
+        if buffer is not None:
             return buffer
         rows = plan.new_buffer()
         self._buffers[key] = rows
@@ -595,18 +506,17 @@ class ParquetSink(Subscriber):
         buffer = self._buffers.pop(key, None)
         if buffer is None:
             return
-        rows = _buffer_rows(buffer)
+        rows = len(buffer)
         if not rows:
             return
-        if isinstance(buffer, RowBuffer):
-            size = buffer.nbytes()
-            logger.info(
-                "compact buffer {}: {} rows, {:.1f} KB ({:.0f} B/row)",
-                config.folder,
-                rows,
-                size / 1024,
-                size / rows,
-            )
+        size = buffer.nbytes()
+        logger.info(
+            "compact buffer {}: {} rows, {:.1f} KB ({:.0f} B/row)",
+            config.folder,
+            rows,
+            size / 1024,
+            size / rows,
+        )
         self._buffered_rows -= rows
         pending = self._pending.get(key)
         if pending is not None:
@@ -614,23 +524,17 @@ class ParquetSink(Subscriber):
         dir_path = self._partition_dir(config, key)
         path = dir_path / f"part-{self._next_part(dir_path):06d}.parquet"
         self._pending[key] = asyncio.create_task(
-            self._write(buffer, config.schema, path),
+            self._write(buffer, path),
             name=f"parquet-write:{path}",
         )
 
-    async def _write(
-        self, buffer: _PartitionBuffer, schema: dict[str, pl.DataType], path: Path
-    ) -> None:
-        """Convert and write one batch under the bounded write semaphore.
+    async def _write(self, buffer: RowBuffer, path: Path) -> None:
+        """Assemble and write one batch under the bounded write semaphore.
 
         Args:
-            buffer: Buffered rows for the partition, compact or legacy.
-            schema: Polars schema for the frame.
+            buffer: Flat column buffer holding the partition's rows.
             path: Destination parquet path.
         """
         async with self._write_sem:
-            if isinstance(buffer, RowBuffer):
-                await asyncio.to_thread(_write_compact, buffer, path)
-            else:
-                await asyncio.to_thread(_write_parquet, buffer, schema, path)
-        logger.info("flushed {} rows to {}", _buffer_rows(buffer), path)
+            await asyncio.to_thread(_write_compact, buffer, path)
+        logger.info("flushed {} rows to {}", len(buffer), path)

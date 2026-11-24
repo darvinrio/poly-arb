@@ -1,10 +1,13 @@
-"""Derivation of polars schemas and row builders from msgspec event models.
+"""Derivation of polars schemas from msgspec event models.
 
 Given a msgspec Struct event model, derive the polars dtype of every field via
-``msgspec.inspect`` and a matching recursive row builder that walks an instance
-to a column dict. Decimal values are quantized to 6dp at row build (polars
-would otherwise silently round), and the repo's only tuple shape is the
-(bids, asks) pair — documented convention, rendered as a Struct{bids, asks}.
+``msgspec.inspect``. Decimal values share the ``Decimal(18, 6)`` contract and
+the repo's only tuple shape is the (bids, asks) pair — documented convention,
+rendered as a Struct{bids, asks}.
+
+``row_builder`` is retained as the dict representation the compact column
+buffers replaced; ``script/prototypes/compact_book_buffer.py`` still uses it to
+measure parity, but the sink no longer buffers rows.
 """
 
 from collections.abc import Callable
@@ -258,7 +261,11 @@ def polars_schema(model: type[msgspec.Struct]) -> dict[str, pl.DataType]:
 
 
 def row_builder(model: type[msgspec.Struct]) -> RowBuilder:
-    """Derive a recursive row builder for a msgspec event model.
+    """Derive the legacy recursive row builder for a msgspec event model.
+
+    The sink no longer buffers rows; this builder is the dict reference the
+    compact column buffers are measured against by
+    ``script/prototypes/compact_book_buffer.py``.
 
     Args:
         model: msgspec Struct class to derive the builder for.

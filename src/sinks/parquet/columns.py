@@ -1,10 +1,11 @@
 """Flat typed column buffers compiled from msgspec event models.
 
-The parquet sink buffers events as ``list[dict]`` rows by default, which costs a
-Python object per struct and a 104-byte ``Decimal`` per level (~34 KB for one
-``Book`` row). This module compiles the model's ``msgspec.inspect`` type into a
-column plan: one flat typed buffer per leaf field, so a buffered row is a handful
-of array appends instead of a nested object graph.
+The parquet sink buffers every event as flat typed columns. A naive
+``list[dict]`` row costs a Python object per struct and a 104-byte ``Decimal``
+per level (~34 KB for one ``Book`` row); this module compiles the model's
+``msgspec.inspect`` type into a column plan instead: one flat typed buffer per
+leaf field, so a buffered row is a handful of array appends instead of a nested
+object graph.
 
 Buffered representations:
 
