@@ -87,10 +87,17 @@ class L2Delta(Struct):
 
 
 class L2Data(Struct):
-    """Data payload of an l2 channel message: full snapshot under ``s`` or delta under ``u``."""
+    """Data payload of an l2 channel message.
+
+    A full snapshot arrives under ``s`` and a delta under ``u``. Since
+    2026-11-13 the venue also sends a delta as one base64 + raw-DEFLATE
+    (RFC 1951) blob under ``c``, which the feed inflates and decodes into the
+    same ``L2Delta`` shape.
+    """
 
     s: WsBook | None = None
     u: L2Delta | None = None
+    c: str | None = None
 
 
 class L2Event(Struct, tag_field="channel", tag="l2"):

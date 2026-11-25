@@ -1,10 +1,13 @@
 """Tests for the arb-execution config, the planner gates, the composition and the self-test."""
 
 import asyncio
+import base64
 import importlib
 import io
+import json
 import time
 import unittest
+import zlib
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager, redirect_stderr
 from decimal import Decimal
@@ -76,10 +79,14 @@ from src.strategies.arb_exec.service import (
     ExposureNotFlatError,
     ExposureSeedError,
 )
+from src.venues.hyperliquid.book import OutcomeBookService
+from src.venues.hyperliquid.feed import L2Feed
 from src.venues.hyperliquid.models import (
+    DeltaLevel,
     StampedL2BookSnapshot,
     StampedL2Snapshot,
     StampedL2Update,
+    WsLevel,
 )
 from src.venues.polymarket.execution import FixedMetadata
 from src.venues.polymarket.models import StampedBookEvent, StampedPriceChangeEvent
@@ -3741,6 +3748,216 @@ class ArbExecSelfTestTests(unittest.TestCase):
             self.assertEqual(raised.exception.code, 1)
             self.assertIn("--test-alert needs a working telegram sink", "\n".join(lines))
             self.assertEqual(list(out_dir.iterdir()), [])
+
+
+_CAPTURED_COMPRESSED_L2: Final = (
+    '{"channel":"l2","data":{"c":"Vc0xDsIwDAXQu3xWq7KTOE5ylcoTKwMCtip3xyBK1cn6erb/'
+    'hisGLiVVNQbhhSHWVZW7tV6EcMNY1w33WOOFreUEwjOStMiYTn+VWrX9NH+R9kOxsoMsjHlA1xO4Ex6fykRCHM85ZiZ1n28="}}'
+)
+"""One compressed ``l2`` delta captured from production for ``#426570`` (DRAW YES)."""
+
+
+def _compressed_l2(body: str) -> str:
+    """Wrap one JSON body as the venue's base64 + raw-DEFLATE ``data.c`` message.
+
+    Args:
+        body: The JSON text the venue compresses.
+
+    Returns:
+        A complete ``l2`` channel message whose ``data.c`` carries ``body``.
+    """
+    deflater = zlib.compressobj(9, zlib.DEFLATED, -15)
+    raw = deflater.compress(body.encode()) + deflater.flush()
+    return f'{{"channel":"l2","data":{{"c":"{base64.b64encode(raw).decode()}"}}}}'
+
+
+class L2FeedTests(unittest.TestCase):
+    """Compressed HIP-4 l2 bodies are inflated and routed like their plain variants."""
+
+    def _feed(self) -> tuple[L2Feed, EventBus]:
+        """Build a feed for the captured coin with no connection attached.
+
+        Returns:
+            The feed and the bus it publishes stamped events to.
+        """
+        bus = EventBus()
+        return L2Feed(["#426570"], bus), bus
+
+    def test_captured_compressed_delta_is_applied(self) -> None:
+        """Inflate the production blob into the delta it carries, not a drop."""
+        feed, bus = self._feed()
+        updates: asyncio.Queue[StampedL2Update] = bus.subscribe({StampedL2Update})
+        feed._handle(_CAPTURED_COMPRESSED_L2, 1_795_550_978_900)
+        self.assertEqual(updates.qsize(), 1)
+        update = updates.get_nowait()
+        self.assertEqual(update.coin, "#426570")
+        self.assertEqual(update.time, 1_795_550_978_941)
+        self.assertEqual(
+            update.upserts,
+            (
+                [DeltaLevel(p=Decimal("0.07832"), s=Decimal("180.0"))],
+                [
+                    DeltaLevel(p=Decimal("0.16658"), s=Decimal("30.0")),
+                    DeltaLevel(p=Decimal("0.174"), s=Decimal("31.0")),
+                    DeltaLevel(p=Decimal("0.195"), s=Decimal("31.0")),
+                ],
+            ),
+        )
+        self.assertEqual(update.removals, ([2, 1, 0], [0, 1, 3, 5]))
+        self.assertEqual(update.received_ts_ms, 1_795_550_978_900)
+        self.assertEqual(feed.last_book_ts_ms, 1_795_550_978_941)
+        self.assertEqual(feed._malformed_messages, 0)
+        self.assertEqual(feed._undecodable_messages, 0)
+        self.assertEqual(feed._compressed_messages, 1)
+
+    def test_compressed_snapshot_is_routed_as_a_snapshot(self) -> None:
+        """A compressed ``{"s": {...}}`` body primes the book instead of being dropped."""
+        feed, bus = self._feed()
+        snapshots: asyncio.Queue[StampedL2Snapshot] = bus.subscribe({StampedL2Snapshot})
+        body = (
+            '{"s":{"coin":"#426570","time":1795550980000,"levels":['
+            '[{"px":"0.44","sz":"12.0","n":1}],[{"px":"0.45","sz":"7.0","n":1}]]}}'
+        )
+        feed._handle(_compressed_l2(body), 1_795_550_980_050)
+        self.assertEqual(snapshots.qsize(), 1)
+        snapshot = snapshots.get_nowait()
+        self.assertEqual(snapshot.coin, "#426570")
+        self.assertEqual(snapshot.time, 1_795_550_980_000)
+        self.assertEqual(
+            [(level.px, level.sz) for level in snapshot.bids],
+            [(Decimal("0.44"), Decimal("12.0"))],
+        )
+        self.assertEqual(
+            [(level.px, level.sz) for level in snapshot.asks],
+            [(Decimal("0.45"), Decimal("7.0"))],
+        )
+
+    def test_truncated_compressed_body_is_undecodable_and_publishes_nothing(self) -> None:
+        """Fail closed on a truncated blob instead of publishing a half-decoded book."""
+        feed, bus = self._feed()
+        updates: asyncio.Queue[StampedL2Update] = bus.subscribe({StampedL2Update})
+        snapshots: asyncio.Queue[StampedL2Snapshot] = bus.subscribe({StampedL2Snapshot})
+        truncated = json.loads(_CAPTURED_COMPRESSED_L2)["data"]["c"][:60]
+        with _feed_logs() as lines:
+            feed._handle(f'{{"channel":"l2","data":{{"c":"{truncated}"}}}}', 1_795_550_978_900)
+        self.assertEqual(updates.qsize(), 0)
+        self.assertEqual(snapshots.qsize(), 0)
+        self.assertEqual(feed._undecodable_messages, 1)
+        self.assertIn("dropped 1 l2 message(s)", "\n".join(lines))
+
+    def test_garbage_compressed_body_counts_one_undecodable_and_reports_health(self) -> None:
+        """One garbage ``data.c`` increments ``undecodable`` once and publishes nothing."""
+        feed, bus = self._feed()
+        updates: asyncio.Queue[StampedL2Update] = bus.subscribe({StampedL2Update})
+        snapshots: asyncio.Queue[StampedL2Snapshot] = bus.subscribe({StampedL2Snapshot})
+        with _feed_logs() as lines:
+            feed._handle('{"channel":"l2","data":{"c":"bm90LWRlZmxhdGU="}}', 1_795_550_979_000)
+        self.assertEqual(feed._undecodable_messages, 1)
+        self.assertEqual(feed._malformed_messages, 0)
+        self.assertEqual(feed._compressed_messages, 0)
+        self.assertEqual(feed._reconnects, 0)
+        self.assertEqual(updates.qsize(), 0)
+        self.assertEqual(snapshots.qsize(), 0)
+        joined = "\n".join(lines)
+        self.assertIn("dropped 1 l2 message(s)", joined)
+        self.assertIn(
+            "feed_health venue=hyperliquid coins=1 compressed=0 undecodable=1 malformed=0"
+            " reconnects=0",
+            joined,
+        )
+
+
+class OutcomeBookTests(unittest.TestCase):
+    """A removal index outside the maintained side fails the book closed."""
+
+    def _service(self) -> tuple[OutcomeBookService, asyncio.Queue[Book]]:
+        """Build a book service for the test coin and the queue its books reach.
+
+        Returns:
+            The service and the queue subscribed to its published ``Book`` events.
+        """
+        bus = EventBus()
+        return OutcomeBookService(["#426570"], bus), bus.subscribe({Book})
+
+    def _snapshot(self, time_ms: int, seq_id: int) -> StampedL2Snapshot:
+        """Build a stamped l2 snapshot with two levels per side.
+
+        Args:
+            time_ms: Venue timestamp of the snapshot.
+            seq_id: Per-connection sequence number.
+
+        Returns:
+            A snapshot for the test coin carrying two bids and two asks.
+        """
+        return StampedL2Snapshot(
+            coin="#426570",
+            time=time_ms,
+            bids=[
+                WsLevel(px=Decimal("0.40"), sz=Decimal("10")),
+                WsLevel(px=Decimal("0.39"), sz=Decimal("20")),
+            ],
+            asks=[
+                WsLevel(px=Decimal("0.60"), sz=Decimal("10")),
+                WsLevel(px=Decimal("0.61"), sz=Decimal("20")),
+            ],
+            conn_id="conn-a",
+            seq_id=seq_id,
+            received_ts_ms=time_ms,
+        )
+
+    def test_out_of_range_removal_clears_and_waits_for_a_snapshot(self) -> None:
+        """A removal index equal to the side length empties the book and unprimes the coin."""
+        service, books = self._service()
+        service.handle_event(self._snapshot(1_795_550_978_000, 1))
+        self.assertEqual(books.qsize(), 1)
+        self.assertEqual(len(books.get_nowait().asks), 2)
+        with _feed_logs() as lines:
+            service.handle_event(
+                StampedL2Update(
+                    coin="#426570",
+                    time=1_795_550_979_000,
+                    upserts=([], []),
+                    removals=([], [2]),
+                    conn_id="conn-a",
+                    seq_id=2,
+                    received_ts_ms=1_795_550_979_100,
+                )
+            )
+        self.assertEqual(books.qsize(), 0)
+        self.assertIn("#426570", service.stale_assets)
+        self.assertEqual(service._bids["#426570"], {})
+        self.assertEqual(service._asks["#426570"], {})
+        self.assertIn("out-of-range removal index 2", "\n".join(lines))
+        service.handle_event(
+            StampedL2Update(
+                coin="#426570",
+                time=1_795_550_979_500,
+                upserts=([DeltaLevel(p=Decimal("0.41"), s=Decimal("5"))], []),
+                removals=([], []),
+                conn_id="conn-a",
+                seq_id=3,
+                received_ts_ms=1_795_550_979_600,
+            )
+        )
+        self.assertEqual(books.qsize(), 0)
+        service.handle_event(self._snapshot(1_795_550_980_000, 4))
+        self.assertEqual(books.qsize(), 1)
+        self.assertNotIn("#426570", service.stale_assets)
+
+
+@contextmanager
+def _feed_logs() -> Iterator[list[str]]:
+    """Collect loguru output from the feed's drop paths.
+
+    Yields:
+        The list every emitted log line is appended to.
+    """
+    lines: list[str] = []
+    handler_id = logger.add(lines.append, format="{message}")
+    try:
+        yield lines
+    finally:
+        logger.remove(handler_id)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,9 @@
 """Hyperliquid HIP-4 outcome L2 websocket feed client."""
 
 import asyncio
+import base64
 import time
+import zlib
 from collections.abc import Sequence
 from contextlib import suppress
 from typing import Final
@@ -14,12 +16,14 @@ from websockets.exceptions import WebSocketException
 
 from src.core.bus import EventBus
 from src.core.service import Publisher, ServiceMessages
+from src.venues.hyperliquid.book import HEALTH_LOG_INTERVAL_MS
 from src.venues.hyperliquid.models import (
     FeedEvent,
     IgnoredEnvelope,
     L2BookEvent,
     L2BookSnapshot,
     L2BookSubscribeRequest,
+    L2Delta,
     L2Snapshot,
     L2SubscribeRequest,
     L2Update,
@@ -32,6 +36,7 @@ from src.venues.hyperliquid.models import (
     SubscriptionResponseEvent,
     WireEnvelope,
     WireEvent,
+    WsBook,
 )
 
 WS_URL: Final = "wss://api.hyperliquid.xyz/ws"
@@ -41,6 +46,8 @@ RECONNECT_START_S: Final = 2.0
 RECONNECT_MAX_S: Final = 30.0
 RECONNECT_MULTIPLIER: Final = 2.0
 STABLE_CONNECTION_S: Final = 60.0
+DEFLATE_WBITS: Final = -15
+"""Raw DEFLATE (RFC 1951) window bits: no zlib or gzip wrapper on ``data.c``."""
 
 
 class FeedProtocolError(Exception):
@@ -63,6 +70,60 @@ class _AckEnvelope(msgspec.Struct, frozen=True):
     """Minimal ``subscriptionResponse`` shape used to record acknowledged coins."""
 
     data: _AckData | None = None
+
+
+class _CompressedSnapshot(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
+    """Snapshot wrapper inside a compressed ``l2`` body: ``{"s": {...}}``."""
+
+    s: WsBook
+
+
+def _snapshot_event(book: WsBook) -> L2Snapshot:
+    """Unwrap a wire book payload into the stampable snapshot event.
+
+    Args:
+        book: Wire book whose ``levels`` is the best-first ``[bids, asks]`` pair.
+
+    Returns:
+        The unwrapped snapshot event.
+    """
+    return L2Snapshot(coin=book.coin, time=book.time, bids=book.levels[0], asks=book.levels[1])
+
+
+def _decode_compressed(payload: str) -> L2Snapshot | L2Update | None:
+    """Inflate and decode a compressed ``l2`` body into an unwrapped wire event.
+
+    Args:
+        payload: The ``data.c`` value, standard-alphabet base64 over a raw
+            DEFLATE (RFC 1951) stream whose JSON is a delta or a book snapshot.
+
+    Returns:
+        The snapshot or delta the body carries, or None when the base64, the
+        DEFLATE stream or the JSON shape cannot be applied. The venue has not
+        promised which variant it compresses, so a bare ``L2Delta``, a
+        ``{"s": {...}}`` snapshot wrapper and a bare ``WsBook`` are all accepted.
+    """
+    try:
+        raw = zlib.decompress(base64.standard_b64decode(payload), DEFLATE_WBITS)
+    except (ValueError, zlib.error):
+        return None
+    try:
+        delta = msgspec.json.decode(raw, type=L2Delta)
+    except msgspec.DecodeError:
+        delta = None
+    if delta is not None:
+        return L2Update(coin=delta.c, time=delta.t, upserts=delta.l, removals=delta.r)
+    try:
+        wrapper = msgspec.json.decode(raw, type=_CompressedSnapshot)
+    except msgspec.DecodeError:
+        wrapper = None
+    if wrapper is not None:
+        return _snapshot_event(wrapper.s)
+    try:
+        book = msgspec.json.decode(raw, type=WsBook)
+    except msgspec.DecodeError:
+        return None
+    return _snapshot_event(book)
 
 
 def _now_ms() -> int:
@@ -140,6 +201,12 @@ class L2Feed(Publisher):
         self._last_book_ts_ms = 0
         self._acked_coins: set[str] = set()
         self._malformed_messages = 0
+        self._undecodable_messages = 0
+        self._compressed_messages = 0
+        self._reconnects = 0
+        self._last_health_ms = 0
+        self._last_reported_drops = 0
+        self._last_drop_sample = ""
 
     @property
     def last_message_ts_ms(self) -> int:
@@ -190,6 +257,10 @@ class L2Feed(Publisher):
                     self._last_message_ts_ms = now_ms
                     self._last_pong_ts_ms = now_ms
                     self._acked_coins.clear()
+                    self._last_health_ms = 0
+                    self._last_reported_drops = (
+                        self._undecodable_messages + self._malformed_messages
+                    )
                     logger.info("connected to {} conn={}", WS_URL, self._conn_id)
                     await self._subscribe(ws)
                     pinger = asyncio.create_task(self._ping_loop(ws))
@@ -207,6 +278,7 @@ class L2Feed(Publisher):
                 logger.warning("connection closed cleanly")
             if time.monotonic() - connected_at >= STABLE_CONNECTION_S:
                 backoff = RECONNECT_START_S
+            self._reconnects += 1
             logger.warning("reconnecting in {}s", backoff)
             await asyncio.sleep(backoff)
             backoff = min(backoff * RECONNECT_MULTIPLIER, RECONNECT_MAX_S)
@@ -274,26 +346,30 @@ class L2Feed(Publisher):
 
         Pongs and subscription acks consume no sequence numbers; each decoded
         event takes the next ``seq_id`` in order. Every message, including a
-        pong or an undecodable payload, advances the feed liveness stamp.
+        pong or an undecodable payload, advances the feed liveness stamp and
+        drives the once-a-minute ``feed_health`` report.
         """
         self._last_message_ts_ms = received_ts_ms
-        text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
-        envelope = self._decode(text)
-        if envelope is None:
-            self._log_undecodable(text)
-            return
-        if isinstance(envelope, PongEvent):
-            self._last_pong_ts_ms = received_ts_ms
-        if isinstance(envelope, SubscriptionResponseEvent):
-            self._record_ack(text)
-        event = self._unwrap(envelope, text)
-        if event is None:
-            return
-        self._last_book_ts_ms = event.time
-        stamped = self._stamp(event, self._seq_id, received_ts_ms)
-        self._seq_id += 1
-        self._log_event(stamped)
-        self.publish(stamped)
+        try:
+            text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
+            envelope = self._decode(text)
+            if envelope is None:
+                self._log_undecodable(text)
+                return
+            if isinstance(envelope, PongEvent):
+                self._last_pong_ts_ms = received_ts_ms
+            if isinstance(envelope, SubscriptionResponseEvent):
+                self._record_ack(text)
+            event = self._unwrap(envelope, text)
+            if event is None:
+                return
+            self._last_book_ts_ms = event.time
+            stamped = self._stamp(event, self._seq_id, received_ts_ms)
+            self._seq_id += 1
+            self._log_event(stamped)
+            self.publish(stamped)
+        finally:
+            self._health_log(received_ts_ms)
 
     def _decode(self, text: str) -> WireEnvelope | None:
         """Decode a payload into a channel-tagged envelope.
@@ -329,6 +405,9 @@ class L2Feed(Publisher):
     def _unwrap(self, envelope: WireEnvelope, text: str) -> WireEvent | None:
         """Convert a decoded envelope into a stampable wire event.
 
+        A compressed ``data.c`` body is inflated and routed exactly like the
+        plain ``data.s`` snapshot and ``data.u`` delta bodies.
+
         Args:
             envelope: Decoded channel-tagged envelope.
             text: Raw JSON text, used for warning messages.
@@ -346,23 +425,27 @@ class L2Feed(Publisher):
                 bids=envelope.data.levels[0],
                 asks=envelope.data.levels[1],
             )
-        snapshot = envelope.data.s
-        delta = envelope.data.u
+        data = envelope.data
+        if data.c is not None:
+            if data.s is not None or data.u is not None:
+                self._record_drop(undecodable=False, text=text)
+                return None
+            event = _decode_compressed(data.c)
+            if event is None:
+                self._record_drop(undecodable=True, text=text)
+            else:
+                self._compressed_messages += 1
+            return event
+        snapshot = data.s
+        delta = data.u
         if snapshot is not None and delta is not None:
-            self._malformed_messages += 1
-            logger.debug("l2 message with both snapshot and delta: {}", text[:200])
+            self._record_drop(undecodable=False, text=text)
             return None
         if snapshot is not None:
-            return L2Snapshot(
-                coin=snapshot.coin,
-                time=snapshot.time,
-                bids=snapshot.levels[0],
-                asks=snapshot.levels[1],
-            )
+            return _snapshot_event(snapshot)
         if delta is not None:
             return L2Update(coin=delta.c, time=delta.t, upserts=delta.l, removals=delta.r)
-        self._malformed_messages += 1
-        logger.debug("l2 message with neither snapshot nor delta: {}", text[:200])
+        self._record_drop(undecodable=False, text=text)
         return None
 
     def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> FeedEvent:
@@ -407,12 +490,13 @@ class L2Feed(Publisher):
         )
 
     def _log_undecodable(self, text: str) -> None:
-        """Log a message that matched no known shape.
+        """Count a message that matched no known shape and keep it for the report.
 
-        Out-of-scope channels (e.g. trades) are ignored at debug level; a failed
-        l2/l2Book decode is a real problem and warns. A server error, including
-        a rejected subscription, is fatal for the connection because a feed
-        that is not subscribed must reconnect rather than look healthy.
+        Out-of-scope channels (e.g. trades) are ignored at debug level. A failed
+        l2/l2Book decode is counted and reported by the next ``feed_health``
+        warning instead of once per message. A server error, including a
+        rejected subscription, is fatal for the connection because a feed that
+        is not subscribed must reconnect rather than look healthy.
 
         Args:
             text: Raw JSON text of the message.
@@ -423,16 +507,69 @@ class L2Feed(Publisher):
         try:
             ignored = msgspec.json.decode(text, type=IgnoredEnvelope)
         except msgspec.DecodeError:
-            self._malformed_messages += 1
-            logger.warning("undecodable message: {}", text[:200])
+            self._record_drop(undecodable=True, text=text)
             return
         if ignored.channel == "error":
             raise FeedProtocolError(f"venue error channel: {text[:200]}")
         if ignored.channel in {"l2", "l2Book"}:
-            self._malformed_messages += 1
-            logger.warning("failed to decode {} message: {}", ignored.channel, text[:200])
+            self._record_drop(undecodable=False, text=text)
         else:
             logger.debug("ignoring {} message", ignored.channel)
+
+    def _record_drop(self, undecodable: bool, text: str) -> None:
+        """Count one dropped message and retain its head for the next health report.
+
+        A dropped message never logs on its own: at a few thousand drops a day a
+        per-message warning is noise, so ``_health_log`` emits at most one
+        ``WARNING`` per connection per interval while either counter advanced.
+
+        Args:
+            undecodable: True when the body could not be decoded at all, False
+                when it decoded to a shape the l2 channel cannot apply.
+            text: Raw JSON text of the message, truncated for the report.
+        """
+        if undecodable:
+            self._undecodable_messages += 1
+        else:
+            self._malformed_messages += 1
+        self._last_drop_sample = text[:120]
+
+    def _health_log(self, now_ms: int) -> None:
+        """Report feed counters at most once per connection per interval.
+
+        Args:
+            now_ms: Arrival timestamp of the message that triggered the check.
+
+        One ``feed_health`` INFO line per interval answers "is the feed applying
+        deltas?" from the log alone. When either drop counter advanced since the
+        last report the interval also emits a single WARNING, so a payload the
+        venue starts sending in a new shape cannot go unnoticed for days.
+        """
+        last_ms = self._last_health_ms
+        if last_ms and now_ms - last_ms < HEALTH_LOG_INTERVAL_MS:
+            return
+        self._last_health_ms = now_ms
+        drops = self._undecodable_messages + self._malformed_messages
+        if drops > self._last_reported_drops:
+            logger.warning(
+                "dropped {} l2 message(s) on conn={} since the last report:"
+                " undecodable={} malformed={}; last payload: {}",
+                drops - self._last_reported_drops,
+                self._conn_id,
+                self._undecodable_messages,
+                self._malformed_messages,
+                self._last_drop_sample or "-",
+            )
+            self._last_reported_drops = drops
+        logger.info(
+            "feed_health venue=hyperliquid coins={} compressed={} undecodable={} malformed={}"
+            " reconnects={}",
+            len(self._coins),
+            self._compressed_messages,
+            self._undecodable_messages,
+            self._malformed_messages,
+            self._reconnects,
+        )
 
     def _log_event(self, event: FeedEvent) -> None:
         """Retain the per-event hook while its DEBUG traces are disabled.
