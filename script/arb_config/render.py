@@ -56,7 +56,7 @@ from script.arb_exec.config import (
 DEFAULT_TARGET: Final[str] = "1.0"
 """Default pair target written into a generated config."""
 
-DEFAULT_MIN_SIZE: Final[str] = "10"
+DEFAULT_MIN_SIZE: Final[str] = "4"
 """Default pair minimum size."""
 
 DEFAULT_MAX_SIZE: Final[str] = "500"
