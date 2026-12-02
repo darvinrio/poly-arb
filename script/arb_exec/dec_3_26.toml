@@ -16,7 +16,7 @@ fee_buffer = "0.02"          # fee reserve per contract, subtracted from the tar
 
 [execution]
 leg_notional_target = "2"
-max_signal_age_ms = "1000"
+max_signal_age_ms = "200"
 balance_refresh_ms = "60000"
 max_pair_notional = "25"   # cap on one attempt's total leg notional
 max_run_notional = "100"   # cap on a run's admitted entry/completion notional
