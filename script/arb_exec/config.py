@@ -174,11 +174,12 @@ class HyperliquidConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
 
 
 class LegConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One configured pair leg and its detector weight."""
+    """One configured pair leg, its detector weight and optional display name."""
 
     venue: Venue
     asset: str
     weight: str
+    name: str | None = None
 
 
 class PairConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -618,7 +619,7 @@ def _validate_leg(
             f"pair {pair_id} leg {asset_id} weight must be exactly {UNIT_WEIGHT}:"
             f" arb_exec supports binary $1 pairs only, got {leg.weight!r}"
         )
-    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight)
+    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight, name=leg.name)
 
 
 def _validate_pair(

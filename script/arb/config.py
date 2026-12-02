@@ -62,11 +62,12 @@ class HyperliquidConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
 
 
 class LegConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One pair leg: a subscribed venue instrument and its weight in the arb sum."""
+    """One pair leg: a subscribed venue instrument, its weight and optional display name."""
 
     venue: Venue
     asset: str
     weight: str
+    name: str | None = None
 
 
 class PairConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -96,11 +97,16 @@ class ArbConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ResolvedLeg(msgspec.Struct, frozen=True):
-    """A validated pair leg: venue instrument key and its weight."""
+    """A validated pair leg: venue instrument key, weight and optional display name.
+
+    ``name`` is a presentation-layer label copied from the config; it defaults
+    so older configs and directly constructed legs keep working.
+    """
 
     venue: Venue
     asset_id: str
     weight: Decimal
+    name: str | None = None
 
 
 class ResolvedPair(msgspec.Struct, frozen=True):
@@ -358,7 +364,7 @@ def _validate_leg(
             " arb_exec supports binary $1 pairs only, got"
             f" {leg.weight!r}"
         )
-    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight)
+    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight, name=leg.name)
 
 
 def _validate_pair(

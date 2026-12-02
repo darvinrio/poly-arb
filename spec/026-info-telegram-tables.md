@@ -136,9 +136,15 @@ per line.
 
 ## Verification record
 
-Filled in as tasks land. No results yet — spec written before code.
+Filled in as tasks land.
 
-- Task 1: pending
+- Task 1: done. `uv run python -m unittest tests.test_arb_config` — 37 tests OK;
+  `uv run python -m unittest tests.test_arb_exec` — 109 tests, 8 failures/79 errors,
+  the identical failure set recorded before this task (known-stale `pair 3 target
+  must be exactly 1` economics fixture and the lifecycle-event registry fixture);
+  no new failures. All 17 checked-in `script/arb_exec/*.toml` files pass
+  `uv run python -m script.arb_exec <config>.toml --validate` offline. Scoped ruff
+  format/check, `uv run ty check` and `git diff --check` pass.
 - Task 2: pending
 - Task 3: pending
 - Task 4: pending

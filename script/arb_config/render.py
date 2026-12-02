@@ -110,10 +110,11 @@ class BuildOptions(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class Leg(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One generated pair leg."""
+    """One generated pair leg with its frozen outcome name."""
 
     venue: str
     asset: str
+    name: str | None = None
 
 
 class PairPlan(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -124,17 +125,18 @@ class PairPlan(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     legs: tuple[Leg, ...]
 
 
-def _leg(venue: str, asset: str) -> Leg:
-    """Build one leg.
+def _leg(venue: str, asset: str, name: str) -> Leg:
+    """Build one leg with its frozen outcome name.
 
     Args:
         venue: ``"polymarket"`` or ``"hyperliquid"``.
         asset: Venue-native asset id or coin.
+        name: Human-facing outcome and side, e.g. ``"DRAW NO"``.
 
     Returns:
         The leg.
     """
-    return Leg(venue=venue, asset=asset)
+    return Leg(venue=venue, asset=asset, name=name)
 
 
 def _cross_venue(outcome: str, label: str, yes: Leg, no: Leg) -> PairPlan:
@@ -194,22 +196,16 @@ def build_pairs(card: MatchCard) -> tuple[PairPlan, ...]:
         label = OUTCOME_LABELS[key]
         pm = slot.polymarket
         hl = slot.hyperliquid
-        pm_yes = _leg("polymarket", pm.yes)
-        pm_no = _leg("polymarket", pm.no)
+        pm_yes = _leg("polymarket", pm.yes, f"{label} YES")
+        pm_no = _leg("polymarket", pm.no, f"{label} NO")
         if hl is not None:
-            plans.append(_cross_venue(key, label, pm_yes, _leg("hyperliquid", hl.no)))
-            plans.append(_cross_venue(key, label, _leg("hyperliquid", hl.yes), pm_no))
+            hl_yes = _leg("hyperliquid", hl.yes, f"{label} YES")
+            hl_no = _leg("hyperliquid", hl.no, f"{label} NO")
+            plans.append(_cross_venue(key, label, pm_yes, hl_no))
+            plans.append(_cross_venue(key, label, hl_yes, pm_no))
         plans.append(_same_venue(key, label, "polymarket", pm_yes, pm_no))
         if hl is not None:
-            plans.append(
-                _same_venue(
-                    key,
-                    label,
-                    "hyperliquid",
-                    _leg("hyperliquid", hl.yes),
-                    _leg("hyperliquid", hl.no),
-                )
-            )
+            plans.append(_same_venue(key, label, "hyperliquid", hl_yes, hl_no))
     return tuple(plans)
 
 
@@ -437,7 +433,8 @@ def render_toml(cards: tuple[MatchCard, ...], options: BuildOptions | None = Non
         )
         for leg in plan.legs:
             lines.append(
-                f'{_INDENT}{{ venue = "{leg.venue}", asset = "{leg.asset}", weight = "1" }},'
+                f'{_INDENT}{{ venue = "{leg.venue}", asset = "{leg.asset}", weight = "1",'
+                f' name = "{leg.name}" }},'
             )
         lines.append("]")
 
