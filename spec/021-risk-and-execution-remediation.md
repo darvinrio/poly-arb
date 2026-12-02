@@ -1,5 +1,17 @@
 # spec: 021 — risk and execution remediation — what we doing
 
+> **Status: superseded by `spec/025-polymarket-fak-usdc-amounts.md`.**
+> The Polymarket FAK amount contract decided here (**WP-05**, finding **P0-16**,
+> plan 08 in `spec/021-plans.md`; commit `e1d47a5`) is no longer
+> the accepted decision: it signed a 4-decimal collateral on a 0.01-tick market
+> and the CLOB refused every such order as `invalid amounts` (10 refusals in the
+> week of 2026-11-15; pair 23 on 2026-11-26 signed 3.0837 USDC at 5.41 × 0.57
+> and 2.0017 USDC at 5.41 × 0.37). FAK signs the 2-decimal
+> `compute_market_order_amounts` budget again, restored in `b65135f`; spec 020
+> task 3 (`d08cd3e`) is restored, not rewritten. **Only WP-05 is superseded** —
+> WP-01–04 and WP-06–11 stand, and their notes below are unaffected. Read the
+> WP-05 rows as history, not as guidance.
+
 ## Overall task
 
 `review/003-full-risk-and-execution-review.md` found sixteen P0 defects, thirty-five
@@ -44,7 +56,8 @@ In scope, in this order:
   `P1-29`, `P2-41`, `P2-48`, `P2-49`.
 - **WP-04 — Account-level exposure and exit ownership.** `P0-8`, `P1-8`,
   `P1-10`, `P1-30`, `P2-3`, `P2-5`.
-- **WP-05 — Polymarket size-denominated FAK.** `P0-16`.
+- **WP-05 — Polymarket size-denominated FAK.** `P0-16`. *Superseded by spec
+  025: FAK signs a 2-decimal USDC budget again.*
 - **WP-06 — Durable audit and shutdown.** `P0-10`, `P1-13`, `P1-16`, `P2-28`.
 - **WP-07 — Alert delivery and operator controls.** `P0-11`, `P1-9`, `P1-18`,
   `P1-20`, `P2-20`, `P2-21`.
@@ -167,7 +180,7 @@ code cannot rotate a leaked key.
 | WP-02 | P0-1, P0-2, P0-3, P0-9, P1-2, P1-7, P2-9, P2-10, P2-15 | Split confirmed/unproven ledgers; latch on any unproven leg; fence exit/completion ambiguity; remove the run-wide one-exit ban; require terminal legs before dust write-off; treat a `filled` leg without a size as unproven | A pair whose unproven buy equals a confirmed fill stays latched and reports `detected/unknown`; an `unknown` completion never publishes `completed/flat`; an `unknown` sell blocks the next completion; a confirmed zero-fill sell does not burn the next rung |
 | WP-03 | P0-5, P0-6, P0-7, P0-15, P1-29, P2-41, P2-48, P2-49 | Add `max_pair_notional`, `max_run_notional`, `fee_buffer`; cap and validate sizes; enforce complement-shaped config (`target=1`, unit weights, bounded edge/cooldown/slippage/ladder); verify signal economics in the planner; reject duplicate legs and non-finite book values | `--target 2.0` is rejected; a pair whose notional exceeds `max_pair_notional` is skipped with both numbers; a plan total above `max_run_notional` is skipped; a 1.00 rung is capped by `fee_buffer`; a non-unit weight is rejected at load, not silently skipped |
 | WP-04 | P0-8, P1-8, P1-10, P1-30, P2-3, P2-5 | Sum instrument exposure; adopt/refuse the whole account at arm; require the venue read to cover the residual; floor exits from the marginal lot; reserve top-of-book depth per asset; include venue in the position key; name the owning instrument in exhaustion text | Two sibling pairs holding 8 of the same token report 16; a nonzero unconfigured holding refuses the arm; a read of 5 cannot prove a residual of 8; a 6-share marginal lot is floored at its own basis |
-| WP-05 | P0-16 | Sign Polymarket FAK orders with the limit-order share amount, not a USDC market amount, so the fill cannot exceed the requested size; if the venue rejects share-denominated FAK, fail closed and leave the size as the plan | A 7-share PM FAK fills at most 7, and the HL leg is sized from the actual fill; no 7.225807 residual appears on a 7-share plan |
+| WP-05 | P0-16 | **(Superseded by spec 025.)** Sign Polymarket FAK orders with the limit-order share amount, not a USDC market amount, so the fill cannot exceed the requested size; if the venue rejects share-denominated FAK, fail closed and leave the size as the plan | A 7-share PM FAK fills at most 7, and the HL leg is sized from the actual fill; no 7.225807 residual appears on a 7-share plan. *Superseded by spec 025: the limit-order contract signs a 4-decimal collateral on a 0.01 tick, which the CLOB refuses as `invalid amounts`; FAK is signed on the 2-decimal market contract again (spec 020 task 3/`d08cd3e` restored).* |
 | WP-06 | P0-10, P1-13, P1-16, P2-28 | Two-phase shutdown with sink drain; atomic parquet writes; a stamp field for exposure reports; fail-closed `_execute`; per-service shutdown isolation | Ctrl-C during an in-flight attempt produces a parquet row and (when configured) a Telegram message; a killed write leaves no truncated part; an exception in `_execute` publishes an `unknown` report |
 | WP-07 | P0-11, P1-9, P1-18, P1-20, P2-20, P2-21 | Real Telegram delivery probe at arm; 5xx/network retry in the sink; SIGTERM/SIGUSR1; `--cancel-all`/`--flatten` runbook; `script.info.status`; test-alert output outside production data | `--arm` refuses on a 401 bot token; SIGTERM flushes; `script.info.status` prints open exposure, breaker, book ages and open orders; `--test-alert` writes under `data/_test/` |
 | WP-08 | P0-12 | Remove the `ssh` credential from the tree and ignore it; chmod `.env`; add a secret scan; document rotation | `git status` is clean after removing `ssh`; `.env` is `600`; a pre-commit scan rejects a PEM or `pw:` line |
@@ -178,10 +191,23 @@ code cannot rotate a leaked key.
 ## Implementation status (2026-11-15)
 
 - **Closed:** P0-1, P0-2, P0-3, P0-4, P0-5, P0-6, P0-8, P0-9, P0-10, P0-11,
-  P0-13, P0-14, P0-15, P0-16; P1-1, P1-2, P1-3, P1-5, P1-6, P1-7, P1-8, P1-10,
+  P0-13, P0-14, P0-15, P0-16 (*superseded by spec 025 — see below*); P1-1, P1-2,
+  P1-3, P1-5, P1-6, P1-7, P1-8, P1-10,
   P1-13, P1-14, P1-16, P1-20, P1-21, P1-22, P1-25 (adapter emits the event; the
   execution service does not yet consume it), P1-26 (archive/dust parameters),
   P1-27, P1-29 (config and EOA), P1-31, P1-32, P1-34; selected P2 items.
+- **Reopened by evidence — P0-16 (WP-05) is superseded by spec 025.** The
+  share-denominated FAK fix failed closed on every order it touched: at a 0.01
+  tick a 2-dp share size times a 2-dp price is a 4-dp collateral, and the CLOB
+  refuses a market buy whose maker amount is not 2 dp. Only 280 of the 10,000
+  0.01 × 0.01 grid combinations land on an already-2-dp collateral. Last week's
+  `logs/arb_exec` and `data/execution_report` hold 10 PM orders refused with
+  `invalid amounts` (pair 23 on 2026-11-26: 5.41 shares at 0.57, signed
+  3.0837 USDC; and 5.41 at 0.37, signed 2.0017 USDC). FAK now signs the
+  2-decimal `compute_market_order_amounts` budget again, as spec 020 task 3
+  (`d08cd3e`) built it; the fix landed in `b65135f` and the reversal is written
+  down in spec 025. P0-16 is no longer closed behaviour; the WP-05 commit hash
+  `e1d47a5` stays as history.
 - **Labelled, not solved:** P0-7 cross-venue outcome identity. The arm banner now
   warns that a cross-venue pair is a basis trade; no runtime resolution-source
   proof exists yet.
@@ -206,7 +232,7 @@ commit exists.
 | 2 | WP-02 proven versus unproven quantity and exit fences | The pair-5 shape from the 2026-11-14 log no longer publishes `completed/flat`; an unproven leg equal to a confirmed fill stays `detected/unknown`; a confirmed zero-fill sell allows the next rung | `a4aa393` |
 | 3 | WP-03 risk caps, fees and config proof | `--validate` rejects `target=2.0`, non-unit weights and a 1.50 repair rung; an oversized plan is skipped with `max_pair_notional` named; the detector quote includes `fee_buffer` | `b20949d` |
 | 4 | WP-04 account-level exposure and exit ownership | Sibling holdings sum; an unconfigured live holding refuses arm; a marginal exit floor uses the marginal basis | `6b108ac` |
-| 5 | WP-05 Polymarket share-denominated FAK | A 7-share PM FAK cannot fill 7.225807; the residual is zero or the order is rejected before transmission | `e1d47a5` |
+| 5 | WP-05 Polymarket share-denominated FAK | A 7-share PM FAK cannot fill 7.225807; the residual is zero or the order is rejected before transmission. **Superseded by spec 025** (`b65135f`): share-denominated FAK is rejected before transmission 100% of the time — 10 `invalid amounts` refusals in the week of 2026-11-15, pair 23 signing 3.0837 USDC at 5.41 × 0.57 on a 0.01 tick. Spec 020 task 3 (`d08cd3e`) is restored, not rewritten, and the over-fill concern stays covered by spec 020's basis, quantization and dust rules | `e1d47a5` (superseded by `b65135f`) |
 | 6 | WP-06 shutdown and parquet durability | Ctrl-C mid-attempt writes the final report; a truncated parquet part is never visible; an `_execute` exception publishes `unknown` | `898559c`, `19bc5dd`, `9c0f9d6` |
 | 7 | WP-07 alert delivery and controls | `--arm` refuses on a bad bot token; SIGTERM flushes; `script.info.status` prints the run state; `--test-alert` uses `data/_test/` | `b244bb8`, `a97297f`, `476d7bb`, `f849e46` |
 | 8 | WP-08 secrets | `ssh` is gone from the tree and ignored; `.env` is `600`; the scan rejects a committed credential | `49f8577` |
@@ -315,3 +341,11 @@ atomic and reviewable.
   timestamp and crossed-book validation instead of hash equality. PM
   transmission phases were split in `008cbc7`; the remaining adapter gaps are in
   the implementation-status list above.
+- 2026-12-02 — **WP-05 / P0-16 superseded by spec 025.** Restoring the 2-decimal
+  market amount contract for FAK (`b65135f`) reverses the WP-05 decision on
+  evidence: a 2-dp share size at a 2-dp price is a 4-dp collateral, which the
+  CLOB refuses on a market buy, so share-denominated FAK had a 100% rejection
+  rate at a 0.01 tick. The over-fill the WP-05 change was meant to prevent is
+  absorbed by spec 020's basis, completion quantization and dust tolerance. Spec
+  025 carries the reversal; WP-05 rows here and plan 08 in `spec/021-plans.md`
+  are marked, with their commit hash preserved.

@@ -123,6 +123,12 @@ message id and continues.
 
 ## Plan 08 — Polymarket share-denominated FAK (`P0-16`)
 
+> **Superseded by `spec/025-polymarket-fak-usdc-amounts.md`.** Do not implement
+> this plan. Signing FAK with `compute_limit_order_amounts` makes the maker
+> amount a 4-decimal collateral at a 0.01 tick, which the CLOB refuses as
+> `invalid amounts`; `b65135f` restores the 2-decimal market amount contract for
+> FAK. Kept as history only.
+
 **Problem.** A FAK buy is signed as a USDC market order; the venue derives
 shares from the fill, so a 7-share request can fill 7.225807 and leave a
 fractional naked residual while the Hyperliquid leg fills 7.
@@ -132,9 +138,10 @@ USDC at the limit) instead of `compute_market_order_amounts`. The FAK time-in-
 force is unchanged. If the venue rejects the share-denominated body, the
 existing rejection path leaves no hold; the plan does not retry.
 
-**Acceptance.** A 7-share FAK signs `makerAmount=7000000` (share scale) and
-cannot fill more than 7; the client's own size validation still rejects
-off-grid sizes.
+**Acceptance (withdrawn by spec 025).** A 7-share FAK signs
+`makerAmount=7000000` (share scale) and cannot fill more than 7; the client's own
+size validation still rejects off-grid sizes. *Withdrawn: the CLOB refuses this
+body on a 0.01 tick, so the acceptance cannot be met by any live order.*
 
 ## Plan 09 — Config proof and notional caps (`P0-6`, `P0-15`, `P1-29`)
 

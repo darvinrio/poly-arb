@@ -136,7 +136,8 @@ the reason. Spec 020 task 3 is shown as restored, not rewritten.
 | `src/venues/polymarket/execution.py` | exists | task 1: import and order-type branch in `build_signed_order`, docstring |
 | `tests/test_polymarket_execution.py` | exists | task 1: offline assertion in `PolymarketFakOrderTests`; no new test file |
 | `spec/025-polymarket-fak-usdc-amounts.md` | new | this spec |
-| `spec/021-risk-and-execution-remediation.md` | exists | task 2: WP-05 and P0-16 status notes |
+| `spec/021-risk-and-execution-remediation.md` | exists | task 2: document-level supersede banner, WP-05 and P0-16 status notes, amendment log |
+| `spec/021-plans.md` | exists | task 2: Plan 08 marked superseded, withdrawn acceptance |
 
 No other file is expected to change. If a task needs another file, stop and
 amend this table first.
@@ -150,8 +151,8 @@ verification command below runs offline with no secrets and no live venue.
 
 | # | Task | Human reviewer criterion | Commit |
 |---|---|---|---|
-| 1 | **Restore the FAK amount contract and prove it offline.** In `build_signed_order`, select `compute_market_order_amounts` when `resolve_tif` yields FAK and `compute_limit_order_amounts` otherwise; restore the import and correct the docstring. In the existing `PolymarketFakOrderTests`, assert the 5.41 @ 0.57 tick-0.01 buy signs `makerAmount=3080000`, `takerAmount=5410000`, and that a resting order still uses the 4-dp limit contract. Behaviour before documentation. | `uv run python -m unittest tests.test_polymarket_execution` passes; the signed values above are visible in the test; no test file was added; no HTTP request or transaction occurred. | `—` |
-| 2 | **Record the reversal.** Add a `Superseded by spec 025` note to spec 021 WP-05 and to the P0-16 entry in its implementation-status list, citing the 10 last-week `invalid amounts` refusals and the pair-23 numbers. Note that spec 020 task 3 is restored, not rewritten. Documentation only. | Reading spec 020, 021 and 025 together gives one consistent story: share-denominated FAK is no longer the accepted decision, its original commit hash is preserved, and no `—` row from task 1 remains. `git diff --check` passes. | `—` |
+| 1 | **Restore the FAK amount contract and prove it offline.** In `build_signed_order`, select `compute_market_order_amounts` when `resolve_tif` yields FAK and `compute_limit_order_amounts` otherwise; restore the import and correct the docstring. In the existing `PolymarketFakOrderTests`, assert the 5.41 @ 0.57 tick-0.01 buy signs `makerAmount=3080000`, `takerAmount=5410000`, and that a resting order still uses the 4-dp limit contract. Behaviour before documentation. | `uv run python -m unittest tests.test_polymarket_execution` passes; the signed values above are visible in the test; no test file was added; no HTTP request or transaction occurred. | `b65135f` |
+| 2 | **Record the reversal.** Supersede spec 021 at document level and mark its WP-05 rows: a status banner under the 021 title, a `Superseded by spec 025` note on the WP-05 rows and on the P0-16 entry in its implementation-status list, an amendment-log entry, and Plan 08 in `spec/021-plans.md` marked superseded with its acceptance withdrawn. Cite the 10 last-week `invalid amounts` refusals and the pair-23 numbers; note that spec 020 task 3 is restored, not rewritten. Documentation only. | Reading spec 020, 021 and 025 together gives one consistent story: share-denominated FAK is no longer the accepted decision, its original commit hash is preserved, and no `—` row from task 1 remains. `git diff --check` passes. | `ba17d2c` |
 
 Do not start task 2 until task 1's commit hash has been back-filled and the
 task 1 criterion has been reviewed and committed by the human.
