@@ -12,7 +12,7 @@ import httpx
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import StandardOrder, TimeInForce
 from src.venues.polymarket.auth import ApiKeyCreds
 from src.venues.polymarket.execution import (
@@ -1006,7 +1006,12 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
             await client.aclose()
 
     async def test_transport_failure_raises(self) -> None:
-        """Surface a connection failure as an ExecutionError."""
+        """Surface a connect failure as a rejection, never an ExecutionError.
+
+        A ``ConnectError`` means the request never left the process, so nothing
+        can have filled and the leg is an outright failure rather than an
+        ambiguous outcome.
+        """
 
         def handler(request: httpx.Request) -> httpx.Response:
             """Simulate the transport failing before any response exists."""
@@ -1014,7 +1019,9 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
 
         client = self._new_client(handler)
         try:
-            with self.assertRaisesRegex(ExecutionError, "CLOB transport failure"):
+            with self.assertRaisesRegex(
+                ExecutionRejection, "CLOB request failed before transmission"
+            ):
                 await client.available_balance()
         finally:
             await client.aclose()

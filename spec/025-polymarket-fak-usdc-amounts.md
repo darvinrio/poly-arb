@@ -2,9 +2,13 @@
 
 Base branch: main
 
-This is a one-flow, two-task correction, not a long-horizon project. It reverses a
+This is a small, three-task correction, not a long-horizon project. It reverses a
 closed decision from spec 021, so the reversal must be written down here before
 code is touched. No branch, commit, push or venue call is part of this spec.
+
+Task 3 is a test-only amendment added after task 1 landed: the offline gate this
+spec quotes was red on an assertion that `008cbc7` had already made stale, so the
+gate could not prove the amount-contract change.
 
 ## Overall task
 
@@ -134,7 +138,7 @@ the reason. Spec 020 task 3 is shown as restored, not rewritten.
 | Path | State | Used by |
 |---|---|---|
 | `src/venues/polymarket/execution.py` | exists | task 1: import and order-type branch in `build_signed_order`, docstring |
-| `tests/test_polymarket_execution.py` | exists | task 1: offline assertion in `PolymarketFakOrderTests`; no new test file |
+| `tests/test_polymarket_execution.py` | exists | task 1: offline assertion in `PolymarketFakOrderTests`, task 3: stale transport-failure assertion; no new test file |
 | `spec/025-polymarket-fak-usdc-amounts.md` | new | this spec |
 | `spec/021-risk-and-execution-remediation.md` | exists | task 2: document-level supersede banner, WP-05 and P0-16 status notes, amendment log |
 | `spec/021-plans.md` | exists | task 2: Plan 08 marked superseded, withdrawn acceptance |
@@ -153,6 +157,7 @@ verification command below runs offline with no secrets and no live venue.
 |---|---|---|---|
 | 1 | **Restore the FAK amount contract and prove it offline.** In `build_signed_order`, select `compute_market_order_amounts` when `resolve_tif` yields FAK and `compute_limit_order_amounts` otherwise; restore the import and correct the docstring. In the existing `PolymarketFakOrderTests`, assert the 5.41 @ 0.57 tick-0.01 buy signs `makerAmount=3080000`, `takerAmount=5410000`, and that a resting order still uses the 4-dp limit contract. Behaviour before documentation. | `uv run python -m unittest tests.test_polymarket_execution` passes; the signed values above are visible in the test; no test file was added; no HTTP request or transaction occurred. | `b65135f` |
 | 2 | **Record the reversal.** Supersede spec 021 at document level and mark its WP-05 rows: a status banner under the 021 title, a `Superseded by spec 025` note on the WP-05 rows and on the P0-16 entry in its implementation-status list, an amendment-log entry, and Plan 08 in `spec/021-plans.md` marked superseded with its acceptance withdrawn. Cite the 10 last-week `invalid amounts` refusals and the pair-23 numbers; note that spec 020 task 3 is restored, not rewritten. Documentation only. | Reading spec 020, 021 and 025 together gives one consistent story: share-denominated FAK is no longer the accepted decision, its original commit hash is preserved, and no `—` row from task 1 remains. `git diff --check` passes. | `19d155e` |
+| 3 | **Repair the gate the spec quotes.** `PolymarketAvailableBalanceTests.test_transport_failure_raises` asserted an `httpx.ConnectError` read raises `ExecutionError`; since `008cbc7` a connection that never left the process raises `ExecutionRejection` (`_PRE_TRANSMISSION_ERRORS`), which is deliberately not a subclass. Assert `ExecutionRejection` / `CLOB request failed before transmission` and say why the two types differ. Test fixture only — no production behaviour changes. | `uv run python -m unittest tests.test_polymarket_execution` reports `Ran 52 tests ... OK`; the assertion names `ExecutionRejection`; `git diff` touches only `tests/test_polymarket_execution.py` and this spec. | `—` |
 
 Do not start task 2 until task 1's commit hash has been back-filled and the
 task 1 criterion has been reviewed and committed by the human.
