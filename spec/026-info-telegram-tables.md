@@ -159,5 +159,15 @@ Filled in as tasks land.
   detector configs still fail `--dry-run` on their older `polymarket.markets`
   field, unrelated to this task). Scoped ruff format/check, `uv run ty check`
   and `git diff --check` pass.
-- Task 3: pending
+- Task 3: done. `uv run python -m unittest tests.test_arb_exec` — 114 tests,
+  8 failures/79 errors, the same known-stale failure set as task 2; the three
+  new parse-mode tests pass in isolation. A plain callable handler still sends
+  exactly `{"chat_id": ..., "text": ...}` (sample-main path), a
+  `MessageFormatter` marked with `HTML_PARSE_MODE` sends `parse_mode` on its
+  `sendMessage` payload, and the production `_telegram` wiring sends the signal
+  table as HTML. The self-test's fake-client assertion also checks `parse_mode`
+  on both messages, but that test remains in the stale economics-fixture set,
+  so the direct tests are the offline gate. `uv run python -m unittest
+  tests.test_arb_config` — 37 tests OK. Scoped ruff format/check, `uv run ty
+  check` and `git diff --check` pass.
 - Task 4: pending

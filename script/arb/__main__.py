@@ -187,11 +187,18 @@ def _telegram(bus: EventBus, resolved: ResolvedArb) -> Service | None:
         The wired telegram service, or None when credentials are missing.
     """
     try:
-        from src.sinks.telegram.service import TelegramService
+        from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
     except RuntimeError as exc:
         logger.warning("telegram sink disabled: {}", exc)
         return None
-    return TelegramService(bus, {ArbSignal: make_signal_formatter(resolved)})
+    return TelegramService(
+        bus,
+        {
+            ArbSignal: MessageFormatter(
+                formatter=make_signal_formatter(resolved), parse_mode=HTML_PARSE_MODE
+            )
+        },
+    )
 
 
 def _wire(

@@ -678,21 +678,25 @@ def _telegram(
     """
     if not _telegram_available():
         return None
-    from src.sinks.telegram.service import TelegramService
+    from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
+
+    def html(formatter: EventFormatter) -> MessageFormatter:
+        """Mark an alert formatter's text as HTML for the sink."""
+        return MessageFormatter(formatter=formatter, parse_mode=HTML_PARSE_MODE)
 
     signal_formatter = make_signal_formatter(resolved, pairs)
     report_formatter = make_report_formatter(resolved, pairs)
-    handlers: dict[type[object], EventFormatter]
+    handlers: dict[type[object], MessageFormatter]
     if test:
         handlers = {
-            ArbSignal: _test_formatter(_SIGNAL_FRAGMENT, signal_formatter),
-            ExecutionReport: _test_formatter(_REPORT_FRAGMENT, report_formatter),
+            ArbSignal: html(_test_formatter(_SIGNAL_FRAGMENT, signal_formatter)),
+            ExecutionReport: html(_test_formatter(_REPORT_FRAGMENT, report_formatter)),
         }
     else:
         handlers = {
-            ArbSignal: signal_formatter,
-            ExecutionReport: report_formatter,
-            ExposureReport: make_exposure_formatter(resolved, pairs),
+            ArbSignal: html(signal_formatter),
+            ExecutionReport: html(report_formatter),
+            ExposureReport: html(make_exposure_formatter(resolved, pairs)),
         }
     return TelegramService(bus, handlers)
 

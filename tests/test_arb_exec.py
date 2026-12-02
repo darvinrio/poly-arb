@@ -44,7 +44,7 @@ from script.arb_exec.config import (
     load_config,
     resolve,
 )
-from src.common.models import Book, BookLevel, Venue
+from src.common.models import Book, BookLevel, IntMessage, Venue
 from src.core.bus import EventBus
 from src.core.service import Service
 from src.execution.client import ExecutionClient, ExecutionError
@@ -873,17 +873,20 @@ class _FakeTelegramApi:
         """
         self.status_code = status_code
         self.texts: list[str] = []
+        self.payloads: list[dict[str, object]] = []
 
     async def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
-        """Record the message text of one ``sendMessage`` call.
+        """Record the body and text of one ``sendMessage`` call.
 
         Args:
             url: Bot API endpoint; unused, the fake serves every endpoint.
-            json: Request body carrying ``chat_id`` and ``text``.
+            json: Request body carrying ``chat_id``, ``text`` and optionally
+                ``parse_mode``.
 
         Returns:
             A response with the configured status code.
         """
+        self.payloads.append(dict(json))
         self.texts.append(str(json["text"]))
         return httpx.Response(self.status_code, json={"ok": self.status_code < 300})
 
@@ -2968,6 +2971,62 @@ class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("<pre>", message)
             self.assertEqual(len(pm.orders), 1)
             self.assertEqual(len(hl.orders), 1)
+            self.assertTrue(all(p.get("parse_mode") == "HTML" for p in api.payloads))
+
+    async def test_plain_callable_handler_sends_no_parse_mode(self) -> None:
+        """Keep the sample main's plain-callable registry valid and unmarked."""
+        from src.sinks.telegram.service import TelegramService
+
+        api = _FakeTelegramApi()
+        bus = EventBus()
+        with patch.object(httpx.AsyncClient, "post", api.post):
+            telegram = TelegramService(bus, {IntMessage: lambda event: f"int: {event.value}"})
+            bus.publish(IntMessage(7))
+            await telegram.drain()
+            await telegram.shutdown()
+
+        self.assertEqual(api.payloads, [{"chat_id": "0", "text": "int: 7"}])
+
+    async def test_wired_signal_alert_is_html_marked(self) -> None:
+        """Prove the production signal formatter goes out as an HTML table."""
+        api = _FakeTelegramApi()
+        bus = EventBus()
+        resolved = _resolve_text(_config_text().replace('target = "2.0"', 'target = "1.0"'))
+        telegram = entry._telegram(bus, resolved)
+        assert telegram is not None
+        with patch.object(httpx.AsyncClient, "post", api.post):
+            bus.publish(_signal())
+            await telegram.drain()
+            await telegram.shutdown()
+
+        self.assertEqual(len(api.payloads), 1)
+        self.assertEqual(api.payloads[0].get("parse_mode"), "HTML")
+        self.assertIn("<pre>", str(api.payloads[0]["text"]))
+
+    async def test_marked_formatter_sets_html_parse_mode(self) -> None:
+        """Send an HTML-marked formatter's text with ``parse_mode`` set."""
+        from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
+
+        api = _FakeTelegramApi()
+        bus = EventBus()
+        with patch.object(httpx.AsyncClient, "post", api.post):
+            telegram = TelegramService(
+                bus,
+                {
+                    IntMessage: MessageFormatter(
+                        formatter=lambda event: f"<pre>{event.value}</pre>",
+                        parse_mode=HTML_PARSE_MODE,
+                    )
+                },
+            )
+            bus.publish(IntMessage(3))
+            await telegram.drain()
+            await telegram.shutdown()
+
+        self.assertEqual(
+            api.payloads,
+            [{"chat_id": "0", "text": "<pre>3</pre>", "parse_mode": "HTML"}],
+        )
 
 
 class ArbExecPlannerTests(unittest.TestCase):
@@ -3755,6 +3814,7 @@ class ArbExecSelfTestTests(unittest.TestCase):
 
             self.assertEqual(len(api.texts), 2)
             signal_text, report_text = api.texts
+            self.assertTrue(all(p.get("parse_mode") == "HTML" for p in api.payloads))
             for text in api.texts:
                 self.assertTrue(text.startswith(_TEST_BANNER))
             self.assertIn(_SIGNAL_FRAGMENT, signal_text)
