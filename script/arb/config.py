@@ -10,6 +10,7 @@ error. Validation runs before any wiring: malformed values raise
 warn and dedupe (first wins), and limit breaches warn and continue.
 """
 
+from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Final, Literal
@@ -134,6 +135,24 @@ class ResolvedArb(msgspec.Struct, frozen=True):
     polymarket_assets: tuple[str, ...]
     hyperliquid_coins: tuple[str, ...]
     pairs: tuple[ResolvedPair, ...]
+
+
+def leg_name_map(pairs: Sequence[ResolvedPair]) -> dict[tuple[str, str], str]:
+    """Collect the display names carried by resolved pair legs.
+
+    Args:
+        pairs: Resolved pairs whose legs may carry an optional config name.
+
+    Returns:
+        A lookup keyed by venue and resolved asset id; legs without a name are
+        absent, so callers fall back to their own asset preview.
+    """
+    return {
+        (leg.venue, leg.asset_id): leg.name
+        for pair in pairs
+        for leg in pair.legs
+        if leg.name is not None
+    }
 
 
 def load_config(path: Path) -> ArbConfig:

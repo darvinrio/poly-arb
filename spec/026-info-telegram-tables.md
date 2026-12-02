@@ -145,6 +145,19 @@ Filled in as tasks land.
   no new failures. All 17 checked-in `script/arb_exec/*.toml` files pass
   `uv run python -m script.arb_exec <config>.toml --validate` offline. Scoped ruff
   format/check, `uv run ty check` and `git diff --check` pass.
-- Task 2: pending
+- Task 2: done. `uv run python -m unittest tests.test_arb_config` — 37 tests OK;
+  `uv run python -m unittest tests.test_arb_exec` — 148 tests, 8 failures/79
+  errors, an identical failure-name set to baseline `4abdf3b` (the two new
+  table tests pass). The signal table contains `HOME WIN YES`, `DRAW NO`,
+  `0.4700`, `20.00`, `9.40`, `19.40`, `142ms`, `61ms`, `TOTAL` and `<pre>`;
+  long names are HTML-escaped and truncated, and skipped reports render `-`
+  in unknown columns. Report/exposure alerts keep their attempt status and
+  error on the header; leg oid/fill detail stays in logs and parquet, not in
+  extra per-leg lines. `uv run python -m script.arb_exec
+  script/arb_exec/pol_v_swe.toml --validate` is clean and
+  `import script.arb.__main__` succeeds (the checked-in `script/arb/*.toml`
+  detector configs still fail `--dry-run` on their older `polymarket.markets`
+  field, unrelated to this task). Scoped ruff format/check, `uv run ty check`
+  and `git diff --check` pass.
 - Task 3: pending
 - Task 4: pending

@@ -62,7 +62,7 @@ from typing import Final
 from eth_account.signers.local import LocalAccount
 from loguru import logger
 
-from script.arb.config import ResolvedPair
+from script.arb.config import ResolvedPair, leg_name_map
 from script.arb_exec.config import ConfigError, ResolvedArbExec, load_config, resolve
 from script.prototypes.hyperliquid_exec.config import PRIVATE_KEY_ENV as HL_KEY_ENV
 from script.prototypes.hyperliquid_exec.config import load_account as load_hl_account
@@ -81,6 +81,7 @@ from src.sinks.parquet.service import (
     ModelSpec,
     ParquetSink,
 )
+from src.sinks.telegram.format import LegRow, escape_text, render_leg_table, venue_label
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
 from src.strategies.arb_exec.lifecycle import LegLifecycleEvent, PairLifecycleEvent
@@ -116,6 +117,9 @@ Mirrors the telegram sink's own alias, which cannot be imported here: the sink's
 credentials module raises at import, and the deferred import below is what keeps
 an unconfigured environment from breaking ``--validate``.
 """
+
+type LegNames = Mapping[tuple[str, str], str]
+"""Display names captured from the resolved config, keyed by leg instrument."""
 
 USAGE: Final[str] = (
     "uv run python -m script.arb_exec <config.toml>"
@@ -307,83 +311,218 @@ def _text(value: Decimal | None) -> str:
     return _NO_VALUE if value is None else str(value)
 
 
-def format_signal(event: ArbSignal) -> str:
-    """Format an ``ArbSignal`` for Telegram: a pair summary plus one line per leg.
+def _leg_name(venue: Venue, asset_id: str, names: LegNames) -> str:
+    """Resolve one leg's display name, falling back to a short id preview.
+
+    Args:
+        venue: Leg venue.
+        asset_id: Venue-native instrument id.
+        names: Names captured from the resolved config.
+
+    Returns:
+        The configured outcome name, or the asset preview.
+    """
+    return names.get((venue, asset_id), _preview_id(asset_id))
+
+
+def _sum_values(values: Sequence[Decimal | None]) -> Decimal | None:
+    """Sum the known values of an optional decimal sequence.
+
+    Args:
+        values: Per-leg quantities, some of which may be unknown.
+
+    Returns:
+        Their sum, or None when every value is unknown.
+    """
+    known = [value for value in values if value is not None]
+    return sum(known, Decimal(0)) if known else None
+
+
+def _leg_names(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None) -> LegNames:
+    """Collect display names for the pairs a run actually uses.
+
+    Args:
+        resolved: Validated arb-execution config.
+        pairs: Selected pairs, or None for every configured pair.
+
+    Returns:
+        Names of the selected legs only.
+    """
+    return leg_name_map(resolved.pairs if pairs is None else pairs)
+
+
+def make_signal_formatter(
+    resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None = None
+) -> EventFormatter:
+    """Build an ``ArbSignal`` formatter with frozen leg names.
+
+    Args:
+        resolved: Validated config carrying optional leg names.
+        pairs: Selected pairs, or None for every configured pair.
+
+    Returns:
+        A callable rendering one signal as an HTML table message.
+    """
+    names = _leg_names(resolved, pairs)
+
+    def render(event: ArbSignal) -> str:
+        return format_signal(event, names)
+
+    return render
+
+
+def make_report_formatter(
+    resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None = None
+) -> EventFormatter:
+    """Build an ``ExecutionReport`` formatter with frozen leg names.
+
+    Args:
+        resolved: Validated config carrying optional leg names.
+        pairs: Selected pairs, or None for every configured pair.
+
+    Returns:
+        A callable rendering one report as an HTML table message.
+    """
+    names = _leg_names(resolved, pairs)
+
+    def render(event: ExecutionReport) -> str:
+        return format_report(event, names)
+
+    return render
+
+
+def make_exposure_formatter(
+    resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None = None
+) -> EventFormatter:
+    """Build an ``ExposureReport`` formatter with frozen leg names.
+
+    Args:
+        resolved: Validated config carrying optional leg names.
+        pairs: Selected pairs, or None for every configured pair.
+
+    Returns:
+        A callable rendering one exposure report as an HTML table message.
+    """
+    names = _leg_names(resolved, pairs)
+
+    def render(event: ExposureReport) -> str:
+        return format_exposure(event, names)
+
+    return render
+
+
+def format_signal(event: ArbSignal, names: LegNames | None = None) -> str:
+    """Format an ``ArbSignal`` as a header plus one leg row per instrument.
 
     Args:
         event: The fired arb signal to render.
+        names: Optional display names; missing legs fall back to id previews.
 
     Returns:
-        The message text: pair id, condition, cost, target, edge and size on
-        the header, then each leg's venue, asset preview, ask, weight and size.
+        The escaped pair summary followed by a fixed-width ``<pre>`` table.
+        Signal shares are ``size × weight``, book latency is the delay from the
+        leg's book arrival to detection, and TOTAL uses the slowest book.
     """
-    header = (
-        f"ARB {event.condition} pair {event.pair_id} fired: cost={event.cost} "
-        f"target={event.target} edge={event.edge} size={event.size}"
-    )
-    legs = [
-        f"  {leg.venue} {_preview_id(leg.asset_id)}: ask={leg.price} x{leg.weight} size={leg.size}"
+    known = {} if names is None else names
+    rows = [
+        LegRow(
+            name=_leg_name(leg.venue, leg.asset_id, known),
+            venue=venue_label(leg.venue),
+            price=leg.price,
+            shares=event.size * leg.weight,
+            usd=event.size * leg.weight * leg.price,
+            book_latency_ms=event.detected_ts_ms - leg.received_ts_ms,
+        )
         for leg in event.legs
     ]
-    return "\n".join([header, *legs])
+    latencies = [row.book_latency_ms for row in rows if row.book_latency_ms is not None]
+    header = (
+        f"ARB #{event.pair_id} {event.condition} | cost {event.cost:.4f} "
+        f"< target {event.target:.4f} - edge {event.edge:.4f}"
+    )
+    table = render_leg_table(
+        rows,
+        total_shares=event.size,
+        total_usd=event.cost * event.size,
+        total_latency_ms=max(latencies) if latencies else None,
+    )
+    return f"{escape_text(header)}\n{table}"
 
 
-def format_report(event: ExecutionReport) -> str:
-    """Format an ``ExecutionReport`` for Telegram: the attempt plus one line per leg.
+def format_report(event: ExecutionReport, names: LegNames | None = None) -> str:
+    """Format an ``ExecutionReport`` as a header plus one leg row per instrument.
 
     Args:
         event: The execution report to render.
+        names: Optional display names; missing legs fall back to id previews.
 
     Returns:
-        The message text: pair id, status, size, notionals and the attempt
-        error on the header, then each leg's venue, asset preview, status,
-        price, request, fill numbers, normalized order id, client order id and
-        own error.
+        The escaped attempt summary followed by a fixed-width ``<pre>`` table.
+        Unknown request quantities and notionals render as dashes; execution
+        legs carry no book stamps, so their latency column is always empty.
     """
+    known = {} if names is None else names
     header = (
         f"EXEC pair {event.pair_id} {event.status}: size={_text(event.requested_size)} "
         f"cheapest={_text(event.cheapest_leg_notional)} total={_text(event.total_notional)}"
     )
     if event.error is not None:
         header = f"{header} error={event.error}"
-    legs = []
-    for leg in event.legs:
-        oid = leg.oid_text or _NO_VALUE
-        cloid = leg.client_order_id or _NO_VALUE
-        line = (
-            f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.status} price={_text(leg.price)} "
-            f"size={_text(leg.requested_size)} notional={_text(leg.requested_notional)} "
-            f"filled={_text(leg.filled_size)}@{_text(leg.avg_price)} oid={oid} cloid={cloid}"
+    rows = [
+        LegRow(
+            name=_leg_name(leg.venue, leg.asset_id, known),
+            venue=venue_label(leg.venue),
+            price=leg.price,
+            shares=leg.requested_size,
+            usd=leg.requested_notional,
+            book_latency_ms=None,
         )
-        legs.append(line if leg.error is None else f"{line} error={leg.error}")
-    return "\n".join([header, *legs])
+        for leg in event.legs
+    ]
+    table = render_leg_table(
+        rows,
+        total_shares=event.requested_size,
+        total_usd=event.total_notional,
+    )
+    return f"{escape_text(header)}\n{table}"
 
 
-def format_exposure(event: ExposureReport) -> str:
-    """Format an ``ExposureReport`` for Telegram: the action plus any exit legs.
+def format_exposure(event: ExposureReport, names: LegNames | None = None) -> str:
+    """Format an ``ExposureReport`` as a header plus one exit-leg row.
 
     Args:
         event: The exposure report to render.
+        names: Optional display names; missing legs fall back to id previews.
 
     Returns:
-        The message text: pair id, action, status, exposure before/after and the
-        repair error on the header, then each exit leg's venue, asset preview,
-        direction, status, fill numbers, order id and client order id.
+        The escaped repair summary followed by a fixed-width ``<pre>`` table.
+        Totals sum the legs' request fields, since exposure reports carry no
+        pair-level quantity.
     """
+    known = {} if names is None else names
     header = (
         f"EXPOSURE pair {event.pair_id} {event.action}/{event.status}:"
-        f" before={event.exposure_before} after={event.exposure_after}"
+        f" before={event.exposure_before:.2f} after={event.exposure_after:.2f}"
     )
     if event.error is not None:
-        header = f"{header}\n  {event.error}"
-    legs = [
-        f"  {leg.venue} {_preview_id(leg.asset_id)}: {leg.direction} {leg.status}"
-        f" price={_text(leg.price)} size={_text(leg.requested_size)}"
-        f" filled={_text(leg.filled_size)}@{_text(leg.avg_price)}"
-        f" oid={leg.oid_text or _NO_VALUE} cloid={leg.client_order_id or _NO_VALUE}"
+        header = f"{header} error={event.error}"
+    rows = [
+        LegRow(
+            name=_leg_name(leg.venue, leg.asset_id, known),
+            venue=venue_label(leg.venue),
+            price=leg.price,
+            shares=leg.requested_size,
+            usd=leg.requested_notional,
+            book_latency_ms=None,
+        )
         for leg in event.legs
     ]
-    return "\n".join([header, *legs])
+    table = render_leg_table(
+        rows,
+        total_shares=_sum_values([leg.requested_size for leg in event.legs]),
+        total_usd=_sum_values([leg.requested_notional for leg in event.legs]),
+    )
+    return f"{escape_text(header)}\n{table}"
 
 
 def _test_formatter(fragment: str, formatter: EventFormatter) -> EventFormatter:
@@ -513,15 +652,24 @@ def _telegram_delivery_probe() -> str:
         raise ArmError(str(exc)) from None
 
 
-def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
+def _telegram(
+    bus: EventBus,
+    resolved: ResolvedArbExec,
+    pairs: Sequence[ResolvedPair] | None = None,
+    *,
+    test: bool = False,
+) -> Service | None:
     """Wire the telegram sink for signals and reports, or None when unconfigured.
 
     The import is deferred behind :func:`_telegram_available`, so an
     unconfigured environment disables the sink with a warning instead of failing
-    every command, ``--validate`` included.
+    every command, ``--validate`` included. Formatters are built for the
+    selected pairs so their leg names come from config, never from a lookup.
 
     Args:
         bus: Event bus to subscribe on.
+        resolved: Validated config supplying the leg names.
+        pairs: Selected pairs, or None for every configured pair.
         test: Register the self-test formatters, which label each message as a
             synthetic test message, instead of the production ones.
 
@@ -532,17 +680,19 @@ def _telegram(bus: EventBus, *, test: bool = False) -> Service | None:
         return None
     from src.sinks.telegram.service import TelegramService
 
+    signal_formatter = make_signal_formatter(resolved, pairs)
+    report_formatter = make_report_formatter(resolved, pairs)
     handlers: dict[type[object], EventFormatter]
     if test:
         handlers = {
-            ArbSignal: _test_formatter(_SIGNAL_FRAGMENT, format_signal),
-            ExecutionReport: _test_formatter(_REPORT_FRAGMENT, format_report),
+            ArbSignal: _test_formatter(_SIGNAL_FRAGMENT, signal_formatter),
+            ExecutionReport: _test_formatter(_REPORT_FRAGMENT, report_formatter),
         }
     else:
         handlers = {
-            ArbSignal: format_signal,
-            ExecutionReport: format_report,
-            ExposureReport: format_exposure,
+            ArbSignal: signal_formatter,
+            ExecutionReport: report_formatter,
+            ExposureReport: make_exposure_formatter(resolved, pairs),
         }
     return TelegramService(bus, handlers)
 
@@ -980,14 +1130,14 @@ def _self_test(
             test message was not confirmed.
     """
     bus = EventBus()
-    telegram = _telegram(bus, test=True)
+    eligible = resolved.pairs if pairs is None else pairs
+    telegram = _telegram(bus, resolved, eligible, test=True)
     if telegram is None:
         logger.error(
             "--test-alert needs a working telegram sink: set TELEGRAM_API_TOKEN and"
             " TELEGRAM_CHAT_ID, then rerun; no message was sent and no row was written"
         )
         raise SystemExit(1)
-    eligible = resolved.pairs if pairs is None else pairs
     signal = _synthetic_signal(eligible[0])
     services: list[Service] = [
         ParquetSink(
@@ -1066,7 +1216,7 @@ def _wire(
         bucket_s=bucket_s,
         flush_interval_s=flush_interval_s,
     )
-    telegram = _telegram(bus)
+    telegram = _telegram(bus, resolved, pairs)
     services: list[Service] = [sink]
     if telegram is not None:
         services.append(telegram)
