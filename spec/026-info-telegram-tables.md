@@ -170,4 +170,17 @@ Filled in as tasks land.
   so the direct tests are the offline gate. `uv run python -m unittest
   tests.test_arb_config` — 37 tests OK. Scoped ruff format/check, `uv run ty
   check` and `git diff --check` pass.
-- Task 4: pending
+- Task 4: done. `uv run python -m unittest tests.test_arb_exec tests.test_arb_config` —
+  151 tests, 8 failures/79 errors, the same known-stale failure set recorded in
+  tasks 2 and 3 (`pair 3 target must be exactly 1` economics fixtures and the
+  `leg_lifecycle_event`/`pair_lifecycle_event` parquet-registry fixture); none
+  of the new table/name/parse-mode tests fail. The offline config check
+  `uv run python -m script.arb_exec script/arb_exec/pol_v_swe.toml --validate`
+  reports `validation ok: config valid, no connections made`, and
+  `uv run python -c 'import script.arb.__main__; print("detector import ok")'`
+  prints `detector import ok`. The repo-wide checklist passed:
+  `uv run ruff format .` (143 files unchanged), `uv run ruff check . --fix`,
+  `uv run ruff check .`, `uv run ty check` and `git diff --check` all clean.
+  Human-only live check still pending: `uv run python -m script.arb_exec
+  <config>.toml --test-alert` must show aligned `<pre>` tables in a real chat;
+  it is deliberately not part of the offline gate.
