@@ -77,10 +77,9 @@ This host is not a standard dev container; these gaps recur every session.
 
 ### Strict docstrings
 
-- Every public module, class, and function/method requires a docstring
-  (enforced by ruff's `D` rules).
-- Docstrings follow the Google convention as configured in `pyproject.toml`.
-- Keep docstrings accurate when changing behavior; update them in the same edit.
+- One line only: what it does. No `Args:`/`Returns:` — types live in annotations.
+- No history, no why. Rationale goes in `spec/` or `adr/`, never in code.
+- Ruff `D` rules enforce presence; keep them passing.
 
 ### Frames Schema
  

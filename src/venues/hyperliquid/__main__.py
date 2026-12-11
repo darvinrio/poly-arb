@@ -27,14 +27,7 @@ USAGE = (
 
 
 def main(argv: list[str]) -> None:
-    """Stream the HIP-4 outcome feed, maintain books, publish them to the bus and record to parquet.
-
-    Args:
-        argv: Outcome encodings to subscribe to plus optional flags (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: If no encodings are given or an encoding is invalid.
-    """
+    """Stream the HIP-4 outcome feed, maintain books, and record to parquet."""
     setup_logging("hyperliquid")
     parser = argparse.ArgumentParser(usage=USAGE)
     parser.add_argument("coins", nargs="+", help="Outcome encodings to subscribe to")

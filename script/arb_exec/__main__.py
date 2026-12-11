@@ -1,50 +1,4 @@
-"""Entry point: dual-venue observation and mainnet execution for the arbitrage demo.
-
-Loads the arb-execution TOML (a strict superset of the detector config: venue
-subscriptions, ``[arb]`` detector defaults, ``[[pairs]]``, plus the
-``[execution]`` notional target and signal-age limit and one fixed Polymarket
-``tick_size``/``neg_risk`` entry per configured asset) and validates it
-fail-fast. ``--validate`` logs every resolved input and exits without connecting.
-
-Otherwise the command runs the observation pipeline: both configured venue feeds
-and book services, the shared ``ArbDetectService``, the new
-``ArbExecutionService`` (one planned or skipped report per fired signal: the
-equal-quantity planner sizes a fired signal and its preflight gates refuse a
-stale, weighted or thin one, but no order is built and no venue client is
-constructed), the parquet sink over all stamped venue events plus ``Book``,
-``ArbSignal`` and ``ExecutionReport``, and the telegram sink for signals and
-reports. Telegram is disabled with a warning when its credentials are
-unconfigured. ``--dry-run`` requests that observation pipeline explicitly; it is
-also the default.
-
-``--test-alert`` (dry-run only) is the no-connection self-test: it composes just
-the two sinks plus the execution service, publishes one synthetic ``ArbSignal``
-built from the operator's first configured pair, lets the execution service plan
-it into its ``ExecutionReport``, and requires both test messages to be confirmed
-by the real telegram sink before the sinks are flushed and the process exits. It
-opens no venue websocket, no execution endpoint and no private key.
-
-``--arm`` is the one live mainnet gate. It runs the same pipeline with one real
-execution client per venue the eligible pairs trade — the keys, the Deposit
-Wallet and the optional L2 credentials come from the existing environment
-pattern — and the execution service then submits each planned leg as a buy
-IOC/FAK order instead of only planning it. At the start of the run it seeds its
-balance ledger from every armed venue's own account-level USDC answer and
-refuses the run — before any order can exist — when a venue's balance cannot
-be read, because a venue the run cannot read is a venue it cannot budget.
-Everything else that can be checked
-offline is checked before the loop starts and the process exits non-zero
-without arming anything: an unknown ``--pair`` id, an unconfigured telegram sink
-(required here, optional in observation), a missing or malformed private key or
-Deposit Wallet, a partially configured L2 credential triple, and an incomplete
-or unsupported fixed Polymarket metadata map, which is preloaded into the client
-so no order depends on a cold-start ``GET /book`` read. The account/wallet type
-is classified and logged, with a warning when the wallet is the signing EOA
-itself, because a Deposit Wallet account rejects such an order. ``--pair ID``
-narrows the run to one configured pair, for the first live demo. Secrets, keys
-and signed payloads are never logged: only derived addresses and the signature
-type are.
-"""
+"""Entry point: dual-venue observation and mainnet execution for the arbitrage demo."""
 
 import argparse
 import asyncio
@@ -199,33 +153,11 @@ PARQUET_MODELS: Final[tuple[ModelSpec, ...]] = (
 
 
 class ArmError(Exception):
-    """Raised when an armed run cannot start, so no order is ever built or sent.
-
-    Covers the whole pre-arm preflight: an unknown ``--pair`` id, an
-    unconfigured telegram sink, a missing or malformed secret, a partially
-    configured L2 credential triple, an incomplete or unsupported fixed
-    metadata map, and a venue whose USDC balance or held positions could not be
-    seeded.
-    """
+    """Raised when an armed run cannot start, so no order is ever built or sent."""
 
 
 def _select_pairs(resolved: ResolvedArbExec, pair_id: int | None) -> tuple[ResolvedPair, ...]:
-    """Restrict the configured pairs to one id, or keep every configured pair.
-
-    The same selection feeds the detector and the execution service, so a
-    filtered run can never fire a pair the operator did not select — with or
-    without ``--arm``.
-
-    Args:
-        resolved: Validated arb-execution configuration.
-        pair_id: The single pair id the operator selected, or ``None`` for all.
-
-    Returns:
-        The eligible pairs, in config order.
-
-    Raises:
-        ArmError: If the selected id is not a configured pair.
-    """
+    """Restrict the configured pairs to one id, or keep every configured pair."""
     if pair_id is None:
         return resolved.pairs
     selected = tuple(pair for pair in resolved.pairs if pair.id == pair_id)
@@ -236,23 +168,12 @@ def _select_pairs(resolved: ResolvedArbExec, pair_id: int | None) -> tuple[Resol
 
 
 def _preview_id(asset: str) -> str:
-    """Shorten a long instrument id for a human-readable log line.
-
-    Args:
-        asset: Venue-native instrument id.
-
-    Returns:
-        The full id when short, otherwise a prefix and an ellipsis.
-    """
+    """Shorten a long instrument id for a human-readable log line."""
     return asset if len(asset) <= _ID_PREVIEW_CHARS else f"{asset[:_ID_PREVIEW_CHARS]}…"
 
 
 def _log_validation(resolved: ResolvedArbExec) -> None:
-    """Log every validated execution input and resolved pair.
-
-    Args:
-        resolved: Fully validated offline configuration.
-    """
+    """Log every validated execution input and resolved pair."""
     logger.info(
         "execution: leg_notional_target={} max_signal_age_ms={}",
         resolved.execution.leg_notional_target,
@@ -300,69 +221,30 @@ def _log_validation(resolved: ResolvedArbExec) -> None:
 
 
 def _text(value: Decimal | None) -> str:
-    """Render an optional report quantity for a Telegram line.
-
-    Args:
-        value: Quantity from a report, or None when it is not known yet.
-
-    Returns:
-        The decimal text, or a dash when the quantity is unknown.
-    """
+    """Render an optional report quantity for a Telegram line."""
     return _NO_VALUE if value is None else str(value)
 
 
 def _leg_name(venue: Venue, asset_id: str, names: LegNames) -> str:
-    """Resolve one leg's display name, falling back to a short id preview.
-
-    Args:
-        venue: Leg venue.
-        asset_id: Venue-native instrument id.
-        names: Names captured from the resolved config.
-
-    Returns:
-        The configured outcome name, or the asset preview.
-    """
+    """Resolve one leg's display name, falling back to a short id preview."""
     return names.get((venue, asset_id), _preview_id(asset_id))
 
 
 def _sum_values(values: Sequence[Decimal | None]) -> Decimal | None:
-    """Sum the known values of an optional decimal sequence.
-
-    Args:
-        values: Per-leg quantities, some of which may be unknown.
-
-    Returns:
-        Their sum, or None when every value is unknown.
-    """
+    """Sum the known values of an optional decimal sequence."""
     known = [value for value in values if value is not None]
     return sum(known, Decimal(0)) if known else None
 
 
 def _leg_names(resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None) -> LegNames:
-    """Collect display names for the pairs a run actually uses.
-
-    Args:
-        resolved: Validated arb-execution config.
-        pairs: Selected pairs, or None for every configured pair.
-
-    Returns:
-        Names of the selected legs only.
-    """
+    """Collect display names for the pairs a run actually uses."""
     return leg_name_map(resolved.pairs if pairs is None else pairs)
 
 
 def make_signal_formatter(
     resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None = None
 ) -> EventFormatter:
-    """Build an ``ArbSignal`` formatter with frozen leg names.
-
-    Args:
-        resolved: Validated config carrying optional leg names.
-        pairs: Selected pairs, or None for every configured pair.
-
-    Returns:
-        A callable rendering one signal as an HTML table message.
-    """
+    """Build an ``ArbSignal`` formatter with frozen leg names."""
     names = _leg_names(resolved, pairs)
 
     def render(event: ArbSignal) -> str:
@@ -374,15 +256,7 @@ def make_signal_formatter(
 def make_report_formatter(
     resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None = None
 ) -> EventFormatter:
-    """Build an ``ExecutionReport`` formatter with frozen leg names.
-
-    Args:
-        resolved: Validated config carrying optional leg names.
-        pairs: Selected pairs, or None for every configured pair.
-
-    Returns:
-        A callable rendering one report as an HTML table message.
-    """
+    """Build an ``ExecutionReport`` formatter with frozen leg names."""
     names = _leg_names(resolved, pairs)
 
     def render(event: ExecutionReport) -> str:
@@ -394,15 +268,7 @@ def make_report_formatter(
 def make_exposure_formatter(
     resolved: ResolvedArbExec, pairs: Sequence[ResolvedPair] | None = None
 ) -> EventFormatter:
-    """Build an ``ExposureReport`` formatter with frozen leg names.
-
-    Args:
-        resolved: Validated config carrying optional leg names.
-        pairs: Selected pairs, or None for every configured pair.
-
-    Returns:
-        A callable rendering one exposure report as an HTML table message.
-    """
+    """Build an ``ExposureReport`` formatter with frozen leg names."""
     names = _leg_names(resolved, pairs)
 
     def render(event: ExposureReport) -> str:
@@ -412,17 +278,7 @@ def make_exposure_formatter(
 
 
 def format_signal(event: ArbSignal, names: LegNames | None = None) -> str:
-    """Format an ``ArbSignal`` as a header plus one leg row per instrument.
-
-    Args:
-        event: The fired arb signal to render.
-        names: Optional display names; missing legs fall back to id previews.
-
-    Returns:
-        The escaped pair summary followed by a fixed-width ``<pre>`` table.
-        Signal shares are ``size × weight``, book latency is the delay from the
-        leg's book arrival to detection, and TOTAL uses the slowest book.
-    """
+    """Format an ``ArbSignal`` as a header plus one leg row per instrument."""
     known = {} if names is None else names
     rows = [
         LegRow(
@@ -450,17 +306,7 @@ def format_signal(event: ArbSignal, names: LegNames | None = None) -> str:
 
 
 def format_report(event: ExecutionReport, names: LegNames | None = None) -> str:
-    """Format an ``ExecutionReport`` as a header plus one leg row per instrument.
-
-    Args:
-        event: The execution report to render.
-        names: Optional display names; missing legs fall back to id previews.
-
-    Returns:
-        The escaped attempt summary followed by a fixed-width ``<pre>`` table.
-        Unknown request quantities and notionals render as dashes; execution
-        legs carry no book stamps, so their latency column is always empty.
-    """
+    """Format an ``ExecutionReport`` as a header plus one leg row per instrument."""
     known = {} if names is None else names
     header = (
         f"EXEC pair {event.pair_id} {event.status}: size={_text(event.requested_size)} "
@@ -488,17 +334,7 @@ def format_report(event: ExecutionReport, names: LegNames | None = None) -> str:
 
 
 def format_exposure(event: ExposureReport, names: LegNames | None = None) -> str:
-    """Format an ``ExposureReport`` as a header plus one exit-leg row.
-
-    Args:
-        event: The exposure report to render.
-        names: Optional display names; missing legs fall back to id previews.
-
-    Returns:
-        The escaped repair summary followed by a fixed-width ``<pre>`` table.
-        Totals sum the legs' request fields, since exposure reports carry no
-        pair-level quantity.
-    """
+    """Format an ``ExposureReport`` as a header plus one exit-leg row."""
     known = {} if names is None else names
     header = (
         f"EXPOSURE pair {event.pair_id} {event.action}/{event.status}:"
@@ -526,17 +362,7 @@ def format_exposure(event: ExposureReport, names: LegNames | None = None) -> str
 
 
 def _test_formatter(fragment: str, formatter: EventFormatter) -> EventFormatter:
-    """Wrap a production formatter so its message identifies itself as a test.
-
-    Args:
-        fragment: The message's own fragment, which also lets the delivery watch
-            confirm this message separately from the other self-test message.
-        formatter: The production formatter for the same event type.
-
-    Returns:
-        A formatter rendering the test banner, the fragment and the production
-        message text.
-    """
+    """Wrap a production formatter so its message identifies itself as a test."""
 
     def render(event: object) -> str:
         return f"{_TEST_BANNER}\n{fragment}\n{formatter(event)}"
@@ -545,34 +371,15 @@ def _test_formatter(fragment: str, formatter: EventFormatter) -> EventFormatter:
 
 
 class _DeliveryWatch:
-    """Collects the self-test messages that the telegram sink confirms.
-
-    The telegram sink is best-effort by design: it logs ``telegram sent: <text>``
-    for a confirmed delivery and drops anything else at warning, never raising.
-    The self-test reads that single line through its own loguru sink, formatted
-    as the bare ``{message}``, so the shared telegram service stays unchanged and
-    unconfigured runs still degrade to a warning. The callable never logs,
-    because loguru refuses nested logging from inside a sink; :meth:`wait` logs
-    each confirmation instead.
-    """
+    """Collects the self-test messages that the telegram sink confirms."""
 
     def __init__(self, fragments: Sequence[str]) -> None:
-        """Watch for one confirmation line per expected message fragment.
-
-        Args:
-            fragments: Distinct markers, one per test message, each present in
-                the rendered text of exactly one message.
-        """
+        """Watch for one confirmation line per expected message fragment."""
         self._fragments = tuple(fragments)
         self._confirmed: set[str] = set()
 
     def __call__(self, message: str) -> None:
-        """Record a confirmed test message whose text carries a watched fragment.
-
-        Args:
-            message: A formatted loguru line; only the telegram sink's
-                ``telegram sent: <text>`` confirmations of a test message count.
-        """
+        """Record a confirmed test message whose text carries a watched fragment."""
         if not message.startswith(_SENT_PREFIX):
             return
         text = message.removeprefix(_SENT_PREFIX)
@@ -582,19 +389,11 @@ class _DeliveryWatch:
 
     @property
     def missing(self) -> tuple[str, ...]:
-        """Return the fragments no confirmation line has carried yet.
-
-        Returns:
-            The unconfirmed fragments in configured order.
-        """
+        """Return the fragments no confirmation line has carried yet."""
         return tuple(f for f in self._fragments if f not in self._confirmed)
 
     async def wait(self) -> tuple[str, ...]:
-        """Wait until every fragment is confirmed, or the self-test times out.
-
-        Returns:
-            The still-missing fragments; empty when both messages landed.
-        """
+        """Wait until every fragment is confirmed, or the self-test times out."""
         deadline = time.monotonic() + _TEST_ALERT_TIMEOUT_S
         logged: set[str] = set()
         while True:
@@ -607,17 +406,7 @@ class _DeliveryWatch:
 
 
 def _telegram_available() -> bool:
-    """Report whether the telegram sink's credentials resolve, without wiring it.
-
-    The sink's credentials module raises ``RuntimeError`` at import when
-    ``TELEGRAM_API_TOKEN``/``TELEGRAM_CHAT_ID`` are unset, so availability is
-    exactly whether that import succeeds. An armed run checks it *before* it
-    builds any venue client: a run that cannot report an attempt must not place
-    one, and observation mode only warns.
-
-    Returns:
-        True when the sink's credentials are configured.
-    """
+    """Report whether the telegram sink's credentials resolve, without wiring it."""
     try:
         importlib.import_module("src.sinks.telegram.service")
     except RuntimeError as exc:
@@ -627,21 +416,7 @@ def _telegram_available() -> bool:
 
 
 def _telegram_delivery_probe() -> str:
-    """Require the configured Telegram sink to prove it can deliver a message.
-
-    Configured credentials are not delivery. The probe sends one nonce through
-    the same Bot API endpoint the sink uses and returns the ``message_id`` only
-    when the Bot API answers HTTP 2xx with ``{"ok": true}``. An armed run calls
-    this before it builds a venue client, so a revoked token or a wrong chat id
-    refuses the run instead of leaving it without an alert channel.
-
-    Returns:
-        The delivered probe's Bot API ``message_id``.
-
-    Raises:
-        ArmError: If the sink is unconfigured, the request fails or the Bot API
-            rejects the message.
-    """
+    """Require the configured Telegram sink to prove it can deliver a message."""
     if not _telegram_available():
         raise ArmError(_ARM_TELEGRAM_HINT)
     from src.sinks.telegram.service import probe_delivery
@@ -659,23 +434,7 @@ def _telegram(
     *,
     test: bool = False,
 ) -> Service | None:
-    """Wire the telegram sink for signals and reports, or None when unconfigured.
-
-    The import is deferred behind :func:`_telegram_available`, so an
-    unconfigured environment disables the sink with a warning instead of failing
-    every command, ``--validate`` included. Formatters are built for the
-    selected pairs so their leg names come from config, never from a lookup.
-
-    Args:
-        bus: Event bus to subscribe on.
-        resolved: Validated config supplying the leg names.
-        pairs: Selected pairs, or None for every configured pair.
-        test: Register the self-test formatters, which label each message as a
-            synthetic test message, instead of the production ones.
-
-    Returns:
-        The wired telegram service, or None when credentials are missing.
-    """
+    """Wire the telegram sink for signals and reports, or None when unconfigured."""
     if not _telegram_available():
         return None
     from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
@@ -702,19 +461,7 @@ def _telegram(
 
 
 def _acquire_instance_lock() -> int:
-    """Take the run-wide single-instance lock, refusing a second armed process.
-
-    Two processes sharing the same venue keys have independent balance and
-    exposure ledgers, so each can pass its own gate and double every order. The
-    lock is held for the process lifetime and released by the OS on exit.
-
-    Returns:
-        The open lock file descriptor.
-
-    Raises:
-        ArmError: If another process already holds the lock or it cannot be
-            created.
-    """
+    """Take the run-wide single-instance lock, refusing a second armed process."""
     path = DATA_DIR / "runtime" / "arb_exec.lock"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -734,18 +481,7 @@ def _acquire_instance_lock() -> int:
 
 
 def _load_account(load: Callable[[], LocalAccount], env: str) -> LocalAccount:
-    """Load one venue's signing account, naming its env var when it is unusable.
-
-    Args:
-        load: The venue's credential loader, which raises when unset.
-        env: Env var the loader reads, quoted in the error.
-
-    Returns:
-        The loaded signing account.
-
-    Raises:
-        ArmError: If the env var is unset, empty or not a usable private key.
-    """
+    """Load one venue's signing account, naming its env var when it is unusable."""
     try:
         return load()
     except (RuntimeError, ValueError) as exc:
@@ -755,33 +491,7 @@ def _load_account(load: Callable[[], LocalAccount], env: str) -> LocalAccount:
 def _arm_polymarket(
     resolved: ResolvedArbExec, *, allow_eoa_wallet: bool = False
 ) -> PolymarketExecutionClient:
-    """Build the live Polymarket client with the fixed metadata map preloaded.
-
-    The signing account, Deposit Wallet and the optional L2 credential triple
-    come from the existing environment pattern, and the configured per-asset
-    ``tick_size``/``neg_risk`` values are preloaded before the client is handed
-    to the execution service, so no order depends on a cold-start ``GET /book``
-    read. The account/wallet type is classified and logged; only the derived
-    addresses are logged, never the key, credentials or signed payload.
-
-    A plain EOA wallet is refused unless the operator passes
-    ``--allow-eoa-wallet``: the venue's Deposit Wallet path rejects those orders,
-    which would turn every armed pair into a one-sided Hyperliquid fill.
-
-    Args:
-        resolved: Validated config; supplies the asset set and one fixed
-            metadata entry per configured asset.
-        allow_eoa_wallet: Whether to permit a plain EOA signature type.
-
-    Returns:
-        A client whose per-asset metadata cache covers every configured asset.
-
-    Raises:
-        ArmError: If a secret or the wallet address is unusable, the L2
-            credentials are partially configured, the fixed metadata map is
-            incomplete, duplicated or on an unsupported tick, or the wallet is
-            a plain EOA without the explicit override.
-    """
+    """Build the live Polymarket client with the fixed metadata map preloaded."""
     account = _load_account(load_account, PM_KEY_ENV)
     try:
         wallet = load_wallet()
@@ -816,14 +526,7 @@ def _arm_polymarket(
 
 
 def _arm_hyperliquid() -> HyperliquidExecutionClient:
-    """Build the live Hyperliquid client from the operator's mainnet key.
-
-    Returns:
-        A client for the fixed mainnet exchange endpoint.
-
-    Raises:
-        ArmError: If the private key is unset, empty or not a usable key.
-    """
+    """Build the live Hyperliquid client from the operator's mainnet key."""
     account = _load_account(load_hl_account, HL_KEY_ENV)
     logger.info("armed hyperliquid client: eoa={}", account.address)
     return HyperliquidExecutionClient(account)
@@ -835,26 +538,7 @@ def _arm_clients(
     *,
     allow_eoa_wallet: bool = False,
 ) -> dict[Venue, ExecutionClient]:
-    """Build one live execution client per venue the eligible pairs trade.
-
-    A venue no selected pair trades is left unarmed, so a Polymarket-only run
-    never loads ``DOSAI_PK`` and a Hyperliquid-only run never loads the
-    Polymarket key or wallet. No client opens a transport here: both venue
-    clients build their HTTP client on first authenticated use, and the
-    execution service owns and closes whatever it is given.
-
-    Args:
-        resolved: Validated config; supplies the Polymarket asset metadata.
-        pairs: The eligible pairs, whose legs name the venues to arm.
-        allow_eoa_wallet: Whether to permit a plain EOA Polymarket signature.
-
-    Returns:
-        The armed venue clients, keyed by venue.
-
-    Raises:
-        ArmError: If any venue's credentials, account type or fixed metadata is
-            unusable.
-    """
+    """Build one live execution client per venue the eligible pairs trade."""
     venues = {leg.venue for pair in pairs for leg in pair.legs}
     clients: dict[Venue, ExecutionClient] = {}
     if "polymarket" in venues:
@@ -871,19 +555,7 @@ def _log_arm(
     pairs: Sequence[ResolvedPair],
     clients: Mapping[Venue, ExecutionClient],
 ) -> None:
-    """Log exactly what an armed run may trade, before the loop starts.
-
-    The operator approves one pair and its expected quantity from these lines:
-    the quantity is the notional target divided by the cheapest leg's live top
-    ask, rounded up onto the venue size grid, and the pair's own ``max_size``
-    refuses a larger order. Every quantity actually derived is logged again
-    with its report.
-
-    Args:
-        resolved: Validated config; supplies the notional target.
-        pairs: The eligible pairs this run may execute.
-        clients: The armed venue clients, keyed by venue.
-    """
+    """Log exactly what an armed run may trade, before the loop starts."""
     target = resolved.execution.leg_notional_target
     logger.warning(_ARM_BANNER)
     logger.info(
@@ -933,28 +605,7 @@ def _arm_run(
     *,
     allow_eoa_wallet: bool = False,
 ) -> None:
-    """Validate every live precondition, then run the mainnet loop with real clients.
-
-    Nothing is armed and no order is built until the single-instance lock, the
-    pair selection, a real Telegram delivery probe, both venues' secrets, the
-    account/wallet type and the fixed Polymarket metadata have all been
-    accepted; the first failure exits 1 with the reason. The execution service
-    then seeds its own ledger from those clients at the start of the run and
-    refuses the run, with the same exit, when a venue's balance cannot be read
-    or a configured instrument is not flat.
-
-    Args:
-        resolved: Validated arb-execution configuration.
-        pairs: The eligible pairs, already filtered by ``--pair``.
-        flush_rows: Sink-wide buffered-row budget before a flush-all.
-        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
-        flush_interval_s: Closed-bucket sweep cadence in seconds.
-        allow_eoa_wallet: Whether to permit a plain EOA Polymarket signature.
-
-    Raises:
-        SystemExit: Exit 1 when any pre-arm precondition fails; exit 0 on a
-            clean stop.
-    """
+    """Validate every live precondition, then run the mainnet loop with real clients."""
     lock_fd: int | None = None
     try:
         lock_fd = _acquire_instance_lock()
@@ -986,20 +637,7 @@ def _arm_run(
 
 
 def _synthetic_signal(pair: ResolvedPair) -> ArbSignal:
-    """Build one synthetic fired signal from a configured pair.
-
-    The self-test must reach the sinks and telegram without a venue connection,
-    so the signal is fabricated from the operator's own first pair: real venue,
-    instrument ids, weights, target and edge, with synthetic top-of-book prices
-    and sizes. The execution service turns it into the planned report that the
-    second test message carries, so both messages come from the real services.
-
-    Args:
-        pair: The first configured pair; each of its legs becomes a signal leg.
-
-    Returns:
-        An ``ArbSignal`` stamped with the current time and the synthetic prices.
-    """
+    """Build one synthetic fired signal from a configured pair."""
     now_ms = time.time_ns() // 1_000_000
     prices = cycle(_SYNTHETIC_ASKS)
     legs = [
@@ -1033,20 +671,7 @@ async def _pump_self_test(
     signal: ArbSignal,
     watch: _DeliveryWatch,
 ) -> tuple[str, ...]:
-    """Run the self-test services, publish one signal, wait for both confirmations, flush.
-
-    Mirrors :func:`src.core.service.run_all`'s cancel-then-shutdown cleanup, so
-    the parquet sink's final flush runs after every producer has stopped.
-
-    Args:
-        bus: The self-test bus carrying the synthetic signal and its report.
-        services: Sinks and the execution service, started in this order.
-        signal: The synthetic fired signal to publish.
-        watch: Delivery watch whose confirmations end the wait.
-
-    Returns:
-        The fragments of the test messages the telegram sink did not confirm.
-    """
+    """Run the self-test services, publish one signal, wait for both confirmations, flush."""
     tasks = [
         asyncio.create_task(service.run(), name=type(service).__name__) for service in services
     ]
@@ -1074,24 +699,7 @@ def _execution_service(
     pairs: Sequence[ResolvedPair] | None = None,
     clients: Mapping[Venue, ExecutionClient] | None = None,
 ) -> ArbExecutionService:
-    """Compose the execution service with the planner's validated inputs.
-
-    Args:
-        bus: Event bus the service subscribes to and publishes on.
-        resolved: Validated arb-execution config; supplies the notional target,
-            signal-age limit, balance-refresh interval and the fixed Polymarket
-            metadata that gives a Polymarket leg its size grid.
-        pairs: The pairs this run may execute, in config order; ``None`` uses
-            every configured pair. The same selection is given to the detector,
-            so a ``--pair``-filtered run can never fire an unselected pair.
-        clients: Armed venue clients, or ``None`` for observation mode, where a
-            fired signal is only planned and no order is built. The service owns
-            and closes whatever it is given, seeding its ledger from them when
-            the run starts.
-
-    Returns:
-        The execution service, reading no secret beyond what the caller loaded.
-    """
+    """Compose the execution service with the planner's validated inputs."""
     return ArbExecutionService(
         bus,
         resolved.pairs if pairs is None else pairs,
@@ -1113,26 +721,7 @@ def _self_test(
     flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
     pairs: Sequence[ResolvedPair] | None = None,
 ) -> None:
-    """Publish one synthetic signal and its planned report, confirm both, then exit.
-
-    Only the two sinks and the execution service are composed: no venue feed, no
-    venue execution client and no private key is touched, so the self-test cannot
-    reach an exchange even if a config were armed.
-
-    Args:
-        resolved: Validated config; supplies the execution limits and metadata.
-        flush_rows: Sink-wide buffered-row budget before a flush-all.
-        out_dir: Root directory for the two recorded parquet partitions.
-        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
-        flush_interval_s: Closed-bucket sweep cadence in seconds.
-        pairs: The eligible pairs; the first one supplies the synthetic legs, so
-            a ``--pair``-filtered self-test exercises that pair. ``None`` uses the
-            first configured pair.
-
-    Raises:
-        SystemExit: Exit 1 when the telegram sink is unconfigured or when either
-            test message was not confirmed.
-    """
+    """Publish one synthetic signal and its planned report, confirm both, then exit."""
     bus = EventBus()
     eligible = resolved.pairs if pairs is None else pairs
     telegram = _telegram(bus, resolved, eligible, test=True)
@@ -1186,31 +775,7 @@ def _wire(
     pairs: Sequence[ResolvedPair] | None = None,
     clients: Mapping[Venue, ExecutionClient] | None = None,
 ) -> list[Service]:
-    """Compose the pipeline: one bus, the sinks, the strategies and the venues.
-
-    A venue section that is absent contributes no services, so a Polymarket-only
-    config opens no Hyperliquid connection. Without ``clients`` — observation
-    mode, the default — no venue execution client exists, so the run touches no
-    private key, no credential and no order endpoint. With them, the execution
-    service owns the armed clients, seeds its gate ledger from them when the
-    run starts and closes them during shutdown.
-
-    Args:
-        resolved: Validated arb-execution inputs; each venue section present
-            becomes a feed/book service pair, and every pair leg references one
-            of them.
-        flush_rows: Sink-wide buffered-row budget before a flush-all.
-        out_dir: Root directory for recorded parquet partitions.
-        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
-        flush_interval_s: Closed-bucket sweep cadence in seconds.
-        pairs: The pairs the detector and the execution service may act on;
-            ``None`` uses every configured pair.
-        clients: Armed venue clients for the execution service, or ``None`` for
-            observation mode.
-
-    Returns:
-        The services in start order; ``run_all`` shuts them down in reverse.
-    """
+    """Compose the pipeline: one bus, the sinks, the strategies and the venues."""
     bus = EventBus()
     sink = ParquetSink(
         bus,
@@ -1236,21 +801,7 @@ def _wire(
 
 
 def main(argv: Sequence[str]) -> None:
-    """Load and validate the config, then validate, self-test, arm or observe.
-
-    ``--validate`` wins over every other mode: validation is always the first
-    step, and the config-only mode exits straight after it. ``--pair`` filters
-    the pairs the detector and the execution service act on in any running mode,
-    so the first live demo can be restricted to one pair.
-
-    Args:
-        argv: Config path plus optional flags (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: Exit 2 on misused flags, exit 1 on a malformed config, an
-            unknown ``--pair`` id, a refused ``--arm`` preflight or a failed
-            self-test.
-    """
+    """Load and validate the config, then validate, self-test, arm or observe."""
     setup_logging("arb_exec")
     parser = argparse.ArgumentParser(usage=USAGE)
     parser.add_argument("config", type=Path, help="Path to the arb-execution TOML config")

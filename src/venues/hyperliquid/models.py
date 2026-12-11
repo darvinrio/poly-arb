@@ -6,31 +6,21 @@ from msgspec import Struct
 
 
 class L2SubscribeRequest(Struct):
-    """Subscription request for the HIP-4 l2 channel (snapshot + deltas).
-
-    ``c`` is the outcome coin in encoded form, e.g. ``#19251``.
-    """
+    """Subscription request for the HIP-4 l2 channel (snapshot + deltas)."""
 
     c: str
     type: str = "l2"
 
 
 class L2BookSubscribeRequest(Struct):
-    """Subscription request for the HIP-4 l2Book channel (periodic full snapshots).
-
-    ``coin`` is the outcome coin in encoded form, e.g. ``#19251``.
-    """
+    """Subscription request for the HIP-4 l2Book channel (periodic full snapshots)."""
 
     coin: str
     type: str = "l2Book"
 
 
 class SubscribeMessage(Struct):
-    """Top-level subscribe message wrapping a subscription request.
-
-    Hyperliquid requires subscriptions to be wrapped in a method envelope,
-    unlike Polymarket's bare payload form.
-    """
+    """Top-level subscribe message wrapping a subscription request."""
 
     subscription: L2SubscribeRequest | L2BookSubscribeRequest
     method: str = "subscribe"
@@ -51,11 +41,7 @@ class WsLevel(Struct, frozen=True):
 
 
 class WsBook(Struct):
-    """Full order book snapshot payload (l2 ``data.s`` and l2Book ``data``).
-
-    ``levels`` is the two-element array ``[bids, asks]``, each side sorted
-    best-first by the exchange.
-    """
+    """Full order book snapshot payload (l2 ``data.s`` and l2Book ``data``)."""
 
     coin: str
     time: int
@@ -63,22 +49,14 @@ class WsBook(Struct):
 
 
 class DeltaLevel(Struct, frozen=True):
-    """A single upsert operation in an l2 delta payload.
-
-    ``s`` is the new aggregate size; zero removes the level.
-    """
+    """A single upsert operation in an l2 delta payload."""
 
     p: Decimal
     s: Decimal
 
 
 class L2Delta(Struct):
-    """Incremental book update payload (l2 ``data.u``).
-
-    ``l`` is the two-element array of upserts ``[bids, asks]``, each ``{p, s}``.
-    ``r`` is the two-element array of removal indices ``[bids, asks]``, positions
-    in the pre-update sorted side (bids desc / asks asc, 0-based).
-    """
+    """Incremental book update payload (l2 ``data.u``)."""
 
     c: str
     t: int
@@ -87,13 +65,7 @@ class L2Delta(Struct):
 
 
 class L2Data(Struct):
-    """Data payload of an l2 channel message.
-
-    A full snapshot arrives under ``s`` and a delta under ``u``. Since
-    2026-11-13 the venue also sends a delta as one base64 + raw-DEFLATE
-    (RFC 1951) blob under ``c``, which the feed inflates and decodes into the
-    same ``L2Delta`` shape.
-    """
+    """Data payload of an l2 channel message."""
 
     s: WsBook | None = None
     u: L2Delta | None = None
@@ -139,12 +111,7 @@ class L2Snapshot(Struct):
 
 
 class L2Update(Struct):
-    """Incremental book update from the l2 channel, unwrapped from the envelope's ``data.u``.
-
-    ``upserts`` is the two-element array ``[bids, asks]`` of price-level upserts.
-    ``removals`` is the two-element array ``[bids, asks]`` of removal indices into
-    the pre-update sorted side (bids desc / asks asc, 0-based).
-    """
+    """Incremental book update from the l2 channel, unwrapped from the envelope's ``data.u``."""
 
     coin: str
     time: int
@@ -162,11 +129,7 @@ class L2BookSnapshot(Struct):
 
 
 class StampedL2Snapshot(L2Snapshot, kw_only=True):
-    """L2 snapshot stamped with transport metadata for replay and latency analysis.
-
-    The exchange never sends these fields; the feed attaches them on arrival,
-    so wire decode targets stay pure exchange payloads.
-    """
+    """L2 snapshot stamped with transport metadata for replay and latency analysis."""
 
     conn_id: str
     seq_id: int
@@ -174,11 +137,7 @@ class StampedL2Snapshot(L2Snapshot, kw_only=True):
 
 
 class StampedL2Update(L2Update, kw_only=True):
-    """L2 delta stamped with transport metadata for replay and latency analysis.
-
-    The exchange never sends these fields; the feed attaches them on arrival,
-    so wire decode targets stay pure exchange payloads.
-    """
+    """L2 delta stamped with transport metadata for replay and latency analysis."""
 
     conn_id: str
     seq_id: int
@@ -186,11 +145,7 @@ class StampedL2Update(L2Update, kw_only=True):
 
 
 class StampedL2BookSnapshot(L2BookSnapshot, kw_only=True):
-    """L2Book snapshot stamped with transport metadata for replay and latency analysis.
-
-    The exchange never sends these fields; the feed attaches them on arrival,
-    so wire decode targets stay pure exchange payloads.
-    """
+    """L2Book snapshot stamped with transport metadata for replay and latency analysis."""
 
     conn_id: str
     seq_id: int

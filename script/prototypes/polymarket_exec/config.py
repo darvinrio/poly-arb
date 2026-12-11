@@ -1,10 +1,4 @@
-"""Polymarket execution credentials: load ``.env`` then build the signing account.
-
-The EOA private key and Deposit Wallet address are only read when a command
-actually needs to sign (``--selfcheck``, live placement); import never touches
-the environment, so import-time failures are not a concern. The key is never
-logged — callers log the derived EOA and Deposit Wallet addresses instead.
-"""
+"""Polymarket execution credentials: load ``.env`` then build the signing account."""
 
 import os
 
@@ -33,14 +27,7 @@ API_PASSPHRASE_ENV: str = "POLYMARKET_API_PASSPHRASE"
 
 
 def load_account() -> LocalAccount:
-    """Load ``.env`` and build the signing EOA from ``POLYMARKET_PK``.
-
-    Returns:
-        The local signing account.
-
-    Raises:
-        RuntimeError: If ``POLYMARKET_PK`` is missing or empty after ``.env`` load.
-    """
+    """Load ``.env`` and build the signing EOA from ``POLYMARKET_PK``."""
     load_dotenv()
     private_key = os.environ.get(PRIVATE_KEY_ENV, "")
     if not private_key:
@@ -51,15 +38,7 @@ def load_account() -> LocalAccount:
 
 
 def load_wallet() -> str:
-    """Load ``.env`` and return the checksummed Deposit Wallet address.
-
-    Returns:
-        The Deposit Wallet address in EIP-55 checksum form.
-
-    Raises:
-        RuntimeError: If ``POLYMARKET_WALLET`` is missing, empty or not an EVM
-            address.
-    """
+    """Load ``.env`` and return the checksummed Deposit Wallet address."""
     load_dotenv()
     wallet = os.environ.get(WALLET_ENV, "")
     if not wallet:
@@ -73,19 +52,7 @@ def load_wallet() -> str:
 
 
 def load_credentials() -> ApiKeyCreds | None:
-    """Load ``.env`` and return pre-derived L2 credentials when fully configured.
-
-    All three of ``POLYMARKET_API_KEY``/``POLYMARKET_API_SECRET``/
-    ``POLYMARKET_API_PASSPHRASE`` must be set together; when none are set the
-    caller derives credentials from L1 instead. A partially configured triple is
-    an error rather than a silent fallback.
-
-    Returns:
-        The configured credentials, or ``None`` to derive them.
-
-    Raises:
-        RuntimeError: If only some of the three env vars are set.
-    """
+    """Load ``.env`` and return pre-derived L2 credentials when fully configured."""
     load_dotenv()
     key = os.environ.get(API_KEY_ENV, "")
     secret = os.environ.get(API_SECRET_ENV, "")
@@ -101,20 +68,7 @@ def load_credentials() -> ApiKeyCreds | None:
 
 
 def load_client(timeout_s: float | None = None) -> PolymarketExecutionClient:
-    """Build a mainnet Polymarket execution client from the environment.
-
-    Args:
-        timeout_s: Optional per-call HTTP timeout override in seconds; ``None``
-            uses the client's default.
-
-    Returns:
-        A client configured for the fixed mainnet CLOB endpoint, with L2
-        credentials from env when fully configured (else derived on first use).
-
-    Raises:
-        RuntimeError: If the private key or Deposit Wallet is unconfigured, the
-            credentials are partially configured, or ``timeout_s`` is not positive.
-    """
+    """Build a mainnet Polymarket execution client from the environment."""
     if timeout_s is not None and timeout_s <= 0:
         raise RuntimeError(f"timeout must be > 0 seconds: {timeout_s}")
     account = load_account()

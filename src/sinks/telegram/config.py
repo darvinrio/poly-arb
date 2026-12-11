@@ -1,9 +1,4 @@
-"""Telegram credentials: load ``.env`` then read the token and chat id.
-
-The service cannot run unconfigured, so missing or empty values are a hard
-error raised at construction time — before any bus wiring — rather than a
-mystery HTTP 401 on the first send.
-"""
+"""Telegram credentials: load ``.env`` then read the token and chat id."""
 
 import os
 
@@ -23,14 +18,7 @@ CHAT_ID: str
 
 
 def _read_env() -> tuple[str, str]:
-    """Load ``.env`` and read both credential env vars, failing hard when absent.
-
-    Returns:
-        The ``(api_token, chat_id)`` pair.
-
-    Raises:
-        RuntimeError: If either env var is missing or empty after ``.env`` load.
-    """
+    """Load ``.env`` and read both credential env vars, failing hard when absent."""
     load_dotenv()
     token = os.environ.get(API_TOKEN_ENV, "")
     chat_id = os.environ.get(CHAT_ID_ENV, "")

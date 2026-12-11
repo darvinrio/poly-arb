@@ -1,9 +1,4 @@
-"""Tests for Hyperliquid execution: the IOC wire path, notional floor and balance reads.
-
-Nothing here opens a transport: every case converts, wraps, signs or parses in
-process, so the wire mappings, the 1 USDC floor and the spot balance parser
-are proven without an authenticated request or a live venue read.
-"""
+"""Tests for Hyperliquid execution: the IOC wire path, notional floor and balance reads."""
 
 import unittest
 from decimal import Decimal
@@ -200,16 +195,7 @@ _NONCE: Final = 1_757_000_000_000
 
 
 def _order(*, size: str = "20", price: str = "0.5", tif: TimeInForce = "gtc") -> StandardOrder:
-    """Build a valid standardized Hyperliquid order for the wire-path tests.
-
-    Args:
-        size: Integral share size.
-        price: Limit price with at most 5 decimal places.
-        tif: Standard time-in-force; ``gtc`` unless a test needs another wire value.
-
-    Returns:
-        The standardized limit order.
-    """
+    """Build a valid standardized Hyperliquid order for the wire-path tests."""
     return StandardOrder(
         venue="hyperliquid",
         asset_id=_COIN,
@@ -297,14 +283,7 @@ class HyperliquidIocWireTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(wire.t.limit.tif, "Ioc")
 
     def _no_request(self, request: httpx.Request) -> httpx.Response:
-        """Fail the test if the offline IOC path reaches the exchange.
-
-        Args:
-            request: The unexpected exchange request.
-
-        Raises:
-            AssertionError: Always; an offline test must make no request.
-        """
+        """Fail the test if the offline IOC path reaches the exchange."""
         raise AssertionError(f"offline IOC proof made a request: {request.method} {request.url}")
 
 

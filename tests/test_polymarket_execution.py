@@ -52,15 +52,7 @@ _BALANCE_BODY: Final[dict[str, object]] = {
 def _positions_page(
     rows: Sequence[tuple[str, object]], *, next_cursor: str | None = None
 ) -> dict[str, object]:
-    """Build a crafted ``/v2/positions`` page for the offline transport tests.
-
-    Args:
-        rows: ``(token_id, current_size)`` pairs for the page's ``data`` array.
-        next_cursor: Cursor for the next page; ``None`` marks the last page.
-
-    Returns:
-        A decoded-shape positions page.
-    """
+    """Build a crafted ``/v2/positions`` page for the offline transport tests."""
     return {
         "data": [
             {"token_id": token_id, "current_size": current_size, "title": "ignored"}
@@ -86,17 +78,7 @@ def _order(
     size: str = "20",
     tif: TimeInForce = "gtc",
 ) -> StandardOrder:
-    """Build a valid standardized Polymarket order for metadata tests.
-
-    Args:
-        asset_id: Venue-native position id.
-        price: Exact limit price.
-        size: Requested share size.
-        tif: Standard time-in-force; ``gtc`` unless a test needs another wire type.
-
-    Returns:
-        The standardized limit order.
-    """
+    """Build a valid standardized Polymarket order for metadata tests."""
     return StandardOrder(
         venue="polymarket",
         asset_id=asset_id,
@@ -118,31 +100,14 @@ class _StubMetadataClient(PolymarketExecutionClient):
         *,
         credentials: ApiKeyCreds | None = None,
     ) -> None:
-        """Initialize the client with queued metadata fetch outcomes.
-
-        Args:
-            account: Owner EOA used to sign test orders.
-            wallet: Deposit Wallet address.
-            responses: Metadata values or failures returned by successive fetches.
-            credentials: Optional pre-derived L2 credentials.
-        """
+        """Initialize the client with queued metadata fetch outcomes."""
         super().__init__(account, wallet, credentials)
         self._responses = list(responses)
         self.fetch_count = 0
         self.fetched_asset_ids: list[str] = []
 
     async def _fetch_market_metadata(self, asset_id: str) -> MarketMetadata:
-        """Return the next queued metadata outcome.
-
-        Args:
-            asset_id: Normalized asset id passed by the resolver.
-
-        Returns:
-            The next queued market metadata value.
-
-        Raises:
-            ExecutionError: If the next queued outcome is a failure.
-        """
+        """Return the next queued metadata outcome."""
         self.fetch_count += 1
         self.fetched_asset_ids.append(asset_id)
         response = self._responses.pop(0)
@@ -165,15 +130,7 @@ class PolymarketExecutionMetadataTests(unittest.IsolatedAsyncioTestCase):
         *,
         credentials: ApiKeyCreds | None = None,
     ) -> _StubMetadataClient:
-        """Build a client with deterministic metadata reads.
-
-        Args:
-            responses: Metadata values or failures returned by successive fetches.
-            credentials: Optional pre-derived L2 credentials.
-
-        Returns:
-            The stubbed execution client.
-        """
+        """Build a client with deterministic metadata reads."""
         return _StubMetadataClient(
             self.account,
             self.wallet,
@@ -301,14 +258,7 @@ class PolymarketFakOrderTests(unittest.IsolatedAsyncioTestCase):
         self.wallet = _TEST_WALLET
 
     def _signed(self, order: StandardOrder) -> SignedOrder:
-        """Build one signed order against fixed market metadata.
-
-        Args:
-            order: The standardized order to sign.
-
-        Returns:
-            The signed order with its wire order type and post-only flag.
-        """
+        """Build one signed order against fixed market metadata."""
         return build_signed_order(
             order,
             account=self.account,
@@ -339,14 +289,7 @@ class PolymarketFakOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order_body["expiration"], "0")
 
     def test_fak_signs_a_two_decimal_usdc_budget(self) -> None:
-        """Sign a market buy as a budget at 2 dp, not a 4-dp collateral.
-
-        Pair 23 on 2026-11-26 planned 5.41 shares at 0.57 on a 0.01-tick
-        market; the shared limit contract signed ``makerAmount = 3083700``
-        (3.0837 USDC) and the CLOB refused it as ``invalid amounts``. A FAK now
-        signs the floored 3.08 USDC budget and the 4-decimal 5.41 shares, while
-        the same order resting keeps the 4-decimal limit collateral.
-        """
+        """Sign a market buy as a budget at 2 dp, not a 4-dp collateral."""
         fak = self._signed(_order(price="0.57", size="5.41", tif="ioc"))
         gtc = self._signed(_order(price="0.57", size="5.41", tif="gtc"))
 
@@ -358,11 +301,7 @@ class PolymarketFakOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gtc.order.taker_amount, 5_410_000)
 
     def test_fak_wire_type_stays_outside_the_signed_order(self) -> None:
-        """Prove the wire order type is outside the signed EIP-712 order.
-
-        At this 0.5 price and 20-share size both amount contracts agree, so the
-        FAK and GTC orders sign identically once salt and timestamp are pinned.
-        """
+        """Prove the wire order type is outside the signed EIP-712 order."""
         with (
             patch("src.venues.polymarket.execution.generate_salt", return_value=_PINNED_SALT),
             patch(
@@ -447,11 +386,7 @@ class PolymarketMetadataPreloadTests(unittest.IsolatedAsyncioTestCase):
         self.assets = [_ASSET_ID, _SECOND_ASSET_ID]
 
     def _entries(self) -> tuple[FixedMetadata, ...]:
-        """Return one metadata entry per configured asset, in order.
-
-        Returns:
-            A standard-market entry and a neg-risk fine-tick entry.
-        """
+        """Return one metadata entry per configured asset, in order."""
         return (
             FixedMetadata(asset_id=_ASSET_ID, tick_size=Decimal("0.01"), neg_risk=False),
             FixedMetadata(asset_id=_SECOND_ASSET_ID, tick_size=Decimal("0.001"), neg_risk=True),
@@ -460,14 +395,7 @@ class PolymarketMetadataPreloadTests(unittest.IsolatedAsyncioTestCase):
     def _new_client(
         self, responses: Sequence[MarketMetadata | ExecutionError] = ()
     ) -> _StubMetadataClient:
-        """Build a client with deterministic metadata reads.
-
-        Args:
-            responses: Metadata values or failures returned by successive fetches.
-
-        Returns:
-            The stubbed execution client.
-        """
+        """Build a client with deterministic metadata reads."""
         return _StubMetadataClient(self.account, self.wallet, responses)
 
     async def test_preload_populates_the_cache_and_skips_the_book(self) -> None:
@@ -735,14 +663,7 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
     def _new_client(
         self, handler: Callable[[httpx.Request], httpx.Response]
     ) -> PolymarketExecutionClient:
-        """Build a client over a mock transport with pre-derived credentials.
-
-        Args:
-            handler: Response handler for every request the client issues.
-
-        Returns:
-            The execution client bound to the mock transport.
-        """
+        """Build a client over a mock transport with pre-derived credentials."""
         client = PolymarketExecutionClient(self.account, self.wallet, credentials=self.credentials)
         client._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
         return client
@@ -1006,12 +927,7 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
             await client.aclose()
 
     async def test_transport_failure_raises(self) -> None:
-        """Surface a connect failure as a rejection, never an ExecutionError.
-
-        A ``ConnectError`` means the request never left the process, so nothing
-        can have filled and the leg is an outright failure rather than an
-        ambiguous outcome.
-        """
+        """Surface a connect failure as a rejection, never an ExecutionError."""
 
         def handler(request: httpx.Request) -> httpx.Response:
             """Simulate the transport failing before any response exists."""

@@ -1,14 +1,4 @@
-"""Prototype for spec 022: measure the flat column buffer and check every model.
-
-Reads real ``Book`` parquet parts, measures the legacy ``list[dict]`` row size
-via the existing row builder, then stores the same events in the production
-column buffers (``src/sinks/parquet/columns.py``), assembles Arrow only at the
-end, and compares schema, values and bytes per row. Also verifies the
-scaled-int64 decimal codec round-trips exactly on at least 10,000 values and
-that every parquet model's assembled frame carries exactly ``polars_schema``.
-
-This is measurement code, not production wiring.
-"""
+"""Prototype for spec 022: measure the flat column buffer and check every model."""
 
 import statistics
 import sys
@@ -61,14 +51,7 @@ _EDGE_DECIMALS: tuple[Decimal, ...] = (
 
 
 def _fmt_bytes(value: float) -> str:
-    """Render a byte count for the report.
-
-    Args:
-        value: Byte count, possibly fractional when averaged per row.
-
-    Returns:
-        Human-readable size with binary units.
-    """
+    """Render a byte count for the report."""
     for unit in ("B", "KB", "MB", "GB"):
         if abs(value) < 1024 or unit == "GB":
             return f"{value:.2f} {unit}"
@@ -77,14 +60,7 @@ def _fmt_bytes(value: float) -> str:
 
 
 def _deep_size(value: object) -> int:
-    """Recursively size a legacy row dict, counting shared references per use.
-
-    Args:
-        value: Dict, list, tuple or scalar from a built row.
-
-    Returns:
-        Sum of ``sys.getsizeof`` across the value and its containers.
-    """
+    """Recursively size a legacy row dict, counting shared references per use."""
     if isinstance(value, dict):
         return sys.getsizeof(value) + sum(
             _deep_size(key) + _deep_size(item) for key, item in value.items()
@@ -95,18 +71,7 @@ def _deep_size(value: object) -> int:
 
 
 def _load_sample(root: Path, limit: int) -> tuple[list[Book], pl.DataFrame]:
-    """Read one row from real parquet parts and rebuild msgspec events.
-
-    Args:
-        root: Book data root.
-        limit: Maximum number of parts to sample.
-
-    Returns:
-        Sampled events and the source frame in the same row order.
-
-    Raises:
-        FileNotFoundError: If no parts exist under ``root``.
-    """
+    """Read one row from real parquet parts and rebuild msgspec events."""
     files = sorted(root.glob("**/part-*.parquet"))
     if not files:
         raise FileNotFoundError(f"no book parquet parts under {root}")
@@ -122,31 +87,12 @@ def _load_sample(root: Path, limit: int) -> tuple[list[Book], pl.DataFrame]:
 
 
 def _frame_levels(frame: pl.DataFrame, side: str, field: str) -> list[Decimal]:
-    """Extract one level field from a frame's list column.
-
-    Args:
-        frame: Assembled frame with ``bids``/``asks`` list-of-struct columns.
-        side: Column name, ``bids`` or ``asks``.
-        field: Struct field inside the level, ``price`` or ``size``.
-
-    Returns:
-        Every non-null level value in row order.
-    """
+    """Extract one level field from a frame's list column."""
     return frame[side].explode(empty_as_null=True).struct.field(field).drop_nulls().to_list()
 
 
 def _check_decimals(books: list[Book]) -> tuple[int, int]:
-    """Round-trip every sampled decimal through the column decimal codec.
-
-    Args:
-        books: Sampled books whose levels are checked.
-
-    Returns:
-        Number of checked values and number of exact-match failures.
-
-    Raises:
-        RuntimeError: If the sample holds fewer than ``MIN_DECIMAL_CHECKS`` values.
-    """
+    """Round-trip every sampled decimal through the column decimal codec."""
     plan = compile_column_plan(Book)
     buffer = plan.new_buffer()
     for book in books:
@@ -171,14 +117,7 @@ def _check_decimals(books: list[Book]) -> tuple[int, int]:
 
 
 def _check_codec_edges() -> int:
-    """Round-trip zero, negatives and Decimal(18, 6) bounds through the codec.
-
-    Returns:
-        Number of edge values checked.
-
-    Raises:
-        RuntimeError: If any edge value fails to round-trip exactly.
-    """
+    """Round-trip zero, negatives and Decimal(18, 6) bounds through the codec."""
     plan = compile_column_plan(Book)
     buffer = plan.new_buffer()
     for value in _EDGE_DECIMALS:
@@ -202,12 +141,7 @@ def _check_codec_edges() -> int:
 
 
 def _sample_events() -> list[msgspec.Struct]:
-    """Build one representative event for each parquet model.
-
-    Returns:
-        Nine events covering every field shape the sink records, including
-        null optionals and the ``(bids, asks)`` tuple convention.
-    """
+    """Build one representative event for each parquet model."""
     value = Decimal("0.5")
     return [
         Book(
@@ -335,15 +269,7 @@ def _sample_events() -> list[msgspec.Struct]:
 
 
 def _check_model_parity() -> int:
-    """Assemble every parquet model and compare schema and values to the legacy path.
-
-    Returns:
-        Number of models checked.
-
-    Raises:
-        RuntimeError: If an assembled schema or row diverges from the legacy
-            ``polars_schema``/``row_builder`` path.
-    """
+    """Assemble every parquet model and compare schema and values to the legacy path."""
     checked = 0
     for event in _sample_events():
         model = type(event)
@@ -361,14 +287,7 @@ def _check_model_parity() -> int:
 
 
 def _throughput(books: list[Book]) -> tuple[float, float]:
-    """Time legacy dict row building against compact column appends.
-
-    Args:
-        books: Sampled events to append.
-
-    Returns:
-        Legacy rows per second and compact rows per second.
-    """
+    """Time legacy dict row building against compact column appends."""
     builder = row_builder(Book)
     start = time.perf_counter()
     rows = [builder(book) for book in books]
@@ -384,12 +303,7 @@ def _throughput(books: list[Book]) -> tuple[float, float]:
 
 
 def main() -> None:
-    """Run the sample, comparison and report.
-
-    Raises:
-        RuntimeError: If the assembled frame diverges from the source frame or
-            any model fails schema/value parity.
-    """
+    """Run the sample, comparison and report."""
     books, source = _load_sample(DATA_DIR, MAX_SAMPLES)
     levels = sum(len(book.bids) + len(book.asks) for book in books)
     logger.info(

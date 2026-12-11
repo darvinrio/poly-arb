@@ -1,18 +1,4 @@
-"""CLI entry point for the interactive arb config generator.
-
-``discover`` fetches upcoming three-way soccer fixtures from Polymarket Gamma
-and matches each to a Hyperliquid three-way contest reconstructed from
-consecutive ``outcomeMeta`` ids. ``--list`` prints every fixture with its six
-labelled Polymarket tokens, CLOB metadata URLs and the matching Hyperliquid
-coins without writing anything; a bare run selects fixtures with arrow keys,
-reviews them one at a time and writes one match card per accepted fixture under
-``script/arb_config/matches/``. ``--yes`` accepts every matched fixture without
-prompting, which is the only non-interactive way to write cards.
-
-The offline ``build`` command turns one or more reviewed match cards into a
-complete ``script.arb_exec`` TOML and validates it with the real execution
-loader before reporting success.
-"""
+"""CLI entry point for the interactive arb config generator."""
 
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,13 +53,7 @@ def _root() -> None:
 
 
 def _print_skipped(skipped: list[SkippedEvent], *, show_all: bool) -> None:
-    """Print why soccer events were not classified as three-way fixtures.
-
-    Args:
-        skipped: Events rejected by :func:`collect_fixtures`.
-        show_all: When true, list every skipped event; otherwise only a short
-            preview and the total count.
-    """
+    """Print why soccer events were not classified as three-way fixtures."""
     if not skipped:
         return
     console.print()
@@ -86,18 +66,7 @@ def _print_skipped(skipped: list[SkippedEvent], *, show_all: bool) -> None:
 
 
 def _discover_fixtures(*, tag: str, days: int) -> tuple[list[Fixture], list[SkippedEvent]]:
-    """Fetch the Gamma window and classify every event.
-
-    Args:
-        tag: Gamma tag slug.
-        days: Days ahead to include.
-
-    Returns:
-        Fixtures sorted by kickoff and skipped events in page order.
-
-    Raises:
-        typer.Exit: Exit 1 when Gamma cannot be read or the window is empty.
-    """
+    """Fetch the Gamma window and classify every event."""
     try:
         with make_client() as client:
             events = fetch_events(client, tag=tag, days=days, now=datetime.now(UTC))
@@ -112,17 +81,7 @@ def _discover_fixtures(*, tag: str, days: int) -> tuple[list[Fixture], list[Skip
 
 
 def _hyperliquid_contests(*, enabled: bool) -> list[HyperliquidContest]:
-    """Fetch and reconstruct the Hyperliquid three-way contests.
-
-    Args:
-        enabled: When false, skip the network call and return no contests.
-
-    Returns:
-        Contests in outcome-id order, empty when disabled.
-
-    Raises:
-        typer.Exit: Exit 1 when the catalogue cannot be read.
-    """
+    """Fetch and reconstruct the Hyperliquid three-way contests."""
     if not enabled:
         return []
     try:

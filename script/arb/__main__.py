@@ -1,18 +1,4 @@
-"""Entry point: dual-venue book ingest plus arb detection, driven by a superset TOML config.
-
-Loads the TOML config (optional venue sections, ``[arb]`` detector defaults and
-``[[pairs]]`` whose legs must reference subscribed instruments), validates it
-fail-fast and logs the resolved instruments and pairs. With ``--dry-run`` it
-stops there; otherwise it composes the venue feeds/books, the parquet sink, the
-telegram sink and the ``ArbDetectService`` on one bus — the sink files books
-under ``data/book/`` and fired signals under ``data/arb_signal/`` while
-telegram posts a rendered ``ArbSignal`` to the configured chat and the detector
-keeps the latest book per pair asset and publishes ``ArbSignal`` when a pair's
-long condition fires. Telegram is disabled with a warning when its credentials
-are unconfigured. ``--test-alert`` wires the sinks alone, publishes one
-synthetic signal, waits for the telegram send to confirm and shuts down with a
-flush, so the sink paths verify end-to-end without waiting for a real arb.
-"""
+"""Entry point: dual-venue book ingest plus arb detection, driven by a superset TOML config."""
 
 import argparse
 import asyncio
@@ -61,35 +47,17 @@ _TELEGRAM_SENT_MARK: Final = "telegram sent"
 
 
 def _preview_id(asset: str) -> str:
-    """Truncate one instrument id to ``_ID_PREVIEW_CHARS`` with an ellipsis.
-
-    Args:
-        asset: Instrument id to log.
-
-    Returns:
-        The id, or its prefix with an ellipsis when longer than the preview length.
-    """
+    """Truncate one instrument id to ``_ID_PREVIEW_CHARS`` with an ellipsis."""
     return asset if len(asset) <= _ID_PREVIEW_CHARS else f"{asset[:_ID_PREVIEW_CHARS]}…"
 
 
 def _preview(ids: Sequence[str]) -> str:
-    """Format ids for logging, truncating each to ``_ID_PREVIEW_CHARS``.
-
-    Args:
-        ids: Resolved ids of one venue.
-
-    Returns:
-        Comma-joined preview, e.g. ``1054246572445545…, 3494535839969406…``.
-    """
+    """Format ids for logging, truncating each to ``_ID_PREVIEW_CHARS``."""
     return ", ".join(_preview_id(i) for i in ids)
 
 
 def _log_dry_run(resolved: ResolvedArb) -> None:
-    """Log the resolved instruments and pairs so the config state is human-verifiable.
-
-    Args:
-        resolved: Validated arb inputs with ``[arb]`` defaults applied.
-    """
+    """Log the resolved instruments and pairs so the config state is human-verifiable."""
     logger.info(
         "polymarket: {} asset(s): {}",
         len(resolved.polymarket_assets),
@@ -119,14 +87,7 @@ def _log_dry_run(resolved: ResolvedArb) -> None:
 
 
 def make_signal_formatter(resolved: ResolvedArb) -> Callable[[ArbSignal], str]:
-    """Build an ``ArbSignal`` formatter with frozen leg names.
-
-    Args:
-        resolved: Validated config carrying optional leg names.
-
-    Returns:
-        A callable rendering one signal as an HTML table message.
-    """
+    """Build an ``ArbSignal`` formatter with frozen leg names."""
     names = leg_name_map(resolved.pairs)
 
     def render(event: ArbSignal) -> str:
@@ -136,15 +97,7 @@ def make_signal_formatter(resolved: ResolvedArb) -> Callable[[ArbSignal], str]:
 
 
 def format_signal(event: ArbSignal, names: Mapping[tuple[str, str], str] | None = None) -> str:
-    """Format an ``ArbSignal`` as a header plus one leg row per instrument.
-
-    Args:
-        event: The fired arb signal to render.
-        names: Optional display names; missing legs fall back to id previews.
-
-    Returns:
-        The escaped pair summary followed by a fixed-width ``<pre>`` table.
-    """
+    """Format an ``ArbSignal`` as a header plus one leg row per instrument."""
     known = {} if names is None else names
     rows = [
         LegRow(
@@ -172,20 +125,7 @@ def format_signal(event: ArbSignal, names: Mapping[tuple[str, str], str] | None 
 
 
 def _telegram(bus: EventBus, resolved: ResolvedArb) -> Service | None:
-    """Wire the telegram sink with the ``ArbSignal`` formatter, or None when unconfigured.
-
-    The sink's credentials module raises ``RuntimeError`` at import when
-    ``TELEGRAM_API_TOKEN``/``TELEGRAM_CHAT_ID`` are unset, so the import is
-    deferred here: an unconfigured environment disables the sink with a
-    warning instead of failing every command, ``--dry-run`` included.
-
-    Args:
-        bus: Event bus to subscribe on.
-        resolved: Validated config supplying the leg names.
-
-    Returns:
-        The wired telegram service, or None when credentials are missing.
-    """
+    """Wire the telegram sink with the ``ArbSignal`` formatter, or None when unconfigured."""
     try:
         from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
     except RuntimeError as exc:
@@ -204,22 +144,7 @@ def _telegram(bus: EventBus, resolved: ResolvedArb) -> Service | None:
 def _wire(
     resolved: ResolvedArb, flush_rows: int, *, sinks_only: bool
 ) -> tuple[EventBus, list[Service], Service | None]:
-    """Compose the arb pipeline: one bus, the sinks, the detector and the venues.
-
-    Args:
-        resolved: Validated arb inputs; each venue section present becomes a
-            feed/book service pair, and every pair leg references one of them.
-        flush_rows: Rows per parquet partition before rotation.
-        sinks_only: Skip the detector and venue connections (test-alert mode);
-            only the sinks are wired (parquet, plus telegram when configured),
-            so a single publish verifies the sink paths end-to-end.
-
-    Returns:
-        The bus, the services in start order (sinks first, mirroring the
-        sink-first ingest wiring; ``run_all`` shuts them down in reverse) and
-        the telegram service for the test-alert send confirmation — None when
-        telegram is unconfigured.
-    """
+    """Compose the arb pipeline: one bus, the sinks, the detector and the venues."""
     bus = EventBus()
     sink = ParquetSink(
         bus,
@@ -244,22 +169,7 @@ def _wire(
 
 
 def _test_signal(resolved: ResolvedArb) -> ArbSignal:
-    """Build one synthetic ArbSignal from the first pair for the ``--test-alert`` path.
-
-    Every leg prices at a uniform ask ``cost / Σweight`` with ``cost`` just
-    inside the pair's fire boundary (``(target − edge) × _TEST_DISCOUNT``), and
-    sizes so ``min_i(size_i / weight_i)`` equals the pair's ``min_size`` — the
-    same conventions a real fire reports. Stamps are the local clock. The
-    payload exercises the sink schema (Decimal pricing, nested legs), not any
-    real market state.
-
-    Args:
-        resolved: Validated arb inputs; pairs are non-empty by validation, so
-            the first pair supplies the ids, target, edge and legs.
-
-    Returns:
-        A synthetic signal mirroring the first pair's legs.
-    """
+    """Build one synthetic ArbSignal from the first pair for the ``--test-alert`` path."""
     pair = resolved.pairs[0]
     now_ms = time.time_ns() // 1_000_000
     cost = (pair.target - pair.edge) * _TEST_DISCOUNT
@@ -291,26 +201,7 @@ def _test_signal(resolved: ResolvedArb) -> ArbSignal:
 async def _run_test_alert(
     bus: EventBus, signal: ArbSignal, services: Sequence[Service], telegram: Service | None
 ) -> None:
-    """Start the wired sinks, publish one synthetic signal and shut down with a flush.
-
-    Unlike ``run_all`` there is no fail-fast loop: the driver stops the run
-    tasks itself once the sinks have taken the signal, so the sink's shutdown
-    flush writes the row and the process exits 0 — one command, one row, one
-    message. The telegram send has no completion callback, so the driver
-    confirms it via the service's success log line: a loguru watch is installed
-    before the publish (so a fast send cannot slip past), awaited with a
-    bounded timeout and removed before shutdown. An unconfigured telegram skips
-    the wait with a warning; a timeout warns instead of failing, since the
-    send error itself is already logged by the service.
-
-    Args:
-        bus: The bus the sinks are wired to; the CLI publishes directly since
-            it is not itself a service.
-        signal: The synthetic signal to publish.
-        services: The sinks-only wiring from ``_wire``; run in start order,
-            shut down in reverse.
-        telegram: The wired telegram service, or None when unconfigured.
-    """
+    """Start the wired sinks, publish one synthetic signal and shut down with a flush."""
     tasks: list[asyncio.Task[None]] = []
     confirmed = asyncio.Event()
 
@@ -353,14 +244,7 @@ async def _run_test_alert(
 
 
 def main(argv: list[str]) -> None:
-    """Load and validate the config; then dry-run, run live or fire one test alert.
-
-    Args:
-        argv: Config path plus optional flags (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: Exit 1 on a malformed config.
-    """
+    """Load and validate the config; then dry-run, run live or fire one test alert."""
     setup_logging("arb")
     parser = argparse.ArgumentParser(usage=USAGE)
     parser.add_argument("config", type=Path, help="Path to the arb TOML config")

@@ -1,18 +1,4 @@
-"""Entry point: manually place and cancel Hyperliquid HIP-4 outcome orders.
-
-The CLI is the human-verifiable surface for the execution SDK. ``place
---dry-run`` validates the standardized order against the HIP-4 grid and logs
-the converted ``a/b/p/s/r/t/c`` wire fields with no network access, while
-``--selfcheck`` signs a fixed action with the configured key and proves the
-recovered signer matches that key offline. A live ``place`` signs and POSTs the
-order exactly once and logs the resulting ``OrderResult``. ``cancel`` (by order
-id) and ``cancel-by-cloid`` sign and POST a single cancel each and log the
-resulting ``CancelResult``; a duplicate cancel reports the missing order rather
-than failing, and ``cancel-by-cloid`` is the safe recovery path for an ambiguous
-timed-out place. Each command accepts ``--timeout <seconds>`` to override the
-per-call HTTP deadline; a tiny value forces the ambiguous transport-timeout path
-on a live account so the attached cloid can be verified.
-"""
+"""Entry point: manually place and cancel Hyperliquid HIP-4 outcome orders."""
 
 import argparse
 import asyncio
@@ -69,17 +55,7 @@ USAGE = (
 
 
 def _decimal_arg(raw: str) -> Decimal:
-    """Parse an argparse value as an exact Decimal.
-
-    Args:
-        raw: Raw command-line string.
-
-    Returns:
-        The parsed Decimal.
-
-    Raises:
-        argparse.ArgumentTypeError: If the value is not a decimal number.
-    """
+    """Parse an argparse value as an exact Decimal."""
     try:
         return Decimal(raw)
     except InvalidOperation:
@@ -87,14 +63,7 @@ def _decimal_arg(raw: str) -> Decimal:
 
 
 def _log_wire(order: StandardOrder) -> None:
-    """Validate and log the converted wire order without any network access.
-
-    Args:
-        order: The standardized order to convert.
-
-    Raises:
-        SystemExit: If validation fails.
-    """
+    """Validate and log the converted wire order without any network access."""
     try:
         wire = convert_order(order)
     except (ExecutionError, ExecutionRejection) as exc:
@@ -114,15 +83,7 @@ def _log_wire(order: StandardOrder) -> None:
 
 
 async def _submit(client: HyperliquidExecutionClient, order: StandardOrder) -> OrderResult:
-    """Place one order through the client and close its transport.
-
-    Args:
-        client: The configured execution client.
-        order: The standardized order to place.
-
-    Returns:
-        The per-order result.
-    """
+    """Place one order through the client and close its transport."""
     async with client:
         return await client.place_order(order)
 
@@ -130,16 +91,7 @@ async def _submit(client: HyperliquidExecutionClient, order: StandardOrder) -> O
 async def _submit_cancel(
     client: HyperliquidExecutionClient, asset_id: str, oid: int | str
 ) -> CancelResult:
-    """Cancel one order by oid through the client and close its transport.
-
-    Args:
-        client: The configured execution client.
-        asset_id: Venue-native outcome coin the order lives on.
-        oid: Exchange order id to cancel, as an int or base-10 string.
-
-    Returns:
-        The cancel result.
-    """
+    """Cancel one order by oid through the client and close its transport."""
     async with client:
         return await client.cancel("hyperliquid", asset_id, oid)
 
@@ -147,29 +99,13 @@ async def _submit_cancel(
 async def _submit_cancel_by_cloid(
     client: HyperliquidExecutionClient, asset_id: str, cloid: str
 ) -> CancelResult:
-    """Cancel one order by cloid through the client and close its transport.
-
-    Args:
-        client: The configured execution client.
-        asset_id: Venue-native outcome coin the order lives on.
-        cloid: Client order id assigned at placement.
-
-    Returns:
-        The cancel result.
-    """
+    """Cancel one order by cloid through the client and close its transport."""
     async with client:
         return await client.cancel_by_cloid("hyperliquid", asset_id, cloid)
 
 
 def _place(args: argparse.Namespace) -> None:
-    """Build, validate and place (or dry-run) a place command.
-
-    Args:
-        args: Parsed ``place`` arguments.
-
-    Raises:
-        SystemExit: If validation, configuration or live placement fails.
-    """
+    """Build, validate and place (or dry-run) a place command."""
     direction: Direction = args.direction
     tif: TimeInForce = args.tif
     order = StandardOrder(
@@ -210,15 +146,7 @@ def _place(args: argparse.Namespace) -> None:
 
 
 def _cancel(args: argparse.Namespace) -> None:
-    """Build and submit (or dry-run) a cancel-by-oid command.
-
-    Args:
-        args: Parsed ``cancel`` arguments.
-
-    Raises:
-        SystemExit: If the asset is malformed, configuration is missing or the
-            live cancel fails.
-    """
+    """Build and submit (or dry-run) a cancel-by-oid command."""
     if args.dry_run:
         try:
             action = cancel_action(args.asset, validate_oid(args.oid))
@@ -241,15 +169,7 @@ def _cancel(args: argparse.Namespace) -> None:
 
 
 def _cancel_by_cloid(args: argparse.Namespace) -> None:
-    """Build and submit (or dry-run) a cancel-by-cloid command.
-
-    Args:
-        args: Parsed ``cancel-by-cloid`` arguments.
-
-    Raises:
-        SystemExit: If the asset or cloid is malformed, configuration is missing
-            or the live cancel fails.
-    """
+    """Build and submit (or dry-run) a cancel-by-cloid command."""
     if args.dry_run:
         try:
             action = cancel_by_cloid_action(args.asset, args.cloid)
@@ -272,16 +192,7 @@ def _cancel_by_cloid(args: argparse.Namespace) -> None:
 
 
 def _selfcheck() -> None:
-    """Sign a fixed action and assert the recovered signer is the configured key.
-
-    This exercises the ported signing path end to end without touching the
-    exchange: if the recovered address does not match the key's address, the
-    exchange would reject signatures for the same reason
-    (``docs/hyperliquid/orders/SigningIssues.md``).
-
-    Raises:
-        SystemExit: If the recovered address differs from the configured address.
-    """
+    """Sign a fixed action and assert the recovered signer is the configured key."""
     account = load_account()
     expected = account.address.lower()
     action = order_action(convert_order(SELFCHECK_ORDER))
@@ -294,14 +205,7 @@ def _selfcheck() -> None:
 
 
 def main(argv: list[str]) -> None:
-    """Parse the command line and run one execution command.
-
-    Args:
-        argv: Command-line arguments (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: On a malformed command or failed validation.
-    """
+    """Parse the command line and run one execution command."""
     setup_logging("exec")
     if "--selfcheck" in argv:
         try:

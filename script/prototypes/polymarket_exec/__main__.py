@@ -1,22 +1,4 @@
-"""Entry point: manually place, cancel and inspect Polymarket CLOB orders.
-
-The CLI is the human-verifiable surface for the Polymarket execution SDK.
-``--selfcheck`` builds a fixed nested ``TypedDataSign`` with the configured EOA
-and Deposit Wallet, signs it, appends the ERC-7739 trailer, strips the trailer
-and recovers the EOA offline — proving the hardest signing path without touching
-the network. ``balance`` derives (or loads) L2 credentials and issues one
-authenticated read so the auth layers can be verified live; ``--conditional``
-reads a conditional-token (ERC-1155) asset instead of collateral, which is the
-allowance the SELL side of an order depends on. ``place`` accepts the current
-market tick and neg-risk flag from an external market-data owner, falls back to
-the client's per-asset cache, and queries ``GET /book`` only on a cold start.
-``place --dry-run`` converts and signs the order and logs the wire fields
-without submitting; supplying both metadata values makes it fully offline. A
-live ``place`` derives L2 credentials and POSTs the signed order exactly once,
-logging the resulting ``OrderResult``. ``cancel --oid <0x...>``
-cancels a resting order by its CLOB order hash and logs the ``CancelResult``; a
-duplicate cancel reports the missing order rather than failing.
-"""
+"""Entry point: manually place, cancel and inspect Polymarket CLOB orders."""
 
 import argparse
 import asyncio
@@ -103,17 +85,7 @@ USAGE = (
 
 
 def _decimal_arg(raw: str) -> Decimal:
-    """Parse an argparse value as an exact Decimal.
-
-    Args:
-        raw: Raw command-line string.
-
-    Returns:
-        The parsed Decimal.
-
-    Raises:
-        argparse.ArgumentTypeError: If the value is not a decimal number.
-    """
+    """Parse an argparse value as an exact Decimal."""
     try:
         return Decimal(raw)
     except InvalidOperation:
@@ -121,17 +93,7 @@ def _decimal_arg(raw: str) -> Decimal:
 
 
 def _selfcheck() -> None:
-    """Prove the Deposit Wallet signing path offline.
-
-    Builds a fixed nested ``TypedDataSign``, signs with the configured EOA,
-    appends the ERC-7739 trailer, asserts its shape, strips the trailer and
-    recovers the EOA. If the recovered address differs from the configured EOA
-    the exchange would reject signatures for the same reason.
-
-    Raises:
-        SystemExit: If configuration is missing, the trailer shape is wrong or
-            the recovered address differs from the configured EOA.
-    """
+    """Prove the Deposit Wallet signing path offline."""
     account = load_account()
     wallet = load_wallet()
     maker_amount, taker_amount = compute_limit_order_amounts(
@@ -206,21 +168,7 @@ async def _fetch_balance(
     token_id: str | None,
     timeout_s: float,
 ) -> BalanceAllowance:
-    """Derive credentials if needed and read the account's balance/allowances.
-
-    Args:
-        account: Owner EOA that signs the L1 auth message.
-        credentials: Pre-derived L2 credentials, or ``None`` to derive them.
-        asset_type: CLOB asset type, ``COLLATERAL`` or ``CONDITIONAL``.
-        token_id: Optional position id for a conditional-token asset.
-        timeout_s: Per-call HTTP timeout in seconds.
-
-    Returns:
-        The balance and per-spender allowances in base units.
-
-    Raises:
-        ExecutionError: On transport failure, an auth rejection or a malformed body.
-    """
+    """Derive credentials if needed and read the account's balance/allowances."""
     async with httpx.AsyncClient() as http:
         creds = credentials
         if creds is None:
@@ -243,17 +191,7 @@ async def _place_order(
     tick_size: Decimal | None,
     neg_risk: bool | None,
 ) -> OrderResult:
-    """Place one order through the client and close its transport.
-
-    Args:
-        client: The configured execution client.
-        order: The standardized order to place.
-        tick_size: Optional current market tick supplied by the operator.
-        neg_risk: Optional market neg-risk flag supplied by the operator.
-
-    Returns:
-        The per-order result.
-    """
+    """Place one order through the client and close its transport."""
     async with client:
         return await client.place_order(order, tick_size=tick_size, neg_risk=neg_risk)
 
@@ -265,27 +203,13 @@ async def _build_order(
     tick_size: Decimal | None,
     neg_risk: bool | None,
 ) -> SignedOrder:
-    """Build and sign one order without submitting it, then close the transport.
-
-    Args:
-        client: The configured execution client.
-        order: The standardized order to build.
-        tick_size: Optional current market tick supplied by the operator.
-        neg_risk: Optional market neg-risk flag supplied by the operator.
-
-    Returns:
-        The signed order with its wire order type and post-only flag.
-    """
+    """Build and sign one order without submitting it, then close the transport."""
     async with client:
         return await client.build_order(order, tick_size=tick_size, neg_risk=neg_risk)
 
 
 def _log_dry_run(signed: SignedOrder) -> None:
-    """Log the signed order's wire fields without any authenticated POST.
-
-    Args:
-        signed: The signed order returned by the client's offline build path.
-    """
+    """Log the signed order's wire fields without any authenticated POST."""
     order = signed.order
     logger.info(
         "dry-run place: maker={} signer={} tokenId={} makerAmount={} takerAmount={} side={} "
@@ -307,14 +231,7 @@ def _log_dry_run(signed: SignedOrder) -> None:
 
 
 def _place(args: argparse.Namespace) -> None:
-    """Build, validate and place (or dry-run) a place command.
-
-    Args:
-        args: Parsed ``place`` arguments.
-
-    Raises:
-        SystemExit: If validation, configuration or live placement fails.
-    """
+    """Build, validate and place (or dry-run) a place command."""
     direction: Direction = args.direction
     tif: TimeInForce = args.tif
     order = StandardOrder(
@@ -374,28 +291,13 @@ def _place(args: argparse.Namespace) -> None:
 
 
 async def _submit_cancel(client: PolymarketExecutionClient, oid: int | str) -> CancelResult:
-    """Cancel one order by hash through the client and close its transport.
-
-    Args:
-        client: The configured execution client.
-        oid: CLOB order id to cancel, as a ``0x`` + 64-hex hash.
-
-    Returns:
-        The cancel result.
-    """
+    """Cancel one order by hash through the client and close its transport."""
     async with client:
         return await client.cancel("polymarket", "", oid)
 
 
 def _cancel(args: argparse.Namespace) -> None:
-    """Validate and cancel (or dry-run) a cancel command.
-
-    Args:
-        args: Parsed ``cancel`` arguments.
-
-    Raises:
-        SystemExit: If validation, configuration or the live cancel fails.
-    """
+    """Validate and cancel (or dry-run) a cancel command."""
     if args.dry_run:
         try:
             payload = build_cancel_payload(validate_oid(args.oid))
@@ -418,14 +320,7 @@ def _cancel(args: argparse.Namespace) -> None:
 
 
 def _balance(args: argparse.Namespace) -> None:
-    """Run one authenticated balance/allowance read and log the result.
-
-    Args:
-        args: Parsed ``balance`` arguments.
-
-    Raises:
-        SystemExit: If configuration is missing or the authenticated read fails.
-    """
+    """Run one authenticated balance/allowance read and log the result."""
     try:
         account = load_account()
         credentials = load_credentials()
@@ -456,14 +351,7 @@ def _balance(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str]) -> None:
-    """Parse the command line and run one execution command.
-
-    Args:
-        argv: Command-line arguments (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: On a malformed command or failed validation.
-    """
+    """Parse the command line and run one execution command."""
     setup_logging("polymarket_exec")
     if "--selfcheck" in argv:
         try:

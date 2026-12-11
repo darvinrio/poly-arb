@@ -1,27 +1,4 @@
-"""Flat typed column buffers compiled from msgspec event models.
-
-The parquet sink buffers every event as flat typed columns. A naive
-``list[dict]`` row costs a Python object per struct and a 104-byte ``Decimal``
-per level (~34 KB for one ``Book`` row); this module compiles the model's
-``msgspec.inspect`` type into a column plan instead: one flat typed buffer per
-leaf field, so a buffered row is a handful of array appends instead of a nested
-object graph.
-
-Buffered representations:
-
-- ``Decimal`` -> ``array('q')`` of ``value x 1_000_000``, rebuilt exactly as
-  Arrow ``decimal128(18, 6)`` at assembly (no float round trip).
-- ``Int`` -> ``array('q')``; ``Bool`` -> ``bytearray``.
-- ``String``/``Literal`` -> list of string references.
-- ``List`` -> child buffer plus a cumulative int32 offset per row.
-- ``Struct`` -> one child buffer per field.
-- ``(bids, asks)`` tuple -> the existing struct convention, two list buffers.
-- ``Optional`` -> value buffer plus a per-row validity bytearray.
-
-Arrow is used only as an array assembler at flush time; nothing is retained as
-Arrow between flushes. ``numpy`` is used for the decimal sign extension and for
-bool/validity bit packing, never in the append loop.
-"""
+"""Flat typed column buffers compiled from msgspec event models."""
 
 import sys
 from array import array
@@ -74,17 +51,7 @@ type BufferFactory = Callable[[], ColumnBuffer]
 
 
 def _scale(value: Decimal) -> int:
-    """Quantize a decimal to 6dp and scale it to an integer.
-
-    Args:
-        value: Decimal field value from an event.
-
-    Returns:
-        The value quantized to 6dp and multiplied by ``DECIMAL_SCALE``.
-
-    Raises:
-        OverflowError: If the scaled value does not fit in int64.
-    """
+    """Quantize a decimal to 6dp and scale it to an integer."""
     scaled = int(value.quantize(DECIMAL_QUANTUM).scaleb(6))
     if not INT64_MIN <= scaled <= INT64_MAX:
         raise OverflowError(f"scaled decimal outside int64: {value}")
@@ -92,16 +59,7 @@ def _scale(value: Decimal) -> int:
 
 
 def _null_mask(valid: bytearray, nulls: int) -> pa.Array | None:
-    """Build an Arrow null mask for list and struct arrays.
-
-    Args:
-        valid: One byte per entry, ``1`` for valid and ``0`` for null.
-        nulls: Number of null entries, used to skip mask construction.
-
-    Returns:
-        A boolean Arrow array with ``True`` for null entries, or None when no
-        entry is null.
-    """
+    """Build an Arrow null mask for list and struct arrays."""
     if not nulls:
         return None
     invalid = np.frombuffer(bytes(valid), dtype=np.uint8) == 0
@@ -109,15 +67,7 @@ def _null_mask(valid: bytearray, nulls: int) -> pa.Array | None:
 
 
 def _validity(valid: bytearray, nulls: int) -> pa.Buffer | None:
-    """Build an Arrow validity bitmap for fixed-size arrays.
-
-    Args:
-        valid: One byte per entry, ``1`` for valid and ``0`` for null.
-        nulls: Number of null entries, used to skip bitmap construction.
-
-    Returns:
-        A bit-packed validity buffer, or None when no entry is null.
-    """
+    """Build an Arrow validity bitmap for fixed-size arrays."""
     if not nulls:
         return None
     packed = pa.array(np.frombuffer(bytes(valid), dtype=np.uint8) != 0, type=pa.bool_())
@@ -125,23 +75,7 @@ def _validity(valid: bytearray, nulls: int) -> pa.Buffer | None:
 
 
 def _decimal_arrow(values: array[int], valid: bytearray, nulls: int) -> pa.Array:
-    """Wrap scaled int64 values as a little-endian Arrow decimal128 array.
-
-    Each int64 is sign-extended to 128 bits in a numpy staging buffer: the low
-    word is the value and the high word is ``0`` or ``-1``. Arrow then views the
-    raw bytes as ``Decimal(18, 6)`` with no float round trip.
-
-    Args:
-        values: Scaled decimal values buffered as int64.
-        valid: One validity byte per value.
-        nulls: Number of null values.
-
-    Returns:
-        Arrow decimal128 array with dtype ``ARROW_DECIMAL``.
-
-    Raises:
-        RuntimeError: If the host is not little-endian.
-    """
+    """Wrap scaled int64 values as a little-endian Arrow decimal128 array."""
     if sys.byteorder != "little":
         raise RuntimeError("decimal codec assumes a little-endian host")
     if not values:
@@ -172,14 +106,7 @@ class _DecimalBuffer:
         """Number of null rows."""
 
     def append(self, value: object) -> None:
-        """Append one decimal value or null.
-
-        Args:
-            value: Decimal field value, or None.
-
-        Raises:
-            TypeError: If the value is neither a Decimal nor None.
-        """
+        """Append one decimal value or null."""
         if value is None:
             self.values.append(0)
             self.valid.append(0)
@@ -216,14 +143,7 @@ class _IntBuffer:
         """Number of null rows."""
 
     def append(self, value: object) -> None:
-        """Append one int value or null.
-
-        Args:
-            value: Int field value, or None.
-
-        Raises:
-            TypeError: If the value is neither an int nor None.
-        """
+        """Append one int value or null."""
         if value is None:
             self.values.append(0)
             self.valid.append(0)
@@ -267,14 +187,7 @@ class _BoolBuffer:
         """Number of null rows."""
 
     def append(self, value: object) -> None:
-        """Append one bool value or null.
-
-        Args:
-            value: Bool field value, or None.
-
-        Raises:
-            TypeError: If the value is neither a bool nor None.
-        """
+        """Append one bool value or null."""
         if value is None:
             self.values.append(0)
             self.valid.append(0)
@@ -315,14 +228,7 @@ class _StrBuffer:
         """One value per row; None for null rows."""
 
     def append(self, value: object) -> None:
-        """Append one string value or null.
-
-        Args:
-            value: String field value, or None.
-
-        Raises:
-            TypeError: If the value is neither a string nor None.
-        """
+        """Append one string value or null."""
         if value is None:
             self.values.append(None)
             return
@@ -351,11 +257,7 @@ class _ListBuffer:
     """List column buffered as a child column plus cumulative int32 offsets."""
 
     def __init__(self, item: BufferFactory) -> None:
-        """Create an empty child buffer and offset array.
-
-        Args:
-            item: Factory for the list's item buffer.
-        """
+        """Create an empty child buffer and offset array."""
         self.item: ColumnBuffer = item()
         """Buffer holding every element across all rows."""
         self.offsets: array[int] = array("i", [0])
@@ -366,14 +268,7 @@ class _ListBuffer:
         """Number of null rows."""
 
     def append(self, value: object) -> None:
-        """Append one row's list value or null.
-
-        Args:
-            value: Sequence of elements, or None.
-
-        Raises:
-            TypeError: If the value is neither a sequence nor None.
-        """
+        """Append one row's list value or null."""
         if value is None:
             self.valid.append(0)
             self.nulls += 1
@@ -413,11 +308,7 @@ class _StructBuffer:
     """Struct column buffered as one child column per field."""
 
     def __init__(self, fields: tuple[tuple[str, BufferFactory], ...]) -> None:
-        """Create one child buffer per struct field.
-
-        Args:
-            fields: Field names paired with their buffer factories.
-        """
+        """Create one child buffer per struct field."""
         self.fields: tuple[tuple[str, ColumnBuffer], ...] = tuple(
             (name, factory()) for name, factory in fields
         )
@@ -428,15 +319,7 @@ class _StructBuffer:
         """Number of null rows."""
 
     def append(self, value: object) -> None:
-        """Append one struct value or null.
-
-        Args:
-            value: Struct instance, a positional tuple for the ``(bids, asks)``
-                convention, or None.
-
-        Raises:
-            TypeError: If the value is neither a struct-like object nor None.
-        """
+        """Append one struct value or null."""
         if value is None:
             self.valid.append(0)
             self.nulls += 1
@@ -476,18 +359,7 @@ class _StructBuffer:
 
 
 def _compile(info: ins.Type) -> BufferFactory:
-    """Compile a msgspec inspect type into a column buffer factory.
-
-    Args:
-        info: Inspect type of one model field or nested element.
-
-    Returns:
-        Factory creating a fresh buffer for that type.
-
-    Raises:
-        NotImplementedError: For unsupported msgspec types or a tuple that is
-            not the documented ``(bids, asks)`` pair.
-    """
+    """Compile a msgspec inspect type into a column buffer factory."""
     if isinstance(info, ins.DecimalType):
         return _DecimalBuffer
     if isinstance(info, ins.IntType):
@@ -521,11 +393,7 @@ def _compile(info: ins.Type) -> BufferFactory:
 
 
 class ColumnPlan(msgspec.Struct, frozen=True):
-    """Compiled column plan for one msgspec event model.
-
-    Holds the polars schema and one buffer factory per top-level field. A sink
-    partition calls :meth:`new_buffer` to get fresh, independent buffers.
-    """
+    """Compiled column plan for one msgspec event model."""
 
     schema: dict[str, pl.DataType]
     """Polars schema the assembled frame must match, in model field order."""
@@ -533,11 +401,7 @@ class ColumnPlan(msgspec.Struct, frozen=True):
     """Top-level field names paired with their buffer factories."""
 
     def new_buffer(self) -> "RowBuffer":
-        """Create a fresh row buffer for one partition.
-
-        Returns:
-            Empty row buffer matching this plan.
-        """
+        """Create a fresh row buffer for one partition."""
         return RowBuffer(self)
 
 
@@ -545,11 +409,7 @@ class RowBuffer:
     """Mutable per-partition buffer holding one column buffer per model field."""
 
     def __init__(self, plan: ColumnPlan) -> None:
-        """Create empty column buffers for every field in the plan.
-
-        Args:
-            plan: Compiled column plan for the model being buffered.
-        """
+        """Create empty column buffers for every field in the plan."""
         self._plan = plan
         self._columns: tuple[tuple[str, ColumnBuffer], ...] = tuple(
             (name, factory()) for name, factory in plan.fields
@@ -567,53 +427,26 @@ class RowBuffer:
         return self._plan.schema
 
     def append(self, event: msgspec.Struct) -> None:
-        """Append one event, routing each field into its column buffer.
-
-        Args:
-            event: Event instance matching the plan's model.
-        """
+        """Append one event, routing each field into its column buffer."""
         for name, column in self._columns:
             column.append(getattr(event, name))
         self.rows += 1
 
     def table(self) -> pa.Table:
-        """Assemble every column into an Arrow table in model field order.
-
-        Returns:
-            Table whose schema matches ``polars_schema`` for the model, with
-            Decimal(18, 6) and List(Struct) columns preserved.
-        """
+        """Assemble every column into an Arrow table in model field order."""
         return pa.table({name: column.arrow() for name, column in self._columns})
 
     def frame(self) -> pl.DataFrame:
-        """Assemble every column into Arrow arrays, then a polars frame.
-
-        Returns:
-            Frame whose schema and values match ``polars_schema`` for the model.
-        """
+        """Assemble every column into Arrow arrays, then a polars frame."""
         return cast("pl.DataFrame", pl.from_arrow(self.table()))
 
     def nbytes(self) -> int:
-        """Return the resident bytes retained while this buffer is open.
-
-        Returns:
-            Sum over the column buffers, including referenced string payloads.
-        """
+        """Return the resident bytes retained while this buffer is open."""
         return sys.getsizeof(self) + sum(column.nbytes() for _, column in self._columns)
 
 
 def compile_column_plan(model: type[msgspec.Struct]) -> ColumnPlan:
-    """Compile a model's msgspec type into a column plan.
-
-    Args:
-        model: msgspec Struct event model to compile.
-
-    Returns:
-        Plan holding the model's polars schema and one buffer factory per field.
-
-    Raises:
-        TypeError: If the model is not a msgspec Struct.
-    """
+    """Compile a model's msgspec type into a column plan."""
     info = ins.type_info(model)
     if not isinstance(info, ins.StructType):
         raise TypeError(f"event model must be a msgspec Struct: {model}")

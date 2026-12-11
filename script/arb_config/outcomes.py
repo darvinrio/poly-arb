@@ -1,19 +1,4 @@
-"""Hyperliquid three-way contest discovery and Polymarket fixture matching.
-
-``outcomeMeta`` lists HIP-4 outcomes as flat ids. A soccer three-way contest is
-a contiguous ``Participant2``, ``sportsContestDraw2``, ``Participant2`` triplet:
-ids ``n``, ``n+1``, ``n+2`` are the home participant, the draw and the away
-participant. Hyperliquid always lists the contest in home/away order, matching
-the Gamma event title, so a fixture joins its contest on the normalised
-``(home, away)`` pair — there is no orientation swap. The six tradeable coins
-are ``#<10 * outcome + side>`` with side ``0`` = YES and ``1`` = NO, so a
-triplet yields every coin without a second lookup.
-
-The live feed also interleaves standalone ``template fallback``/``other``
-outcomes between contests. Those share a participant with the neighbouring
-triplets, so requiring the middle outcome to be ``sportsContestDraw2`` (which
-every live three-way contest has) avoids inventing a phantom triplet.
-"""
+"""Hyperliquid three-way contest discovery and Polymarket fixture matching."""
 
 from typing import Final
 
@@ -65,27 +50,12 @@ class MatchError(Exception):
 
 
 def outcome_coin(outcome_id: int, side: int) -> str:
-    """Derive one Hyperliquid outcome coin from its id and side.
-
-    Args:
-        outcome_id: Outcome id, the triplet member.
-        side: ``0`` for YES, ``1`` for NO.
-
-    Returns:
-        The coin string, for example ``"#222400"``.
-    """
+    """Derive one Hyperliquid outcome coin from its id and side."""
     return f"#{10 * outcome_id + side}"
 
 
 def outcome_sides(outcome_id: int) -> TokenSide:
-    """Build the YES/NO coin pair for one outcome id.
-
-    Args:
-        outcome_id: Outcome id, the triplet member.
-
-    Returns:
-        The ``#<10 * id>`` (YES) and ``#<10 * id + 1>`` (NO) coins.
-    """
+    """Build the YES/NO coin pair for one outcome id."""
     return TokenSide(
         yes=outcome_coin(outcome_id, YES_SIDE),
         no=outcome_coin(outcome_id, NO_SIDE),
@@ -93,15 +63,7 @@ def outcome_sides(outcome_id: int) -> TokenSide:
 
 
 def _participant(outcome: HyperliquidOutcome) -> str | None:
-    """Extract a participant name from an outcome, if it is one.
-
-    Args:
-        outcome: Decoded ``outcomeMeta`` entry.
-
-    Returns:
-        The participant name without the ``participant:`` prefix, or ``None``
-        when the outcome is not a contest participant.
-    """
+    """Extract a participant name from an outcome, if it is one."""
     if outcome.name != CONTEST_PARTICIPANT:
         return None
     if not outcome.description.startswith(PARTICIPANT_PREFIX):
@@ -111,14 +73,7 @@ def _participant(outcome: HyperliquidOutcome) -> str | None:
 
 
 def build_contests(outcomes: list[HyperliquidOutcome]) -> list[HyperliquidContest]:
-    """Reconstruct every three-way contest from consecutive outcome ids.
-
-    Args:
-        outcomes: The decoded ``outcomeMeta`` outcomes in any order.
-
-    Returns:
-        Contests in ascending outcome-id order, one per matching triplet.
-    """
+    """Reconstruct every three-way contest from consecutive outcome ids."""
     by_id = {outcome.outcome: outcome for outcome in outcomes}
     contests: list[HyperliquidContest] = []
     for start_id in sorted(by_id):
@@ -147,22 +102,7 @@ def build_contests(outcomes: list[HyperliquidOutcome]) -> list[HyperliquidContes
 
 
 def _match(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch | None:
-    """Join one contest to a fixture on its normalised home/away pair.
-
-    Hyperliquid lists a contest in home/away order, the same direction as the
-    Gamma event title, so the join is deliberately one-way: a reversed pair is
-    a miss (the reviewer picks a triplet manually) rather than a silent swap. A
-    reversed near-miss is logged so an unexpected ordering is visible instead of
-    looking like a plain name mismatch.
-
-    Args:
-        contest: Reconstructed Hyperliquid contest.
-        fixture: Polymarket fixture with its Gamma home/away order.
-
-    Returns:
-        The match with home/away coins, or ``None`` when the names do not pair
-        exactly in venue order.
-    """
+    """Join one contest to a fixture on its normalised home/away pair."""
     home = normalize_team(fixture.home)
     away = normalize_team(fixture.away)
     first = normalize_team(contest.first)
@@ -191,20 +131,7 @@ def _match(contest: HyperliquidContest, fixture: Fixture) -> HyperliquidMatch | 
 
 
 def resolve_orientation(contest: HyperliquidContest, fixture: Fixture) -> bool | None:
-    """Decide whether a contest lists the fixture's home side first.
-
-    The automatic join and this check share :func:`normalize_team`, so names it
-    cannot resolve return ``None``. The review stage then asks the operator
-    which side is home instead of rejecting a deliberately chosen triplet.
-
-    Args:
-        contest: Reconstructed Hyperliquid contest.
-        fixture: Polymarket fixture with its Gamma home/away order.
-
-    Returns:
-        ``True`` when the contest lists home then away, ``False`` when it lists
-        them in reverse, or ``None`` when the names do not resolve.
-    """
+    """Decide whether a contest lists the fixture's home side first."""
     home = normalize_team(fixture.home)
     away = normalize_team(fixture.away)
     first = normalize_team(contest.first)
@@ -224,22 +151,7 @@ def match_from_contest(
     *,
     home_first: bool,
 ) -> HyperliquidMatch:
-    """Orient an operator-chosen contest onto a fixture's home/away slots.
-
-    The operator's choice is authoritative: the only decision left is whether
-    the contest lists the fixture's home side first. A reversed listing still
-    assigns the right coins to the fixture's own slots.
-
-    Args:
-        contest: The contest the operator picked.
-        fixture: Polymarket fixture with its Gamma home/away order, used only to
-            name the fixture when a reversed listing is logged.
-        home_first: True when ``contest.first`` is the fixture's home side,
-            False when it is the away side.
-
-    Returns:
-        The match oriented to the fixture's home and away slots.
-    """
+    """Orient an operator-chosen contest onto a fixture's home/away slots."""
     if home_first:
         return HyperliquidMatch(
             start_id=contest.start_id,
@@ -267,18 +179,7 @@ def match_from_contest(
 
 
 def contest_by_start_id(contests: list[HyperliquidContest], start_id: int) -> HyperliquidContest:
-    """Find a reconstructed contest by its first outcome id.
-
-    Args:
-        contests: Reconstructed contests, as returned by :func:`build_contests`.
-        start_id: The contest's first outcome id.
-
-    Returns:
-        The matching contest.
-
-    Raises:
-        MatchError: If no contest starts at that id.
-    """
+    """Find a reconstructed contest by its first outcome id."""
     for contest in contests:
         if contest.start_id == start_id:
             return contest
@@ -289,17 +190,7 @@ def pair_fixtures(
     fixtures: list[Fixture],
     contests: list[HyperliquidContest],
 ) -> list[Pairing]:
-    """Match every fixture against the reconstructed contests.
-
-    Args:
-        fixtures: Polymarket fixtures in display order.
-        contests: Hyperliquid contests from :func:`build_contests`.
-
-    Returns:
-        One pairing per fixture, in input order. A single candidate is a match;
-        zero or several candidates leave the Hyperliquid side unresolved and
-        carry the candidate start ids for the reviewer.
-    """
+    """Match every fixture against the reconstructed contests."""
     pairings: list[Pairing] = []
     for fixture in fixtures:
         matches = [match for contest in contests if (match := _match(contest, fixture)) is not None]
@@ -325,17 +216,7 @@ def pair_fixtures(
 
 
 def fetch_outcome_meta(client: httpx.Client) -> list[HyperliquidOutcome]:
-    """Fetch the Hyperliquid outcome catalogue.
-
-    Args:
-        client: HTTP client used for the request.
-
-    Returns:
-        Every decoded ``outcomeMeta`` outcome.
-
-    Raises:
-        HyperliquidError: If the request fails or the body does not decode.
-    """
+    """Fetch the Hyperliquid outcome catalogue."""
     try:
         response = client.post(INFO_URL, json=_OUTCOME_META_REQUEST, timeout=TIMEOUT_S)
     except httpx.HTTPError as exc:
@@ -351,9 +232,5 @@ def fetch_outcome_meta(client: httpx.Client) -> list[HyperliquidOutcome]:
 
 
 def make_client() -> httpx.Client:
-    """Build the Hyperliquid info HTTP client.
-
-    Returns:
-        A plain client; :data:`INFO_URL` is absolute.
-    """
+    """Build the Hyperliquid info HTTP client."""
     return httpx.Client()

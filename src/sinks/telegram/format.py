@@ -1,10 +1,4 @@
-"""Pure Telegram text rendering shared by the arb alert formatters.
-
-The helpers here know nothing about configs, credentials or the Bot API: they
-take resolved leg values, render fixed-width columns and escape the result for
-Telegram's ``parse_mode=HTML``. Callers put the returned ``<pre>`` block under
-their own escaped header line.
-"""
+"""Pure Telegram text rendering shared by the arb alert formatters."""
 
 import html
 from collections.abc import Sequence
@@ -44,51 +38,22 @@ class LegRow(NamedTuple):
 
 
 def escape_text(text: str) -> str:
-    """Escape dynamic text for a Telegram HTML message.
-
-    Args:
-        text: Plain text that may contain ``&``, ``<`` or ``>``.
-
-    Returns:
-        The same text with HTML-significant characters escaped.
-    """
+    """Escape dynamic text for a Telegram HTML message."""
     return html.escape(text, quote=False)
 
 
 def venue_label(venue: str) -> str:
-    """Map a venue to its two-letter table label.
-
-    Args:
-        venue: Venue name from an event or a resolved config.
-
-    Returns:
-        ``PM``/``HL`` for known venues, or an uppercase prefix for anything else.
-    """
+    """Map a venue to its two-letter table label."""
     return VENUE_LABELS.get(venue, venue.upper()[:2])
 
 
 def _amount(value: Decimal | None, decimals: int) -> str:
-    """Format one optional decimal at a fixed precision.
-
-    Args:
-        value: Value to format, or None when unknown.
-        decimals: Number of decimal places.
-
-    Returns:
-        The fixed-precision text, or ``-`` for an unknown value.
-    """
+    """Format one optional decimal at a fixed precision."""
     return NO_VALUE if value is None else f"{value:.{decimals}f}"
 
 
 def _row_text(row: LegRow) -> str:
-    """Render one padded, unescaped table row.
-
-    Args:
-        row: Leg values to render.
-
-    Returns:
-        A fixed-width row with all six columns populated.
-    """
+    """Render one padded, unescaped table row."""
     name = row.name
     if len(name) > NAME_WIDTH:
         name = f"{name[: NAME_WIDTH - len(_ELLIPSIS)]}{_ELLIPSIS}"
@@ -110,17 +75,7 @@ def render_leg_table(
     total_usd: Decimal | None,
     total_latency_ms: int | None = None,
 ) -> str:
-    """Render one row per leg plus a ``TOTAL`` row inside a ``<pre>`` block.
-
-    Args:
-        rows: Legs in display order, already named and venue-labelled.
-        total_shares: Pair size used on every unit-weight leg.
-        total_usd: Sum of the legs' notionals.
-        total_latency_ms: Slowest book latency, or None when legs carry none.
-
-    Returns:
-        The escaped table, ready to append to a Telegram HTML message.
-    """
+    """Render one row per leg plus a ``TOTAL`` row inside a ``<pre>`` block."""
     total = LegRow(
         name=_TOTAL_NAME,
         venue="",

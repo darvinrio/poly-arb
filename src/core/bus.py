@@ -8,14 +8,7 @@ from loguru import logger
 
 
 class EventBus:
-    """Event Bus for publishing and subscribing to events.
-
-    Matching stays exact-type: a queue receives an event only when its filter is
-    ``None`` or contains ``type(event)``. Publish-side counters make drops
-    visible without changing that contract; an event with no matching queue is
-    dead-lettered and logged once per event type so a missing subscription shows
-    up in the logs without flooding them.
-    """
+    """Event Bus for publishing and subscribing to events."""
 
     def __init__(self) -> None:
         """Initialize with no subscribers and zeroed counters."""
@@ -32,15 +25,7 @@ class EventBus:
         return cast("asyncio.Queue[T]", q)
 
     def publish(self, event: object) -> None:
-        """Publish an event to all subscribed queues.
-
-        A queue matches when its filter is ``None`` or contains the event's exact
-        type. When no queue matches, the event is counted as dead-lettered and
-        logged at DEBUG once for that event type.
-
-        Args:
-            event: Event instance to deliver.
-        """
+        """Publish an event to all subscribed queues. Exact-type match only."""
         self._published += 1
         delivered = False
         for q, types in self._queues:
@@ -57,14 +42,7 @@ class EventBus:
             logger.debug("bus event has no subscriber: {}", event_type.__name__)
 
     def stats(self) -> dict[str, int]:
-        """Return the bus counters and the current subscriber count.
-
-        Returns:
-            A dict with ``published``, ``delivered`` (queue deliveries, so one
-            event fanned out to three queues counts three), ``dead_lettered``
-            (events with no matching queue) and ``subscribers`` (registered
-            queues).
-        """
+        """Return the bus counters and the current subscriber count."""
         return {
             "published": self._published,
             "delivered": self._delivered,

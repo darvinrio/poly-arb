@@ -1,14 +1,4 @@
-"""Polymarket Gamma discovery for upcoming three-way soccer fixtures.
-
-The Gamma events endpoint is paged by end date, but ``event.startDate`` is the
-market's creation time, not kickoff: a Champions League game listed weeks in
-advance has an old ``startDate`` and a current ``endDate``. The window filter
-therefore uses ``end_date_min``/``end_date_max`` and the kickoff itself is read
-from each moneyline market's ``gameStartTime``.
-
-Every event is reduced to six labelled Polymarket tokens — home win YES/NO, draw
-YES/NO and away win YES/NO — or reported as a skipped event with a reason.
-"""
+"""Polymarket Gamma discovery for upcoming three-way soccer fixtures."""
 
 import re
 import unicodedata
@@ -103,18 +93,7 @@ class DiscoveryError(Exception):
 
 
 def normalize_team(name: str) -> str:
-    """Normalise a team name for equality checks.
-
-    The name is case-folded, transliterated to ASCII, reduced to lowercase
-    alphanumeric tokens and stripped of common trailing club designators, so
-    ``"Fenerbahçe SK"`` and ``"Fenerbahce"`` compare equal.
-
-    Args:
-        name: Raw team name from Gamma or Hyperliquid.
-
-    Returns:
-        The normalised comparison key; empty when the name has no tokens.
-    """
+    """Normalise a team name for equality checks."""
     folded = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode("ascii")
     tokens = re.findall(r"[a-z0-9]+", folded.casefold())
     while len(tokens) > 1 and tokens[-1] in _CLUB_SUFFIXES:
@@ -123,18 +102,7 @@ def normalize_team(name: str) -> str:
 
 
 def classify_slot(group_item_title: str, home: str, away: str) -> str | None:
-    """Classify one moneyline submart into its fixture slot.
-
-    Args:
-        group_item_title: The submart's ``groupItemTitle`` (team name or
-            ``"Draw (A vs. B)"``).
-        home: Raw home team name from the event title.
-        away: Raw away team name from the event title.
-
-    Returns:
-        ``"home_win"``, ``"draw"``, ``"away_win"`` or ``None`` when the title
-        matches neither team.
-    """
+    """Classify one moneyline submart into its fixture slot."""
     title = group_item_title.strip()
     if title.casefold().startswith(_DRAW_PREFIX):
         return "draw"
@@ -147,42 +115,17 @@ def classify_slot(group_item_title: str, home: str, away: str) -> str | None:
 
 
 def metadata_url(token_id: str) -> str:
-    """Build the CLOB API URL that reports one token's execution metadata.
-
-    Args:
-        token_id: Decimal ERC-1155 position id.
-
-    Returns:
-        The public ``GET /book`` URL for the token.
-    """
+    """Build the CLOB API URL that reports one token's execution metadata."""
     return f"{CLOB_BASE_URL}{BOOK_PATH}?token_id={token_id}"
 
 
 def event_url(slug: str) -> str:
-    """Build the human-readable Polymarket event page URL.
-
-    Args:
-        slug: Gamma event slug.
-
-    Returns:
-        The public event URL.
-    """
+    """Build the human-readable Polymarket event page URL."""
     return f"{POLYMARKET_EVENT_URL}/{slug}"
 
 
 def _json_string_list(raw: str | None, what: str) -> list[str]:
-    """Decode a Gamma field that carries a JSON array as a string.
-
-    Args:
-        raw: Raw JSON text from Gamma (for example ``clobTokenIds``).
-        what: Field description used in the error message.
-
-    Returns:
-        The decoded string array.
-
-    Raises:
-        DiscoveryError: If the field is absent or not a JSON string array.
-    """
+    """Decode a Gamma field that carries a JSON array as a string."""
     if raw is None:
         raise DiscoveryError(f"{what} is missing")
     try:
@@ -193,19 +136,7 @@ def _json_string_list(raw: str | None, what: str) -> list[str]:
 
 
 def _token_side(market: GammaMarket, market_title: str) -> TokenSide:
-    """Map a submart's YES and NO token ids by outcome name.
-
-    Args:
-        market: The decoded Gamma submart.
-        market_title: The submart title used in error messages.
-
-    Returns:
-        The YES/NO token pair.
-
-    Raises:
-        DiscoveryError: If outcomes are not exactly ``Yes`` and ``No`` or the
-            two arrays do not line up.
-    """
+    """Map a submart's YES and NO token ids by outcome name."""
     outcomes = _json_string_list(market.outcomes, f"market {market_title!r} outcomes")
     token_ids = _json_string_list(market.clob_token_ids, f"market {market_title!r} clobTokenIds")
     if len(outcomes) != 2 or len(token_ids) != 2:
@@ -222,18 +153,7 @@ def _token_side(market: GammaMarket, market_title: str) -> TokenSide:
 
 
 def _parse_time(raw: str, what: str) -> datetime:
-    """Parse one Gamma timestamp into an aware UTC datetime.
-
-    Args:
-        raw: Timestamp text such as ``"2026-11-04 17:45:00+00"``.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed UTC datetime.
-
-    Raises:
-        DiscoveryError: If the text is not a parseable timestamp.
-    """
+    """Parse one Gamma timestamp into an aware UTC datetime."""
     try:
         parsed = datetime.fromisoformat(raw)
     except ValueError:
@@ -244,34 +164,12 @@ def _parse_time(raw: str, what: str) -> datetime:
 
 
 def _iso_utc(value: datetime) -> str:
-    """Render an aware datetime as a compact UTC ISO string.
-
-    Args:
-        value: Timestamp to render.
-
-    Returns:
-        Text such as ``"2026-11-04T17:45:00Z"``.
-    """
+    """Render an aware datetime as a compact UTC ISO string."""
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
 def _kickoff(markets: list[GammaMarket], event: GammaEvent) -> datetime:
-    """Read the fixture kickoff from a moneyline market, then the event.
-
-    ``gameStartTime`` is the actual kickoff. ``endDate`` is only a last-resort
-    fallback: it is normally identical but can lag or lead the kickoff in stale
-    data, so using it is logged rather than silent.
-
-    Args:
-        markets: The event's moneyline markets.
-        event: The owning event, whose ``endDate`` is the fallback.
-
-    Returns:
-        The parsed kickoff in UTC.
-
-    Raises:
-        DiscoveryError: If neither source carries a timestamp.
-    """
+    """Read the fixture kickoff from a moneyline market, then the event."""
     for market in markets:
         if market.game_start_time:
             return _parse_time(market.game_start_time, "gameStartTime")
@@ -286,18 +184,7 @@ def _kickoff(markets: list[GammaMarket], event: GammaEvent) -> datetime:
 
 
 def build_fixture(event: GammaEvent) -> Fixture:
-    """Reduce one Gamma event to a three-way fixture.
-
-    Args:
-        event: The decoded Gamma event.
-
-    Returns:
-        The fixture with six labelled Polymarket tokens.
-
-    Raises:
-        DiscoveryError: If the event is closed, not a moneyline event, lacks one
-            of the three slots, or a market is not accepting orders.
-    """
+    """Reduce one Gamma event to a three-way fixture."""
     if event.closed or event.archived:
         raise DiscoveryError("event is closed or archived")
     if not event.active:
@@ -352,14 +239,7 @@ def build_fixture(event: GammaEvent) -> Fixture:
 def collect_fixtures(
     events: list[GammaEvent],
 ) -> tuple[list[Fixture], list[SkippedEvent]]:
-    """Classify every event, keeping fixtures and reporting skipped events.
-
-    Args:
-        events: Decoded Gamma events from :func:`fetch_events`.
-
-    Returns:
-        The fixtures sorted by kickoff, and the skipped events in input order.
-    """
+    """Classify every event, keeping fixtures and reporting skipped events."""
     fixtures: list[Fixture] = []
     skipped: list[SkippedEvent] = []
     for event in events:
@@ -378,22 +258,7 @@ def _page_window(
     start: datetime,
     end: datetime,
 ) -> tuple[list[GammaEvent], bool]:
-    """Page one date window, stopping at Gamma's offset cap.
-
-    Args:
-        client: HTTP client bound to :data:`GAMMA_BASE_URL`.
-        tag: Gamma tag slug, normally ``"soccer"``.
-        start: Inclusive window start (``end_date_min``).
-        end: Inclusive window end (``end_date_max``).
-
-    Returns:
-        The decoded events in page order, and whether the offset cap truncated
-        the result before an empty page.
-
-    Raises:
-        DiscoveryError: If Gamma returns an unexpected status or an undecodable
-            body.
-    """
+    """Page one date window, stopping at Gamma's offset cap."""
     events: list[GammaEvent] = []
     offset = 0
     while offset <= GAMMA_MAX_OFFSET:
@@ -435,28 +300,7 @@ def _collect_window(
     end: datetime,
     depth: int,
 ) -> list[GammaEvent]:
-    """Collect one date window, splitting it when the offset cap is reached.
-
-    A busy soccer week exceeds Gamma's 2000-event offset ceiling, so a single
-    paged read silently misses the tail of the window. Splitting the window in
-    half keeps every request under the cap while preserving the documented
-    date-range query.
-
-    Args:
-        client: HTTP client bound to :data:`GAMMA_BASE_URL`.
-        tag: Gamma tag slug, normally ``"soccer"``.
-        start: Inclusive window start.
-        end: Inclusive window end.
-        depth: Current split depth.
-
-    Returns:
-        Every decoded event in the window; the halves may overlap at their
-        shared boundary and are deduplicated by the caller.
-
-    Raises:
-        DiscoveryError: If Gamma returns an unexpected status or an undecodable
-            body.
-    """
+    """Collect one date window, splitting it when the offset cap is reached."""
     events, truncated = _page_window(client, tag=tag, start=start, end=end)
     if not truncated:
         return events
@@ -481,20 +325,7 @@ def fetch_events(
     days: int,
     now: datetime,
 ) -> list[GammaEvent]:
-    """Fetch soccer events whose end date falls inside the window.
-
-    Args:
-        client: HTTP client bound to :data:`GAMMA_BASE_URL`.
-        tag: Gamma tag slug, normally ``"soccer"``.
-        days: Number of days ahead to include.
-        now: Current UTC time, used as the window start.
-
-    Returns:
-        Every decoded event in the window, deduplicated by slug in page order.
-
-    Raises:
-        DiscoveryError: If Gamma returns a non-200 or an undecodable body.
-    """
+    """Fetch soccer events whose end date falls inside the window."""
     collected = _collect_window(
         client,
         tag=tag,
@@ -509,9 +340,5 @@ def fetch_events(
 
 
 def make_client() -> httpx.Client:
-    """Build the Gamma HTTP client used by the discover command.
-
-    Returns:
-        A client bound to :data:`GAMMA_BASE_URL`.
-    """
+    """Build the Gamma HTTP client used by the discover command."""
     return httpx.Client(base_url=GAMMA_BASE_URL)

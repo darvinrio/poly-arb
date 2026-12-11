@@ -1,9 +1,4 @@
-"""Entry point: ingest both venues into one parquet tree, driven by a TOML config.
-
-Loads the TOML config (Polymarket token ids and Hyperliquid outcome encodings as
-independent lists), validates it fail-fast, logs the hard-coded limit warnings,
-and either stops there (``--dry-run``) or composes the dual-venue services.
-"""
+"""Entry point: ingest both venues into one parquet tree, driven by a TOML config."""
 
 import argparse
 import asyncio
@@ -47,23 +42,12 @@ _ID_PREVIEW_CHARS: Final = 16
 
 
 def _preview(ids: Sequence[str]) -> str:
-    """Format ids for logging, truncating each to ``_ID_PREVIEW_CHARS`` with an ellipsis.
-
-    Args:
-        ids: Resolved ids of one venue.
-
-    Returns:
-        Comma-joined preview, e.g. ``1054246572445545…, 3494535839969406…``.
-    """
+    """Format ids for logging, truncating each to ``_ID_PREVIEW_CHARS`` with an ellipsis."""
     return ", ".join(i if len(i) <= _ID_PREVIEW_CHARS else f"{i[:_ID_PREVIEW_CHARS]}…" for i in ids)
 
 
 def _log_dry_run(resolved: ResolvedIngest) -> None:
-    """Log the resolved ingest inputs so the config state is human-verifiable.
-
-    Args:
-        resolved: Validated, deduped and normalized venue id lists.
-    """
+    """Log the resolved ingest inputs so the config state is human-verifiable."""
     logger.info(
         "polymarket: {} asset(s): {}",
         len(resolved.polymarket_assets),
@@ -83,17 +67,7 @@ def _wire(
     bucket_s: int = DEFAULT_PARTITION_S,
     flush_interval_s: int = DEFAULT_FLUSH_INTERVAL_S,
 ) -> list[Service]:
-    """Compose the dual-venue ingest pipeline: one bus, one sink, four venue services.
-
-    Args:
-        resolved: Validated, deduped and normalized venue id lists.
-        flush_rows: Sink-wide buffered-row budget before a flush-all.
-        bucket_s: Partition bucket width in seconds for the ``bucket=`` folder.
-        flush_interval_s: Closed-bucket sweep cadence in seconds.
-
-    Returns:
-        Services in start order; ``run_all`` shuts them down in reverse.
-    """
+    """Compose the dual-venue ingest pipeline: one bus, one sink, four venue services."""
     bus = EventBus()
     sink = ParquetSink(
         bus,
@@ -118,14 +92,7 @@ def _wire(
 
 
 def main(argv: list[str]) -> None:
-    """Load and validate the config; with ``--dry-run`` log the resolved ids, else run ingest.
-
-    Args:
-        argv: Config path plus optional flags (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: Exit 1 on a malformed config.
-    """
+    """Load and validate the config; with ``--dry-run`` log the resolved ids, else run ingest."""
     setup_logging("ingest")
     parser = argparse.ArgumentParser(usage=USAGE)
     parser.add_argument("config", type=Path, help="Path to the ingest TOML config")

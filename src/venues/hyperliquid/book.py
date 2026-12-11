@@ -22,28 +22,12 @@ HEALTH_LOG_INTERVAL_MS: Final = 60_000
 
 
 def _sorted_prices(levels: dict[Decimal, Decimal], descending: bool) -> list[Decimal]:
-    """List the prices of one book side in exchange order.
-
-    Args:
-        levels: Current size per price for one side of the book.
-        descending: Sort bids descending (True) or asks ascending (False).
-
-    Returns:
-        Prices sorted best-first, matching the order removal indices refer to.
-    """
+    """List the prices of one book side in exchange order."""
     return [price for price, _ in sorted(levels.items(), key=lambda i: i[0], reverse=descending)]
 
 
 def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLevel]:
-    """Render a level map as a sorted list of price/size pairs.
-
-    Args:
-        levels: Current size per price for one side of the book.
-        descending: Sort bids descending (True) or asks ascending (False).
-
-    Returns:
-        Sorted non-zero levels, best price first.
-    """
+    """Render a level map as a sorted list of price/size pairs."""
     return [
         BookLevel(price=price, size=size)
         for price, size in sorted(levels.items(), key=lambda item: item[0], reverse=descending)
@@ -51,16 +35,7 @@ def _snapshot(levels: dict[Decimal, Decimal], descending: bool) -> list[BookLeve
 
 
 def _side_drift(maintained: dict[Decimal, Decimal], snapshot: list[WsLevel], side: str) -> str:
-    """Compare one maintained side against an exchange snapshot.
-
-    Args:
-        maintained: Currently maintained size per price for the side.
-        snapshot: Exchange-sent full levels for the side.
-        side: Side name for the drift message, ``bids`` or ``asks``.
-
-    Returns:
-        A human-readable drift summary, or an empty string when the sides agree.
-    """
+    """Compare one maintained side against an exchange snapshot."""
     candidate = {level.px: level.sz for level in snapshot}
     if candidate == maintained:
         return ""
@@ -88,14 +63,7 @@ class OutcomeBookService(Publisher, Subscriber):
     PUBLISHES: ServiceMessages = (Book,)
 
     def __init__(self, coins: list[str], bus: EventBus) -> None:
-        """Store subscribed coins, subscribe to stamped feed events and start with empty books.
-
-        Args:
-            coins: Outcome coins in encoded form (e.g. ``#19251``) whose books
-                we maintain.
-            bus: Event bus carrying stamped feed events; this service subscribes
-                to its own feed-event queue and publishes full Book updates back.
-        """
+        """Store subscribed coins, subscribe to stamped feed events and start with empty books."""
         self._coins = frozenset(coins)
         super().__init__(bus)
         self._queue: asyncio.Queue[FeedEvent] = self.subscribe(
@@ -116,45 +84,23 @@ class OutcomeBookService(Publisher, Subscriber):
 
     @property
     def last_book_ts_ms(self) -> int:
-        """Epoch milliseconds of the most recently published book, or 0 when none was published.
-
-        Returns:
-            The newest ``received_ts_ms`` across every coin's last published book.
-        """
+        """Epoch milliseconds of the most recently published book, or 0 when none was published."""
         return max(self._last_book_ts_ms.values(), default=0)
 
     @property
     def stale_assets(self) -> frozenset[str]:
-        """Coins whose book is missing, unprimed or rejected as crossed.
-
-        Returns:
-            The coins downstream must not price from until a fresh snapshot primes them.
-        """
+        """Coins whose book is missing, unprimed or rejected as crossed. Do not price these."""
         return frozenset(
             coin for coin in self._coins if coin not in self._primed or coin in self._crossed
         )
 
     async def run(self) -> None:
-        """Pump stamped feed events from the bus into book state until cancelled.
-
-        The queue is type-filtered to stamped feed events, so no other bus
-        traffic reaches book state.
-        """
+        """Pump stamped feed events from the bus into book state until cancelled."""
         while True:
             self.handle_event(await self._queue.get())
 
     def handle_event(self, event: FeedEvent) -> None:
-        """Apply a stamped feed event to the book state.
-
-        Args:
-            event: Stamped l2 snapshot, l2 delta or l2Book snapshot.
-
-        The first event for a coin on a new connection (startup or reconnect)
-        clears the coin: its state still reflects the previous connection and
-        every delta on the old connection is stale. The fresh snapshot that
-        follows primes the state; deltas are dropped until it arrives, so no
-        delta is ever applied to an unknown baseline.
-        """
+        """Apply a stamped feed event to the book state."""
         coin = event.coin
         if coin not in self._coins:
             logger.debug("{} event for unsubscribed coin {}", type(event).__name__, coin)
@@ -170,19 +116,7 @@ class OutcomeBookService(Publisher, Subscriber):
             self._apply_snapshot(event)
 
     def _apply_snapshot(self, event: StampedL2Snapshot | StampedL2BookSnapshot) -> None:
-        """Diff, replace and publish the book for a full snapshot.
-
-        Args:
-            event: Stamped snapshot from the l2 or l2Book channel.
-
-        The l2Book channel is our drift prevention: a mismatch between the
-        exchange snapshot and the state we maintain from deltas means our
-        parser drifted, so we count it and leave a debug line, then replace.
-        A snapshot older than the last applied event would move the book
-        backwards and resurrect removed levels, so it only increments the
-        stale counter and is otherwise ignored. The first snapshot for a coin
-        after a reset primes the state and is never compared.
-        """
+        """Diff, replace and publish the book for a full snapshot."""
         coin = event.coin
         if coin in self._primed and event.time < self._last_applied_time[coin]:
             self._stale_snapshots[coin] += 1
@@ -220,22 +154,7 @@ class OutcomeBookService(Publisher, Subscriber):
         self._finish(coin, event)
 
     def _apply_delta(self, event: StampedL2Update) -> None:
-        """Apply removals then upserts for one coin and publish the changed book.
-
-        Args:
-            event: Stamped l2 delta whose ``removals`` index the pre-update
-                sorted sides (bids desc / asks asc, 0-based) and whose
-                ``upserts`` set or clear (size 0) price levels.
-
-        A delta for an unprimed coin belongs to no known baseline and is
-        dropped; the next l2 snapshot primes the state. A delta older than the
-        last applied event is also dropped, so the maintained state only moves
-        forward. An all-empty delta is a heartbeat: the book is unchanged, so
-        nothing is applied or published. A removal index outside the maintained
-        side means the index space no longer matches the venue's book, so the
-        coin is cleared and unprimed rather than keeping a level the venue has
-        already deleted; it prices again only after a fresh snapshot.
-        """
+        """Apply removals then upserts for one coin and publish the changed book."""
         coin = event.coin
         if coin not in self._primed:
             self._dropped_deltas[coin] += 1
@@ -296,18 +215,7 @@ class OutcomeBookService(Publisher, Subscriber):
         self._finish(coin, event)
 
     def _finish(self, coin: str, event: FeedEvent) -> None:
-        """Validate top of book, then publish or clear a crossed state.
-
-        Args:
-            coin: Coin whose book was just updated.
-            event: Triggering stamped event.
-
-        A crossed book (best bid strictly above best ask) is never published:
-        downstream pricing must not see a state the venue cannot produce. The
-        levels are cleared, the coin is unprimed so later deltas cannot rebuild
-        it, and the crossing is logged once per transition. Recovery is logged
-        once when a later snapshot produces an uncrossed book.
-        """
+        """Validate top of book, then publish or clear a crossed state."""
         crossed = self._crossed_top(coin)
         if crossed is not None:
             best_bid, best_ask = crossed
@@ -330,17 +238,7 @@ class OutcomeBookService(Publisher, Subscriber):
         self._publish(coin, event)
 
     def _crossed_top(self, coin: str) -> tuple[Decimal, Decimal] | None:
-        """Return the crossing top of book for one coin when it is crossed.
-
-        Args:
-            coin: Coin whose maintained levels are checked.
-
-        Returns:
-            ``(best_bid, best_ask)`` when both sides exist and the bid is above
-            the ask, otherwise None. A locked top (bid equal to ask) is not
-            treated as crossed: the venue publishes that state transiently and
-            its top ask is still the price a buyer would pay.
-        """
+        """Return the crossing top of book for one coin when it is crossed."""
         bids = self._bids[coin]
         asks = self._asks[coin]
         if not bids or not asks:
@@ -352,27 +250,13 @@ class OutcomeBookService(Publisher, Subscriber):
         return best_bid, best_ask
 
     def _clear_levels(self, coin: str) -> None:
-        """Drop one coin's levels and require a fresh snapshot to prime them again.
-
-        Args:
-            coin: Coin whose maintained state is discarded.
-        """
+        """Drop one coin's levels and require a fresh snapshot to prime them again."""
         self._bids[coin].clear()
         self._asks[coin].clear()
         self._primed.discard(coin)
 
     def _publish(self, coin: str, event: FeedEvent) -> None:
-        """Build, publish and health-log the full book for one coin.
-
-        Args:
-            coin: Coin whose book was just updated.
-            event: Triggering stamped event, whose transport stamps propagate
-                into the published book.
-
-        ``timestamp_ms`` never moves backwards: a snapshot or delta at an older
-        venue time is rejected before this point, and the published value is
-        clamped against the previous publish as a second guard.
-        """
+        """Build, publish and health-log the full book for one coin."""
         timestamp_ms = max(event.time, self._last_publish_time[coin])
         self._last_publish_time[coin] = timestamp_ms
         self._last_book_ts_ms[coin] = event.received_ts_ms
@@ -389,8 +273,7 @@ class OutcomeBookService(Publisher, Subscriber):
         self.publish(book)
         best_bid = book.bids[0] if book.bids else None
         best_ask = book.asks[0] if book.asks else None
-        # Per-book trace disabled: it duplicates the parquet record and adds
-        # event-loop cost at live rates. Uncomment for a local diagnosis.
+        # Disabled trace. Uncomment for a local diagnosis.
         # logger.debug(
         #     "outcome_book conn={} seq={} received_ts={} coin={} bids={} asks={} "
         #     "best_bid={} best_ask={}",
@@ -408,14 +291,7 @@ class OutcomeBookService(Publisher, Subscriber):
     def _health_log(
         self, coin: str, event: FeedEvent, best_bid: BookLevel | None, best_ask: BookLevel | None
     ) -> None:
-        """Emit at most one INFO book-health line per coin per interval.
-
-        Args:
-            coin: Coin the published book belongs to.
-            event: Triggering stamped event, supplying the arrival time.
-            best_bid: Current best bid level, or None when the side is empty.
-            best_ask: Current best ask level, or None when the side is empty.
-        """
+        """Emit at most one INFO book-health line per coin per interval."""
         now_ms = event.received_ts_ms
         last_ms = self._last_health_ms[coin]
         if last_ms and now_ms - last_ms < HEALTH_LOG_INTERVAL_MS:

@@ -40,12 +40,7 @@ class FeedProtocolError(Exception):
 
 
 class _EventTag(msgspec.Struct, frozen=True):
-    """Minimal envelope shape used to classify one raw feed item.
-
-    ``event_type`` identifies documented events; ``channel`` catches a
-    subscription error envelope. Both are optional so a partial or malformed
-    item still decodes far enough to be classified instead of guessed at.
-    """
+    """Minimal envelope shape used to classify one raw feed item."""
 
     event_type: str = ""
     channel: str = ""
@@ -54,11 +49,7 @@ class _EventTag(msgspec.Struct, frozen=True):
 
 
 def _now_ms() -> int:
-    """Return the local epoch time in milliseconds.
-
-    Returns:
-        Current epoch milliseconds, matching the feed arrival-stamp convention.
-    """
+    """Return the local epoch time in milliseconds."""
     return time.time_ns() // 1_000_000
 
 
@@ -75,15 +66,7 @@ class ClobMarketFeed(Publisher, Subscriber):
     )
 
     def __init__(self, asset_ids: Sequence[str], bus: EventBus) -> None:
-        """Store the asset ids to subscribe to and wire the feed to the bus.
-
-        Args:
-            asset_ids: ERC-1155 token ids to stream order books for.
-            bus: Event bus to publish stamped feed events to.
-
-        Raises:
-            ValueError: If no asset ids are given.
-        """
+        """Store the asset ids to subscribe to and wire the feed to the bus."""
         if not asset_ids:
             raise ValueError("at least one asset id is required")
         super().__init__(bus)
@@ -98,46 +81,21 @@ class ClobMarketFeed(Publisher, Subscriber):
 
     @property
     def last_message_ts_ms(self) -> int:
-        """Epoch milliseconds of the most recent websocket message, or 0 before the first.
-
-        Returns:
-            Arrival timestamp of the newest message, including pongs and errors.
-        """
+        """Epoch milliseconds of the most recent websocket message, or 0 before the first."""
         return self._last_message_ts_ms
 
     @property
     def last_book_ts_ms(self) -> int:
-        """Venue milliseconds of the most recent ``book`` event, or 0 before the first.
-
-        Returns:
-            The newest ``book`` timestamp seen on this feed.
-        """
+        """Venue milliseconds of the most recent ``book`` event, or 0 before the first."""
         return self._last_book_ts_ms
 
     @property
     def acked_assets(self) -> frozenset[str]:
-        """Assets that delivered data on the current connection.
-
-        The market channel has no separate subscription-ack frame, so the first
-        ``book`` snapshot, ``price_change`` or ``tick_size_change`` for an asset
-        is its practical ack.
-
-        Returns:
-            Assets seen since the current connection opened.
-        """
+        """Assets that delivered data on the current connection."""
         return frozenset(self._acked_assets)
 
     async def run(self) -> None:
-        """Connect, subscribe and stream events until cancelled, reconnecting with backoff.
-
-        On any websocket, OS-level or protocol failure the feed waits out an
-        exponential backoff (reset after a stable connection) and resubscribes;
-        the fresh book snapshots on reconnect rebuild the book state. Each
-        successful connection gets a fresh ``conn_id`` and restarts the
-        ``seq_id`` counter at 0, so stamped events identify the connection they
-        arrived on. A malformed batch, a subscription error and a pong deadline
-        all close the connection instead of leaving a half-live feed running.
-        """
+        """Connect, subscribe and stream events until cancelled, reconnecting with backoff."""
         backoff = RECONNECT_START_S
         while True:
             connected_at = time.monotonic()
@@ -181,27 +139,14 @@ class ClobMarketFeed(Publisher, Subscriber):
             self._resync.get_nowait()
 
     async def _subscribe(self, ws: ClientConnection) -> None:
-        """Send the market-channel subscription request.
-
-        Args:
-            ws: The websocket connection to subscribe on.
-        """
+        """Send the market-channel subscription request."""
         await ws.send(msgspec.json.encode(SubscribeRequest(assets_ids=self._asset_ids)))
         logger.info(
             "subscribed to {} asset(s): {}", len(self._asset_ids), ", ".join(self._asset_ids)
         )
 
     async def _ping_loop(self, ws: ClientConnection) -> None:
-        """Send a text PING every interval and enforce the PONG deadline.
-
-        Args:
-            ws: The websocket connection to ping.
-
-        A subscribed socket can stop delivering frames while the OS still
-        accepts writes. The PONG and message stamps must both show activity
-        within two ping intervals; otherwise the socket is closed so the
-        reconnect loop replaces it.
-        """
+        """Send a text PING every interval and enforce the PONG deadline."""
         deadline_ms = int(PONG_DEADLINE_S * 1000)
         while True:
             await asyncio.sleep(PING_INTERVAL_S)
@@ -220,46 +165,19 @@ class ClobMarketFeed(Publisher, Subscriber):
                 return
 
     async def _resync_loop(self, ws: ClientConnection) -> None:
-        """Close the socket when the book service loses a verifiable baseline.
-
-        Args:
-            ws: The websocket connection the book service's state came from.
-        """
+        """Close the socket when the book service loses a verifiable baseline."""
         event = await self._resync.get()
         logger.warning("book resync requested ({}); closing to resubscribe", event.reason)
         await ws.close(code=1000, reason="book resync")
 
     async def _stream(self, ws: ClientConnection) -> None:
-        """Decode and log every incoming feed message.
-
-        Args:
-            ws: The websocket connection to read from.
-
-        The arrival timestamp is captured here, as close to the websocket read
-        as possible and before any decoding, so it reflects transport latency.
-        """
+        """Decode and log every incoming feed message."""
         async for raw in ws:
             received_ts_ms = time.time_ns() // 1_000_000
             self._handle(raw, received_ts_ms)
 
     def _handle(self, raw: str | bytes, received_ts_ms: int) -> None:
-        """Decode one feed message, stamp its events and log/publish them.
-
-        Args:
-            raw: Raw websocket payload, a single event object or an array of them.
-            received_ts_ms: Arrival timestamp in epoch milliseconds, captured at
-                websocket read.
-
-        Text PONGs and undecodable messages consume no sequence numbers; each
-        decoded event takes the next ``seq_id`` in order. Every message,
-        including a PONG, advances the feed liveness stamp. A malformed item or
-        a venue error publishes a resync request for every subscribed asset and
-        then fails the connection, so no delta is applied across an unknown
-        gap.
-
-        Raises:
-            FeedProtocolError: If the payload cannot be accepted safely.
-        """
+        """Decode one feed message, stamp its events and log/publish them."""
         self._last_message_ts_ms = received_ts_ms
         text = raw if isinstance(raw, str) else raw.decode("utf-8", errors="replace")
         if text == "PONG":
@@ -278,27 +196,14 @@ class ClobMarketFeed(Publisher, Subscriber):
             self.publish(stamped)
 
     def _request_resync(self, reason: str) -> None:
-        """Publish a resync request covering every subscribed asset.
-
-        Args:
-            reason: Human-readable cause recorded in the control event.
-        """
+        """Publish a resync request covering every subscribed asset."""
         logger.warning(
             "requesting clob resubscribe for {} asset(s): {}", len(self._asset_ids), reason
         )
         self.publish(ClobBookResync(assets=tuple(self._asset_ids), reason=reason))
 
     def _stamp(self, event: WireEvent, seq_id: int, received_ts_ms: int) -> PublishedFeedEvent:
-        """Copy a wire event into its stamped subclass with transport metadata.
-
-        Args:
-            event: Decoded wire event, a pure exchange payload.
-            seq_id: Per-connection sequence number of this event.
-            received_ts_ms: Arrival timestamp in epoch milliseconds.
-
-        Returns:
-            The stamped event ready for logging and downstream dispatch.
-        """
+        """Copy a wire event into its stamped subclass with transport metadata."""
         if isinstance(event, BookEvent):
             self._acked_assets.add(event.asset_id)
             self._last_book_ts_ms = _parse_ms(event.timestamp)
@@ -340,19 +245,7 @@ class ClobMarketFeed(Publisher, Subscriber):
         )
 
     def _decode_events(self, text: str) -> list[WireEvent]:
-        """Decode a payload into wire events, accepting single-object or array-wrapped form.
-
-        Args:
-            text: Raw JSON text.
-
-        Returns:
-            Decoded wire events; out-of-scope event types decode to an empty list.
-
-        Raises:
-            FeedProtocolError: If any item is malformed, or the venue reports an
-                error. A malformed item in a batch would silently drop a delta,
-                so it fails the whole connection instead.
-        """
+        """Decode a payload into wire events, accepting single-object or array-wrapped form."""
         if text.lstrip().startswith("["):
             try:
                 raws = msgspec.json.decode(text, type=list[msgspec.Raw])
@@ -366,19 +259,7 @@ class ClobMarketFeed(Publisher, Subscriber):
         return events
 
     def _decode_item(self, raw: msgspec.Raw) -> list[WireEvent]:
-        """Classify and decode one raw feed item.
-
-        Args:
-            raw: One JSON object from the payload.
-
-        Returns:
-            A single decoded wire event, or an empty list for an ignored event type.
-
-        Raises:
-            FeedProtocolError: If the item is malformed, a ``book``,
-                ``price_change`` or ``tick_size_change`` item does not decode to
-                the documented shape, or the venue reports an error.
-        """
+        """Classify and decode one raw feed item."""
         try:
             tag = msgspec.json.decode(raw, type=_EventTag)
         except msgspec.DecodeError:
@@ -395,15 +276,7 @@ class ClobMarketFeed(Publisher, Subscriber):
         return []
 
     def _log_event(self, event: PublishedFeedEvent) -> None:
-        """Emit the rare per-event warning a decoded feed event can require.
-
-        Args:
-            event: Stamped book snapshot, price change or tick size change event.
-
-        The per-event book and price-change DEBUG traces are commented out:
-        at live-match rates they were the dominant event-loop cost. Uncomment
-        them for a local diagnosis.
-        """
+        """Emit the rare per-event warning a decoded feed event can require."""
         stamp = f"conn={event.conn_id} seq={event.seq_id} received_ts={event.received_ts_ms}"
         # Per-event trace disabled: see the _log_event docstring.
         # Re-add PriceChangeEvent to the imports when uncommenting.
@@ -434,14 +307,7 @@ class ClobMarketFeed(Publisher, Subscriber):
 
 
 def _parse_ms(raw: str) -> int:
-    """Parse a feed timestamp into epoch milliseconds.
-
-    Args:
-        raw: Feed timestamp, expected to be an integer string.
-
-    Returns:
-        Parsed epoch milliseconds, or 0 when the value is unparsable.
-    """
+    """Parse a feed timestamp into epoch milliseconds."""
     try:
         return int(raw)
     except ValueError:

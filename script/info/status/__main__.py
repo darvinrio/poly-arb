@@ -1,12 +1,4 @@
-"""Print the latest execution run snapshot written by ``ArbExecutionService``.
-
-The execution service writes ``data/runtime/status.json`` atomically after every
-attempt and repair pass. This command reads that file only: it opens no venue
-connection, sends no order and is safe to run while an armed process is trading.
-
-Usage:
-    uv run python -m script.info.status
-"""
+"""Print the latest execution run snapshot written by ``ArbExecutionService``."""
 
 import sys
 from pathlib import Path
@@ -51,28 +43,12 @@ class StatusSnapshot(Struct):
 
 
 def _load(path: Path) -> StatusSnapshot:
-    """Read and decode one status snapshot.
-
-    Args:
-        path: Snapshot path to read.
-
-    Returns:
-        The decoded snapshot.
-
-    Raises:
-        OSError: If the file cannot be read.
-        msgspec.DecodeError: If the file is not a valid snapshot.
-    """
+    """Read and decode one status snapshot."""
     return msgspec.json.decode(path.read_bytes(), type=StatusSnapshot)
 
 
 def main() -> int:
-    """Print the latest run snapshot in a compact operator view.
-
-    Returns:
-        0 when the file was read and printed, 1 when no snapshot exists or the
-        file is malformed.
-    """
+    """Print the latest run snapshot in a compact operator view."""
     try:
         snapshot = _load(STATUS_PATH)
     except FileNotFoundError:

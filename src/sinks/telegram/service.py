@@ -1,22 +1,4 @@
-"""Telegram sink: render subscribed bus events to text and post them to a chat.
-
-Callers register ``(event_type, handler)`` pairs at construction; the service
-subscribes to the bus with an exact-type filter derived from that registry, so
-unknown events never reach its queue. On each matching event the sync handler
-is called and its returned string is posted to the configured chat via the Bot
-API ``sendMessage``. A registry entry may be a plain formatter (plain message)
-or a ``MessageFormatter`` that marks its text for ``parse_mode=HTML``, so an
-alert's escaped ``<pre>`` table renders as fixed-width text. Events are pumped
-sequentially, which is the natural rate limiter. Hardening: messages are split
-to Telegram's 4096-UTF-16-unit limit
-(never truncating and never splitting a surrogate pair), HTTP 429 responses are
-honored with a ``retry_after`` backoff and a bounded retry, drop warnings are
-rate-limited to one line per window so a persistent outage cannot flood the
-logs, and the bot token is redacted from every log and exception string. Handler
-exceptions and send errors are logged at warning and the message is dropped — a
-Telegram outage never raises into ``run_all`` and so never cancels the other
-services.
-"""
+"""Telegram sink: render subscribed bus events to text and post them to a chat."""
 
 import asyncio
 import time
@@ -65,49 +47,19 @@ PROBE_MESSAGE: Final[str] = "poly-arb arm probe: telegram delivery confirmed"
 
 
 def _redact(text: str) -> str:
-    """Replace every occurrence of the configured bot token with ``<redacted>``.
-
-    The token is part of the ``sendMessage`` URL, so HTTP client exceptions and
-    error bodies can echo it. Redacting at the logging/exception boundary keeps
-    the secret out of the audit file regardless of which transport error fired.
-
-    Args:
-        text: Log line or exception text that may contain the token.
-
-    Returns:
-        ``text`` with ``API_TOKEN`` replaced by ``<redacted>``.
-    """
+    """Replace every occurrence of the configured bot token with ``<redacted>``."""
     if not API_TOKEN:
         return text
     return text.replace(API_TOKEN, REDACTED_TOKEN)
 
 
 def _utf16_units(text: str) -> int:
-    """Return the number of UTF-16 code units in ``text``.
-
-    Args:
-        text: Text to measure.
-
-    Returns:
-        One unit per BMP code point and two per astral code point (emoji etc.).
-    """
+    """Return the number of UTF-16 code units in ``text``."""
     return sum(2 if ord(char) > 0xFFFF else 1 for char in text)
 
 
 def _split_message(text: str) -> list[str]:
-    """Split ``text`` into chunks of at most 4096 UTF-16 code units.
-
-    Telegram counts its per-message limit in UTF-16 code units, not Python code
-    points, so a character outside the BMP consumes two units. Chunks are cut
-    only between code points, which also means a surrogate pair is never split.
-
-    Args:
-        text: Full message text.
-
-    Returns:
-        One or more chunks, each at most ``MAX_MESSAGE_UTF16_UNITS`` units.
-        Empty text yields one empty chunk so callers still send it.
-    """
+    """Split ``text`` into chunks of at most 4096 UTF-16 code units."""
     if not text:
         return [""]
     chunks: list[str] = []
@@ -126,20 +78,7 @@ def _split_message(text: str) -> list[str]:
 
 
 def probe_delivery() -> str:
-    """Send one nonce message and require a real Bot API success.
-
-    Configured credentials are not delivery. An armed run checks this before it
-    builds a venue client: a wrong, revoked or rotated token, a wrong chat id or
-    a network outage must refuse the run rather than leave the only live alert
-    channel silently dead. Every raised message is token-redacted.
-
-    Returns:
-        The Bot API ``message_id`` of the delivered probe.
-
-    Raises:
-        RuntimeError: If the request fails, the status is not 2xx, the body is
-            not JSON, or the Bot API does not answer ``{"ok": true}``.
-    """
+    """Send one nonce message and require a real Bot API success."""
     try:
         response = httpx.post(
             SEND_MESSAGE_URL,
@@ -178,12 +117,7 @@ key, and ``Callable[[object], str]`` would reject those narrower signatures
 
 
 class MessageFormatter(NamedTuple):
-    """A formatter paired with the Telegram parse mode its text needs.
-
-    Attributes:
-        formatter: Sync callable rendering one event as message text.
-        parse_mode: Parse mode for that text, or None for a plain message.
-    """
+    """A formatter paired with the Telegram parse mode its text needs."""
 
     formatter: EventFormatter
     parse_mode: str | None = None
@@ -194,15 +128,7 @@ type HandlerEntry = EventFormatter | MessageFormatter
 
 
 def _retry_after_seconds(response: httpx.Response) -> float:
-    """Extract the backoff delay from a Telegram 429 response.
-
-    Args:
-        response: The 429 response whose ``parameters.retry_after`` field is read.
-
-    Returns:
-        The delay in seconds clamped to ``[0, RETRY_AFTER_MAX_SECONDS]``, or
-        ``RETRY_AFTER_FALLBACK_SECONDS`` when the field is absent or malformed.
-    """
+    """Extract the backoff delay from a Telegram 429 response."""
     try:
         parameters = response.json().get("parameters") or {}
         value = parameters.get("retry_after")
@@ -214,25 +140,10 @@ def _retry_after_seconds(response: httpx.Response) -> float:
 
 
 class TelegramService(Subscriber):
-    """Sends handler-formatted text of subscribed events to a Telegram chat.
-
-    The service subscribes to exactly the handler registry's event types;
-    each event is rendered by its sync handler and posted sequentially in the
-    run loop. Messages are split into UTF-16-safe chunks, 429 responses back off
-    by ``retry_after`` and retry a bounded number of times, and drop warnings
-    are rate-limited. A failed chunk is logged and the remaining chunks are still
-    attempted. Failures are logged and dropped, never raised.
-    """
+    """Sends handler-formatted text of subscribed events to a Telegram chat."""
 
     def __init__(self, bus: EventBus, handlers: Mapping[type[object], HandlerEntry]) -> None:
-        """Register handlers, subscribe to exactly their event types and open the HTTP client.
-
-        Args:
-            bus: Event bus to subscribe to; the subscription filter is derived
-                from ``handlers``, which stays the single control of what is sent.
-            handlers: ``(event_type, formatter)`` pairs; a plain callable sends
-                plain text, a ``MessageFormatter`` sets its ``parse_mode``.
-        """
+        """Register handlers, subscribe to exactly their event types and open the HTTP client."""
         super().__init__(bus)
         self._handlers: dict[type[object], MessageFormatter] = {
             event_type: (
@@ -256,20 +167,12 @@ class TelegramService(Subscriber):
         )
 
     async def run(self) -> None:
-        """Pump the filtered bus queue: render each event and post it, until cancelled.
-
-        Handler exceptions and send errors are logged at warning and the
-        message is dropped; nothing propagates to the runner.
-        """
+        """Pump the filtered bus queue: render each event and post it, until cancelled."""
         while True:
             await self._handle(await self._queue.get())
 
     async def _handle(self, event: object) -> None:
-        """Render and send one queued event.
-
-        Args:
-            event: Event delivered by the bus subscription.
-        """
+        """Render and send one queued event."""
         handler = self._handlers.get(type(event))
         if handler is None:
             logger.warning("dropped unregistered event type: {}", type(event).__name__)
@@ -282,13 +185,7 @@ class TelegramService(Subscriber):
         await self._send(text, handler.parse_mode)
 
     async def drain(self) -> None:
-        """Send every event already queued, bounded to what is present now.
-
-        The runner cancels ``run`` before calling this, so a final exposure
-        report published by an execution service that was awaiting an in-flight
-        venue answer is still in the queue. Draining it is what makes the alert
-        channel survive shutdown.
-        """
+        """Send every event already queued, bounded to what is present now."""
         while True:
             try:
                 event = self._queue.get_nowait()
@@ -302,17 +199,7 @@ class TelegramService(Subscriber):
         await self._client.aclose()
 
     async def _send(self, text: str, parse_mode: str | None) -> None:
-        """Post every chunk of ``text`` sequentially, continuing after a failed chunk.
-
-        The text is split to ``MAX_MESSAGE_UTF16_UNITS`` UTF-16 code units. Each
-        chunk is attempted independently; a failure (network error, non-success
-        status) is logged through the rate-limited drop warning and the next
-        chunk is still sent.
-
-        Args:
-            text: Message text to send.
-            parse_mode: Telegram parse mode to set, or None for a plain message.
-        """
+        """Post every chunk of ``text`` sequentially, continuing after a failed chunk."""
         chunks = _split_message(text)
         if len(chunks) > 1:
             logger.debug(
@@ -324,14 +211,7 @@ class TelegramService(Subscriber):
             await self._send_chunk(chunk, index, len(chunks), parse_mode)
 
     async def _send_chunk(self, text: str, index: int, total: int, parse_mode: str | None) -> None:
-        """Post one chunk, honoring a 429 ``retry_after`` up to a bounded attempt count.
-
-        Args:
-            text: Chunk text, already within the UTF-16 limit.
-            index: One-based position of the chunk in the message.
-            total: Total number of chunks in the message.
-            parse_mode: Telegram parse mode to set, or None for a plain message.
-        """
+        """Post one chunk, honoring a 429 ``retry_after`` up to a bounded attempt count."""
         label = f"chunk {index}/{total}: " if total > 1 else ""
         payload: dict[str, object] = {"chat_id": CHAT_ID, "text": text}
         if parse_mode is not None:
@@ -357,31 +237,14 @@ class TelegramService(Subscriber):
         self._report(response, text, label)
 
     def _report(self, response: httpx.Response, text: str, label: str = "") -> None:
-        """Log the outcome of the final send attempt for one chunk.
-
-        Args:
-            response: The last ``sendMessage`` response received.
-            text: The chunk text that was sent.
-            label: Optional chunk prefix for multi-chunk messages.
-        """
+        """Log the outcome of the final send attempt for one chunk."""
         if response.is_success:
             logger.info("telegram sent: {}", _redact(text))
         else:
             self._warn_drop(f"{label}HTTP {response.status_code}: {response.text[:200]}", text)
 
     def _warn_drop(self, reason: str, text: str | None = None) -> None:
-        """Log a dropped message at warning, rate-limited to one line per window.
-
-        The first drop after the window elapsed logs immediately; drops inside
-        the window are counted and reported as a suppressed total with the next
-        warning, so a persistent outage (e.g. a wrong chat id) cannot flood the
-        logs. Both the reason and the message text are token-redacted before
-        they reach the log.
-
-        Args:
-            reason: Why the message was dropped (handler failure, network error, HTTP status).
-            text: The dropped message text, when there is one.
-        """
+        """Log a dropped message at warning, rate-limited to one line per window."""
         reason = _redact(reason)
         if text is not None:
             text = _redact(text)

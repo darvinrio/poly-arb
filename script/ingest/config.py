@@ -1,12 +1,4 @@
-"""Ingest config: msgspec structs, TOML loading, fail-fast validation and limit warnings.
-
-The TOML file has two required, non-empty sections — ``[polymarket]`` with
-ERC-1155 token ids and ``[hyperliquid]`` with HIP-4 outcome encodings — as
-independent lists. All structs set ``forbid_unknown_fields`` so a typo is a
-hard error. Validation runs before any wiring: malformed ids raise
-``ConfigError`` (the CLI logs and exits 1), duplicates within a list warn and
-dedupe (first wins), and limit breaches warn and continue.
-"""
+"""Ingest config: msgspec structs, TOML loading, fail-fast validation and limit warnings."""
 
 from pathlib import Path
 from typing import Final
@@ -56,18 +48,7 @@ class ResolvedIngest(msgspec.Struct, frozen=True):
 
 
 def load_config(path: Path) -> IngestConfig:
-    """Read and decode the ingest TOML config.
-
-    Args:
-        path: Path to the TOML file.
-
-    Returns:
-        The decoded config.
-
-    Raises:
-        ConfigError: If the file is unreadable, has a syntax error, an unknown
-            key, a wrong-typed value or a missing section.
-    """
+    """Read and decode the ingest TOML config."""
     try:
         text = path.read_text()
     except OSError as exc:
@@ -79,17 +60,7 @@ def load_config(path: Path) -> IngestConfig:
 
 
 def _validate_assets(assets: list[str]) -> tuple[str, ...]:
-    """Validate the Polymarket asset id list: non-empty, digit strings, deduped.
-
-    Args:
-        assets: Raw asset ids from the config.
-
-    Returns:
-        The deduped asset ids, first occurrence kept.
-
-    Raises:
-        ConfigError: If the list is empty or any id is not a non-empty digit string.
-    """
+    """Validate the Polymarket asset id list: non-empty, digit strings, deduped."""
     if not assets:
         raise ConfigError(
             "polymarket.assets must not be empty; for PM-only ingest use"
@@ -109,17 +80,7 @@ def _validate_assets(assets: list[str]) -> tuple[str, ...]:
 
 
 def _validate_coins(coins: list[str]) -> tuple[str, ...]:
-    """Validate the Hyperliquid outcome encoding list: non-empty, normalized coins, deduped.
-
-    Args:
-        coins: Raw outcome encodings from the config, ``<encoding>`` or ``#<encoding>``.
-
-    Returns:
-        The deduped normalized coins (``#<encoding>``), first occurrence kept.
-
-    Raises:
-        ConfigError: If the list is empty or any encoding is not a non-negative integer.
-    """
+    """Validate the Hyperliquid outcome encoding list: non-empty, normalized coins, deduped."""
     if not coins:
         raise ConfigError(
             "hyperliquid.coins must not be empty; for HL-only ingest use"
@@ -141,12 +102,7 @@ def _validate_coins(coins: list[str]) -> tuple[str, ...]:
 
 
 def _warn_limits(asset_count: int, coin_count: int) -> None:
-    """Log the hard-coded subscription limit warnings; breaches never abort.
-
-    Args:
-        asset_count: Deduped Polymarket asset count.
-        coin_count: Deduped Hyperliquid coin count.
-    """
+    """Log the hard-coded subscription limit warnings; breaches never abort."""
     if asset_count > POLYMARKET_WARN_ASSETS:
         logger.warning(
             "polymarket: {} assets > {} — single-subscription sanity cap; the documented"
@@ -168,17 +124,7 @@ def _warn_limits(asset_count: int, coin_count: int) -> None:
 
 
 def resolve(config: IngestConfig) -> ResolvedIngest:
-    """Validate a loaded config and produce the resolved ingest inputs.
-
-    Args:
-        config: The decoded TOML config.
-
-    Returns:
-        Deduped Polymarket asset ids and normalized Hyperliquid coins.
-
-    Raises:
-        ConfigError: On any malformed id or empty venue list.
-    """
+    """Validate a loaded config and produce the resolved ingest inputs."""
     assets = _validate_assets(config.polymarket.assets)
     coins = _validate_coins(config.hyperliquid.coins)
     _warn_limits(len(assets), len(coins))

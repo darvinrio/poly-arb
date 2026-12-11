@@ -23,13 +23,7 @@ class BookLevel(Struct, frozen=True):
 
 
 class Book(Struct):
-    """Full order book state for one asset on one venue, published on the event bus.
-
-    Bids are sorted by price descending, asks ascending, so index 0 is the
-    top of book on each side. The transport stamps are copied from the
-    triggering feed event. ``asset_id`` is the venue's native instrument
-    identifier (Polymarket ERC-1155 token id, Hyperliquid outcome coin).
-    """
+    """Full order book state for one asset on one venue, published on the event bus."""
 
     venue: Venue
     asset_id: str

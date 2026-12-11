@@ -1,14 +1,4 @@
-"""Arb config: msgspec structs, TOML loading, fail-fast validation and limit warnings.
-
-The TOML file is a superset of the ingest config: the optional ``[polymarket]``
-and ``[hyperliquid]`` sections (at least one required) list the instruments to
-subscribe, the optional ``[arb]`` section carries the detector defaults, and
-``[[pairs]]`` declares arb pairs whose legs must reference subscribed
-instruments. All structs set ``forbid_unknown_fields`` so a typo is a hard
-error. Validation runs before any wiring: malformed values raise
-``ConfigError`` (the CLI logs and exits 1), duplicates within a venue's list
-warn and dedupe (first wins), and limit breaches warn and continue.
-"""
+"""Arb config: msgspec structs, TOML loading, fail-fast validation and limit warnings."""
 
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
@@ -72,11 +62,7 @@ class LegConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class PairConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One ``[[pairs]]`` entry: legs plus the long condition, target and sizing inputs.
-
-    ``edge`` and ``cooldown_ms`` fall back to the ``[arb]`` defaults when omitted.
-    ``max_size`` is inert in the detector (documented for the execution stage).
-    """
+    """One ``[[pairs]]`` entry: legs plus the long condition, target and sizing inputs."""
 
     id: int
     condition: Literal["long"]
@@ -98,11 +84,7 @@ class ArbConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ResolvedLeg(msgspec.Struct, frozen=True):
-    """A validated pair leg: venue instrument key, weight and optional display name.
-
-    ``name`` is a presentation-layer label copied from the config; it defaults
-    so older configs and directly constructed legs keep working.
-    """
+    """A validated pair leg: venue instrument key, weight and optional display name."""
 
     venue: Venue
     asset_id: str
@@ -111,12 +93,7 @@ class ResolvedLeg(msgspec.Struct, frozen=True):
 
 
 class ResolvedPair(msgspec.Struct, frozen=True):
-    """A validated binary ``$1`` pair with ``[arb]`` defaults applied.
-
-    ``fee_buffer`` is the per-contract fee reserve subtracted from the target in
-    the detector's fire test; it defaults so a directly constructed pair keeps
-    working.
-    """
+    """A validated binary ``$1`` pair with ``[arb]`` defaults applied."""
 
     id: int
     condition: Literal["long"]
@@ -138,15 +115,7 @@ class ResolvedArb(msgspec.Struct, frozen=True):
 
 
 def leg_name_map(pairs: Sequence[ResolvedPair]) -> dict[tuple[str, str], str]:
-    """Collect the display names carried by resolved pair legs.
-
-    Args:
-        pairs: Resolved pairs whose legs may carry an optional config name.
-
-    Returns:
-        A lookup keyed by venue and resolved asset id; legs without a name are
-        absent, so callers fall back to their own asset preview.
-    """
+    """Collect the display names carried by resolved pair legs."""
     return {
         (leg.venue, leg.asset_id): leg.name
         for pair in pairs
@@ -156,18 +125,7 @@ def leg_name_map(pairs: Sequence[ResolvedPair]) -> dict[tuple[str, str], str]:
 
 
 def load_config(path: Path) -> ArbConfig:
-    """Read and decode the arb TOML config.
-
-    Args:
-        path: Path to the TOML file.
-
-    Returns:
-        The decoded config.
-
-    Raises:
-        ConfigError: If the file is unreadable, has a syntax error, an unknown
-            key, a wrong-typed value or a missing required field.
-    """
+    """Read and decode the arb TOML config."""
     try:
         text = path.read_text()
     except OSError as exc:
@@ -179,18 +137,7 @@ def load_config(path: Path) -> ArbConfig:
 
 
 def _parse_decimal(raw: str, what: str) -> Decimal:
-    """Parse a finite Decimal from a TOML string value.
-
-    Args:
-        raw: Raw TOML string value.
-        what: Field description used in error messages, e.g. ``pair 1 target``.
-
-    Returns:
-        The parsed Decimal.
-
-    Raises:
-        ConfigError: If the value is not a decimal number or is not finite.
-    """
+    """Parse a finite Decimal from a TOML string value."""
     try:
         value = Decimal(raw)
     except InvalidOperation:
@@ -201,18 +148,7 @@ def _parse_decimal(raw: str, what: str) -> Decimal:
 
 
 def _parse_positive(raw: str, what: str) -> Decimal:
-    """Parse a finite Decimal that must be greater than zero.
-
-    Args:
-        raw: Raw TOML string value.
-        what: Field description used in error messages.
-
-    Returns:
-        The parsed Decimal.
-
-    Raises:
-        ConfigError: If the value is not a decimal, not finite or not > 0.
-    """
+    """Parse a finite Decimal that must be greater than zero."""
     value = _parse_decimal(raw, what)
     if value <= 0:
         raise ConfigError(f"{what} must be > 0: {raw!r}")
@@ -220,18 +156,7 @@ def _parse_positive(raw: str, what: str) -> Decimal:
 
 
 def _parse_non_negative(raw: str, what: str) -> Decimal:
-    """Parse a finite Decimal that must be zero or greater.
-
-    Args:
-        raw: Raw TOML string value.
-        what: Field description used in error messages.
-
-    Returns:
-        The parsed Decimal.
-
-    Raises:
-        ConfigError: If the value is not a decimal, not finite or negative.
-    """
+    """Parse a finite Decimal that must be zero or greater."""
     value = _parse_decimal(raw, what)
     if value < 0:
         raise ConfigError(f"{what} must be >= 0: {raw!r}")
@@ -239,20 +164,7 @@ def _parse_non_negative(raw: str, what: str) -> Decimal:
 
 
 def _parse_fee_buffer(raw: str, what: str) -> Decimal:
-    """Parse a finite fee reserve strictly between zero and one.
-
-    Args:
-        raw: Raw TOML string value.
-        what: Field description used in error messages.
-
-    Returns:
-        The parsed fee buffer.
-
-    Raises:
-        ConfigError: If the value is not a decimal, not finite, or outside
-            ``(0, 1)``: a reserve of one would leave no reachable target and a
-            negative reserve would plan a guaranteed loss.
-    """
+    """Parse a finite fee reserve strictly between zero and one."""
     value = _parse_decimal(raw, what)
     if value <= 0 or value >= 1:
         raise ConfigError(f"{what} must be > 0 and < 1: {raw!r}")
@@ -260,18 +172,7 @@ def _parse_fee_buffer(raw: str, what: str) -> Decimal:
 
 
 def _parse_cooldown(raw: str, what: str) -> int:
-    """Parse a non-negative millisecond integer from a TOML string value.
-
-    Args:
-        raw: Raw TOML string value.
-        what: Field description used in error messages.
-
-    Returns:
-        The parsed milliseconds.
-
-    Raises:
-        ConfigError: If the value is not an integer or is negative.
-    """
+    """Parse a non-negative millisecond integer from a TOML string value."""
     try:
         value = int(raw)
     except ValueError:
@@ -282,17 +183,7 @@ def _parse_cooldown(raw: str, what: str) -> int:
 
 
 def _validate_assets(assets: list[str]) -> tuple[str, ...]:
-    """Validate the Polymarket asset id list: non-empty, digit strings, deduped.
-
-    Args:
-        assets: Raw asset ids from the config.
-
-    Returns:
-        The deduped asset ids, first occurrence kept.
-
-    Raises:
-        ConfigError: If the list is empty or any id is not a non-empty digit string.
-    """
+    """Validate the Polymarket asset id list: non-empty, digit strings, deduped."""
     if not assets:
         raise ConfigError(
             "polymarket.assets must not be empty;"
@@ -312,17 +203,7 @@ def _validate_assets(assets: list[str]) -> tuple[str, ...]:
 
 
 def _validate_coins(coins: list[str]) -> tuple[str, ...]:
-    """Validate the Hyperliquid outcome encoding list: non-empty, normalized, deduped.
-
-    Args:
-        coins: Raw outcome encodings from the config, ``<encoding>`` or ``#<encoding>``.
-
-    Returns:
-        The deduped normalized coins (``#<encoding>``), first occurrence kept.
-
-    Raises:
-        ConfigError: If the list is empty or any encoding is not a non-negative integer.
-    """
+    """Validate the Hyperliquid outcome encoding list: non-empty, normalized, deduped."""
     if not coins:
         raise ConfigError(
             "hyperliquid.coins must not be empty;"
@@ -346,21 +227,7 @@ def _validate_coins(coins: list[str]) -> tuple[str, ...]:
 def _validate_leg(
     leg: LegConfig, pair_id: int, assets: frozenset[str], coins: frozenset[str]
 ) -> ResolvedLeg:
-    """Validate one pair leg: venue instrument format, subscription and weight.
-
-    Args:
-        leg: Raw leg from the config.
-        pair_id: Owning pair id, used in error messages.
-        assets: Subscribed Polymarket asset ids.
-        coins: Subscribed normalized Hyperliquid coins.
-
-    Returns:
-        The resolved leg with a normalized instrument key.
-
-    Raises:
-        ConfigError: If the asset is malformed for its venue, not subscribed
-            on that venue, or the weight is not exactly one.
-    """
+    """Validate one pair leg: venue instrument format, subscription and weight."""
     if leg.venue == "polymarket":
         if not (leg.asset.isascii() and leg.asset.isdigit()):
             raise ConfigError(
@@ -394,31 +261,7 @@ def _validate_pair(
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> ResolvedPair:
-    """Validate one pair: leg count, duplicate legs, numbers and subscription.
-
-    A pair must be a binary ``$1`` complement: ``target`` exactly one, ``edge``
-    non-negative and below the target, every leg weight exactly one and a
-    cooldown of at least one second.
-
-    Args:
-        pair: Raw pair from the config.
-        default_edge: Validated ``[arb]`` edge, used when the pair omits ``edge``.
-        default_cooldown_ms: Validated ``[arb]`` cooldown, used when the pair
-            omits ``cooldown_ms``.
-        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto the pair.
-        assets: Subscribed Polymarket asset ids.
-        coins: Subscribed normalized Hyperliquid coins.
-
-    Returns:
-        The resolved pair with defaults applied and Decimal math inputs.
-
-    Raises:
-        ConfigError: If the pair has fewer than two legs, duplicate
-            ``(venue, asset)`` legs, a target other than one, an edge at or
-            above the target, a cooldown below one second, a non-unit weight, a
-            malformed or non-positive number, or a leg referencing an
-            unsubscribed instrument.
-    """
+    """Validate one pair: leg count, duplicate legs, numbers and subscription."""
     if len(pair.legs) < 2:
         raise ConfigError(f"pair {pair.id} needs at least 2 legs, got {len(pair.legs)}")
     target = _parse_positive(pair.target, f"pair {pair.id} target")
@@ -475,24 +318,7 @@ def _validate_pairs(
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> tuple[ResolvedPair, ...]:
-    """Validate the pair list: non-empty, unique ids, then each pair in turn.
-
-    Args:
-        pairs: Raw ``[[pairs]]`` entries from the config.
-        default_edge: Validated ``[arb]`` edge, used when a pair omits ``edge``.
-        default_cooldown_ms: Validated ``[arb]`` cooldown, used when a pair
-            omits ``cooldown_ms``.
-        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto each pair.
-        assets: Subscribed Polymarket asset ids.
-        coins: Subscribed normalized Hyperliquid coins.
-
-    Returns:
-        Resolved pairs in config order.
-
-    Raises:
-        ConfigError: If the list is empty, a pair id repeats or any pair is
-            malformed.
-    """
+    """Validate the pair list: non-empty, unique ids, then each pair in turn."""
     if not pairs:
         raise ConfigError("pairs must not be empty; declare at least one [[pairs]] entry")
     out: list[ResolvedPair] = []
@@ -510,12 +336,7 @@ def _validate_pairs(
 
 
 def _warn_limits(asset_count: int, coin_count: int) -> None:
-    """Log the hard-coded subscription limit warnings; breaches never abort.
-
-    Args:
-        asset_count: Deduped Polymarket asset count.
-        coin_count: Deduped Hyperliquid coin count.
-    """
+    """Log the hard-coded subscription limit warnings; breaches never abort."""
     if asset_count > POLYMARKET_WARN_ASSETS:
         logger.warning(
             "polymarket: {} assets > {} — single-subscription sanity cap; the documented"
@@ -537,19 +358,7 @@ def _warn_limits(asset_count: int, coin_count: int) -> None:
 
 
 def resolve(config: ArbConfig) -> ResolvedArb:
-    """Validate a loaded config and produce the resolved arb inputs.
-
-    Args:
-        config: The decoded TOML config.
-
-    Returns:
-        Deduped Polymarket asset ids, normalized Hyperliquid coins and
-        resolved pairs with ``[arb]`` defaults applied.
-
-    Raises:
-        ConfigError: If no venue section is present, any venue list or pair is
-            malformed, or a leg references an unsubscribed instrument.
-    """
+    """Validate a loaded config and produce the resolved arb inputs."""
     if config.polymarket is None and config.hyperliquid is None:
         raise ConfigError("at least one venue section is required: [polymarket] or [hyperliquid]")
     assets = _validate_assets(config.polymarket.assets) if config.polymarket else ()

@@ -20,14 +20,7 @@ USAGE = "usage: uv run python -m src.venues.polymarket <asset_id> [<asset_id> ..
 
 
 def main(argv: list[str]) -> None:
-    """Stream the CLOB market feed, maintain books, publish them to the bus and record to parquet.
-
-    Args:
-        argv: Asset ids to subscribe to plus optional flags (usually sys.argv[1:]).
-
-    Raises:
-        SystemExit: If no asset ids are given.
-    """
+    """Stream the CLOB market feed, maintain books, and record to parquet."""
     setup_logging("polymarket")
     if not argv:
         logger.error(USAGE)

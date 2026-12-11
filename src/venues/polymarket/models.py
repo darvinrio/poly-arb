@@ -64,11 +64,7 @@ class TickSizeChangeEvent(Struct, tag_field="event_type", tag="tick_size_change"
 
 
 class StampedBookEvent(BookEvent, kw_only=True):
-    """Book snapshot stamped with transport metadata for replay and latency analysis.
-
-    The exchange never sends these fields; the feed attaches them on arrival,
-    so wire decode targets stay pure exchange payloads.
-    """
+    """Book snapshot stamped with transport metadata for replay and latency analysis."""
 
     conn_id: str
     seq_id: int
@@ -76,11 +72,7 @@ class StampedBookEvent(BookEvent, kw_only=True):
 
 
 class StampedPriceChangeEvent(PriceChangeEvent, kw_only=True):
-    """Price change event stamped with transport metadata for replay and latency analysis.
-
-    The exchange never sends these fields; the feed attaches them on arrival,
-    so wire decode targets stay pure exchange payloads.
-    """
+    """Price change event stamped with transport metadata for replay and latency analysis."""
 
     conn_id: str
     seq_id: int
@@ -88,11 +80,7 @@ class StampedPriceChangeEvent(PriceChangeEvent, kw_only=True):
 
 
 class StampedTickSizeChangeEvent(TickSizeChangeEvent, kw_only=True):
-    """Tick size change event stamped with transport metadata for replay and latency.
-
-    The exchange never sends these fields; the feed attaches them on arrival,
-    so wire decode targets stay pure exchange payloads.
-    """
+    """Tick size change event stamped with transport metadata for replay and latency."""
 
     conn_id: str
     seq_id: int

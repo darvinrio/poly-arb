@@ -1,20 +1,4 @@
-"""Venue-agnostic execution lifecycle events: an audit stream of transitions.
-
-The execution service's authority stays in memory — the latch, the unproven
-hold, the repair rung, the exit fence and the cancel set are unchanged. This
-module only records what the service already did, as flat facts on the bus, so a
-transition can be queried, counted and replayed by ``(seq)`` instead of being
-reconstructed from log lines.
-
-Venue-agnosticism is structural: ``venue`` is the only venue-typed field, every
-phase and evidence code is a venue-neutral literal, and the venue's own status
-text travels as opaque ``venue_phase`` data that is never branched on. Adding a
-venue therefore needs no edit here — only that venue's adapter.
-
-Nothing in the event model is folded back: ``LifecycleLog`` is a thin writer
-holding an episode map and a sequence counter. It gates no decision, reads no
-venue and is never consulted by the attempt or repair path.
-"""
+"""Venue-agnostic execution lifecycle events: an audit stream of transitions."""
 
 import time
 from collections.abc import Callable
@@ -87,23 +71,12 @@ _FLAT_PHASES: Final[frozenset[str]] = frozenset({"flat", "repair.completed", "re
 
 
 def _now_ms() -> int:
-    """Return the local epoch time in milliseconds.
-
-    Returns:
-        Current epoch milliseconds, matching the service's own stamp.
-    """
+    """Return the local epoch time in milliseconds."""
     return time.time_ns() // 1_000_000
 
 
 class LegLifecycleEvent(Struct, frozen=True):
-    """One leg transition, flat and self-describing.
-
-    ``attempt_id`` correlates every event of one incident; ``phase`` names the
-    transition and ``evidence`` why it happened, while ``status`` is the
-    resulting leg status when one exists. ``venue_phase`` is the venue's own raw
-    status text, carried unmapped for forensics only; ``detail`` is free prose
-    and ``error`` the venue rejection or transport text.
-    """
+    """One leg transition, flat and self-describing."""
 
     attempt_id: str
     pair_id: int
@@ -129,13 +102,7 @@ class LegLifecycleEvent(Struct, frozen=True):
 
 
 class PairLifecycleEvent(Struct, frozen=True):
-    """One pair transition, flat and correlated to its triggering signal.
-
-    ``detected_ts_ms`` is the stamp of the signal that opened the episode, so a
-    pair event buckets at the same clock as the signal it describes;
-    ``exposure_before``/``exposure_after`` bracket the action when it has a
-    valued exposure. ``rung``/``rung_count``/``ceiling`` describe a repair pass.
-    """
+    """One pair transition, flat and correlated to its triggering signal."""
 
     attempt_id: str
     pair_id: int
@@ -155,22 +122,10 @@ class PairLifecycleEvent(Struct, frozen=True):
 
 
 class LifecycleLog:
-    """Write-only emitter for the two lifecycle event models.
-
-    It owns the process-wide emission sequence, the ``pair_id -> attempt_id``
-    episode map and nothing else. Constructed with ``None`` — the disabled mode
-    behind ``execution.lifecycle_events = false`` — it builds no event and emits
-    nothing. Every emission is isolated: a failure is logged at warning and never
-    propagates into an attempt or a repair pass.
-    """
+    """Write-only emitter for the two lifecycle event models."""
 
     def __init__(self, publish: Callable[[object], None] | None) -> None:
-        """Keep the bus publish callable, or ``None`` when the audit is disabled.
-
-        Args:
-            publish: Callable taking one event, usually the service's own
-                ``publish``; ``None`` builds no event at all.
-        """
+        """Keep the bus publish callable, or ``None`` when the audit is disabled."""
         self._publish = publish
         self._seq: int = 0
         self._episodes: dict[int, str] = {}
@@ -178,26 +133,11 @@ class LifecycleLog:
 
     @property
     def enabled(self) -> bool:
-        """Whether events are built and published at all.
-
-        Returns:
-            True when a publish callable was given.
-        """
+        """Whether events are built and published at all."""
         return self._publish is not None
 
     def begin(self, pair_id: int) -> str:
-        """Return the pair's episode id, allocating one only when it has none.
-
-        A latched or repairing pair keeps one id across its repair passes, its
-        watch sweep and any signals it receives while it is busy; a pair that
-        went flat had its mapping dropped, so its next incident gets a new id.
-
-        Args:
-            pair_id: Pair whose episode is starting or continuing.
-
-        Returns:
-            The episode's ``attempt_id``.
-        """
+        """Return the pair's episode id, allocating one only when it has none."""
         existing = self._episodes.get(pair_id)
         if existing is not None:
             return existing
@@ -228,28 +168,7 @@ class LifecycleLog:
         detail: str | None = None,
         error: str | None = None,
     ) -> None:
-        """Publish one leg transition, isolated from the caller's failure path.
-
-        Args:
-            pair_id: Pair the leg belongs to; its episode id is stamped on the event.
-            venue: The leg's venue, carried as data.
-            asset_id: The venue-native instrument id.
-            direction: Buy for an entry or completion, sell for an exit.
-            phase: The leg transition being recorded.
-            status: Resulting leg status, when one exists.
-            oid_text: Normalized venue order id.
-            client_order_id: Cloid the submission carried.
-            requested_size: Requested quantity.
-            price: Request limit price.
-            filled_size: Venue-reported fill size.
-            avg_price: Venue-reported average fill price.
-            rung: Repair rung that submitted the leg.
-            age_ms: Submission age at a resolve or absence event.
-            evidence: Neutral reason the transition happened.
-            venue_phase: The venue's own raw status text, unmapped.
-            detail: Free prose for forensics.
-            error: Venue rejection or transport failure text.
-        """
+        """Publish one leg transition, isolated from the caller's failure path."""
         if self._publish is None:
             return
         try:
@@ -298,25 +217,7 @@ class LifecycleLog:
         detail: str | None = None,
         error: str | None = None,
     ) -> None:
-        """Publish one pair transition, isolated from the caller's failure path.
-
-        A flat-completing phase drops the episode mapping, so the pair's next
-        incident starts a fresh ``attempt_id`` instead of inheriting this one.
-
-        Args:
-            pair_id: Pair the transition belongs to.
-            phase: The pair transition being recorded.
-            detected_ts_ms: The triggering signal's detection stamp.
-            report_status: Attempt status when the phase follows an attempt.
-            exposure_before: Pair exposure before the action, when valued.
-            exposure_after: Pair exposure after the action, when valued.
-            rung: Repair rung of a repair pass.
-            rung_count: Number of configured rungs.
-            ceiling: The pass's repair cost ceiling.
-            evidence: Neutral reason the transition happened.
-            detail: Refusal or skip reason.
-            error: Terminal error text.
-        """
+        """Publish one pair transition, isolated from the caller's failure path."""
         if self._publish is None:
             return
         try:
@@ -346,10 +247,6 @@ class LifecycleLog:
             )
 
     def _next_seq(self) -> int:
-        """Advance and return the process-wide emission sequence.
-
-        Returns:
-            The next monotonic ``seq`` value, starting at one.
-        """
+        """Advance and return the process-wide emission sequence."""
         self._seq += 1
         return self._seq

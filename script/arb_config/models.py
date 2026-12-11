@@ -1,11 +1,4 @@
-"""Typed schemas for the interactive arb config generator.
-
-Gamma returns large untyped JSON objects; only the fields this tool needs are
-declared, and everything else is ignored. The decoded structs are then reduced
-to a :class:`Fixture`, the six labelled Polymarket tokens that the review UI and
-the match card both operate on. :class:`MatchCard` freezes a reviewed fixture —
-tokens, coins and metadata — for the offline builder.
-"""
+"""Typed schemas for the interactive arb config generator."""
 
 from enum import StrEnum
 
@@ -43,11 +36,7 @@ class Fixture(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     neg_risk: bool
 
     def outcome_rows(self) -> tuple[tuple[str, str, TokenSide], ...]:
-        """Return every outcome slot with its label and token pair.
-
-        Returns:
-            ``(label, outcome key, tokens)`` in ``OUTCOME_KEYS`` order.
-        """
+        """Return every outcome slot with its label and token pair."""
         return (
             (OUTCOME_LABELS["home_win"], "home_win", self.home_win),
             (OUTCOME_LABELS["draw"], "draw", self.draw),
@@ -129,12 +118,7 @@ class OutcomeMeta(msgspec.Struct, forbid_unknown_fields=False):
 
 
 class HyperliquidContest(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """A three-way contest reconstructed from three consecutive outcome ids.
-
-    Hyperliquid lists the contest in home/away order, the same direction as the
-    Gamma event title: ``first`` is home and ``second`` is away. Each slot
-    carries the two outcome coins (YES, NO) derived from its id.
-    """
+    """A three-way contest reconstructed from three consecutive outcome ids."""
 
     start_id: int
     first: str
@@ -168,25 +152,14 @@ class CardMarket(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class CardOutcome(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One outcome slot as frozen into a match card.
-
-    The Hyperliquid side is ``None`` for a Polymarket-only card, so the builder
-    knows which half of its combination set is unavailable.
-    """
+    """One outcome slot as frozen into a match card."""
 
     polymarket: TokenSide
     hyperliquid: TokenSide | None = None
 
 
 class MatchCard(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One reviewed fixture: the durable input to the offline builder.
-
-    The card is the single source of truth between the networked ``discover``
-    stage and the offline ``build`` stage. It carries the fixture identity, the
-    six Polymarket tokens grouped by outcome, the same six Hyperliquid coins
-    when the fixture was matched and the frozen CLOB metadata for every
-    Polymarket token.
-    """
+    """One reviewed fixture: the durable input to the offline builder."""
 
     slug: str
     title: str
@@ -197,29 +170,14 @@ class MatchCard(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     polymarket_markets: dict[str, CardMarket] = msgspec.field(default_factory=dict)
 
     def outcome(self, key: str) -> CardOutcome:
-        """Return one outcome slot, or raise when the card is incomplete.
-
-        Args:
-            key: Outcome key, one of :data:`OUTCOME_KEYS`.
-
-        Returns:
-            The frozen outcome slot.
-
-        Raises:
-            KeyError: If the card has no such slot.
-        """
+        """Return one outcome slot, or raise when the card is incomplete."""
         try:
             return self.outcomes[key]
         except KeyError:
             raise KeyError(f"match card {self.slug} has no {key!r} outcome") from None
 
     def token_ids(self) -> tuple[str, ...]:
-        """Return every Polymarket token id in outcome and side order.
-
-        Returns:
-            Six token ids: ``home_win`` YES/NO, ``draw`` YES/NO, ``away_win``
-            YES/NO.
-        """
+        """Return every Polymarket token id in outcome and side order."""
         return tuple(
             token
             for key in OUTCOME_KEYS
@@ -227,12 +185,7 @@ class MatchCard(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
         )
 
     def coin_ids(self) -> tuple[str, ...]:
-        """Return every Hyperliquid coin the card recorded, in pair order.
-
-        Returns:
-            Six coins for a complete card, empty when no slot has a Hyperliquid
-            side, or just the matched subset for a partial card.
-        """
+        """Return every Hyperliquid coin the card recorded, in pair order."""
         return tuple(
             coin
             for key in OUTCOME_KEYS
@@ -246,15 +199,7 @@ class CardError(Exception):
 
 
 def validate_card(card: MatchCard) -> None:
-    """Check that a card carries all three outcomes and all token metadata.
-
-    Args:
-        card: Card to check, normally just decoded from disk.
-
-    Raises:
-        CardError: If a slot is missing or unknown, a token id repeats, or a
-            Polymarket token has no frozen metadata.
-    """
+    """Check that a card carries all three outcomes and all token metadata."""
     missing = [key for key in OUTCOME_KEYS if key not in card.outcomes]
     if missing:
         raise CardError(f"match card {card.slug} is missing outcome(s): {', '.join(missing)}")
@@ -275,43 +220,18 @@ def validate_card(card: MatchCard) -> None:
 
 
 def _token_pair(card: MatchCard, key: str) -> tuple[str, str]:
-    """Return one slot's Polymarket YES/NO token ids.
-
-    Args:
-        card: Card being checked.
-        key: Outcome key, one of :data:`OUTCOME_KEYS`.
-
-    Returns:
-        The YES and NO token ids.
-    """
+    """Return one slot's Polymarket YES/NO token ids."""
     side = card.outcome(key).polymarket
     return side.yes, side.no
 
 
 def encode_card(card: MatchCard) -> str:
-    """Render a match card as reviewable, newline-terminated JSON.
-
-    Args:
-        card: Validated card to encode.
-
-    Returns:
-        Indented JSON text.
-    """
+    """Render a match card as reviewable, newline-terminated JSON."""
     return msgspec.json.format(msgspec.json.encode(card), indent=2).decode() + "\n"
 
 
 def decode_card(text: str) -> MatchCard:
-    """Decode and validate a match card.
-
-    Args:
-        text: JSON text read from a card file.
-
-    Returns:
-        The validated card.
-
-    Raises:
-        CardError: If the text does not decode into a complete card.
-    """
+    """Decode and validate a match card."""
     try:
         card = msgspec.json.decode(text, type=MatchCard)
     except (msgspec.DecodeError, msgspec.ValidationError) as exc:
@@ -329,12 +249,7 @@ class MatchStatus(StrEnum):
 
 
 class Pairing(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One fixture with its Hyperliquid match state.
-
-    ``candidates`` lists the start ids of every contest that matched both
-    participants; more than one means :attr:`MatchStatus.AMBIGUOUS` and the
-    human must choose a triplet in the review stage.
-    """
+    """One fixture with its Hyperliquid match state."""
 
     fixture: Fixture
     status: MatchStatus
@@ -342,13 +257,7 @@ class Pairing(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
     candidates: tuple[int, ...] = ()
 
     def coin_rows(self) -> tuple[tuple[str, str, TokenSide, TokenSide | None], ...]:
-        """Return each outcome slot with its Polymarket and Hyperliquid tokens.
-
-        Returns:
-            ``(label, outcome key, polymarket tokens, hyperliquid tokens)`` in
-            ``OUTCOME_KEYS`` order; the Hyperliquid side is ``None`` when the
-            fixture is unmatched or ambiguous.
-        """
+        """Return each outcome slot with its Polymarket and Hyperliquid tokens."""
         match = self.match
         return (
             (

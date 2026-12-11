@@ -1,8 +1,4 @@
-"""Scan git-tracked files for accidentally committed secrets.
-
-The scanner reports only file paths and rule names, never the matching text. It
-is intentionally read-only: it does not redact, rewrite, or stage anything.
-"""
+"""Scan git-tracked files for accidentally committed secrets."""
 
 from __future__ import annotations
 
@@ -39,18 +35,7 @@ _RULES: Final[tuple[tuple[str, re.Pattern[bytes]], ...]] = (
 
 
 def _tracked_files(root: Path) -> list[Path]:
-    """Return every file tracked by git under ``root``.
-
-    Args:
-        root: Repository root that contains the ``.git`` directory.
-
-    Returns:
-        Absolute paths for all tracked files, including names with spaces or
-        non-ASCII characters.
-
-    Raises:
-        subprocess.CalledProcessError: If ``git ls-files`` fails.
-    """
+    """Return every file tracked by git under ``root``."""
     result = subprocess.run(
         ["git", "ls-files", "-z"],
         cwd=root,
@@ -65,15 +50,7 @@ def _tracked_files(root: Path) -> list[Path]:
 
 
 def _scan_file(path: Path) -> list[str]:
-    """Return the rule names that match ``path`` without retaining matches.
-
-    Args:
-        path: File to inspect.
-
-    Returns:
-        Matching rule names, in rule declaration order. Unreadable tracked files
-        produce a warning and no rules.
-    """
+    """Return the rule names that match ``path`` without retaining matches."""
     try:
         content = path.read_bytes()
     except OSError as exc:
@@ -83,17 +60,7 @@ def _scan_file(path: Path) -> list[str]:
 
 
 def _scan(root: Path) -> list[tuple[Path, list[str]]]:
-    """Scan every tracked file under ``root``.
-
-    Args:
-        root: Repository root that contains the ``.git`` directory.
-
-    Returns:
-        One ``(relative path, rule names)`` entry per offending file.
-
-    Raises:
-        subprocess.CalledProcessError: If ``git ls-files`` fails.
-    """
+    """Scan every tracked file under ``root``."""
     findings: list[tuple[Path, list[str]]] = []
     for path in _tracked_files(root):
         rules = _scan_file(path)
@@ -103,15 +70,7 @@ def _scan(root: Path) -> list[tuple[Path, list[str]]]:
 
 
 def main(argv: Sequence[str]) -> None:
-    """Scan tracked files and exit non-zero when a possible secret is found.
-
-    Args:
-        argv: Command-line arguments, usually ``sys.argv[1:]``.
-
-    Raises:
-        SystemExit: Exit 1 when any tracked file matches a rule, or exit 2 when
-            ``git ls-files`` cannot run in the selected root.
-    """
+    """Scan tracked files and exit non-zero when a possible secret is found."""
     parser = argparse.ArgumentParser(
         prog="script.security.scan",
         description="Scan git-tracked files for committed secrets.",

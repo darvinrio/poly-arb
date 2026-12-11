@@ -1,10 +1,4 @@
-"""Entry point: publish sample events to the bus and send them to Telegram.
-
-A local ``SamplePublisher`` emits a random ``IntMessage`` or ``StringMessage``
-every 1–5s forever, and the ``TelegramService`` renders each into a message
-posted to the configured chat. Ctrl-C is the only exit; verify by watching a
-message land in the chat every 1–5s.
-"""
+"""Entry point: publish sample events to the bus and send them to Telegram."""
 
 import asyncio
 import random
@@ -42,26 +36,12 @@ class SamplePublisher(Publisher):
 
 
 def format_int(event: IntMessage) -> str:
-    """Format an ``IntMessage`` for Telegram.
-
-    Args:
-        event: The integer sample event.
-
-    Returns:
-        The message text.
-    """
+    """Format an ``IntMessage`` for Telegram."""
     return f"int: {event.value}"
 
 
 def format_string(event: StringMessage) -> str:
-    """Format a ``StringMessage`` for Telegram.
-
-    Args:
-        event: The string sample event.
-
-    Returns:
-        The message text.
-    """
+    """Format a ``StringMessage`` for Telegram."""
     return f"string: {event.value!r}"
 
 

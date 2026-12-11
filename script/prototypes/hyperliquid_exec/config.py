@@ -1,10 +1,4 @@
-"""Execution credentials: load ``.env`` then build a configured execution client.
-
-The private key is only read when a command actually needs to sign (live
-placement, ``--selfcheck``); import never touches the environment, so offline
-``place --dry-run`` works unconfigured. The key is never logged — callers log
-the derived address instead.
-"""
+"""Execution credentials: load ``.env`` then build a configured execution client."""
 
 import os
 
@@ -19,14 +13,7 @@ PRIVATE_KEY_ENV: str = "DOSAI_PK"
 
 
 def load_account() -> LocalAccount:
-    """Load ``.env`` and build the signing account from ``DOSAI_PK``.
-
-    Returns:
-        The local signing account.
-
-    Raises:
-        RuntimeError: If ``DOSAI_PK`` is missing or empty after ``.env`` load.
-    """
+    """Load ``.env`` and build the signing account from ``DOSAI_PK``."""
     load_dotenv()
     private_key = os.environ.get(PRIVATE_KEY_ENV, "")
     if not private_key:
@@ -37,21 +24,7 @@ def load_account() -> LocalAccount:
 
 
 def load_client(timeout_s: float | None = None) -> HyperliquidExecutionClient:
-    """Build a mainnet execution client from ``DOSAI_PK``.
-
-    Args:
-        timeout_s: Optional per-call HTTP timeout override in seconds. A tiny
-            value forces a deterministic transport timeout, which is how the
-            ambiguous place path is verified against a live account; ``None``
-            uses the client's default.
-
-    Returns:
-        A client configured for the fixed mainnet exchange endpoint.
-
-    Raises:
-        RuntimeError: If ``DOSAI_PK`` is missing or empty after ``.env`` load, or
-            ``timeout_s`` is not positive.
-    """
+    """Build a mainnet execution client from ``DOSAI_PK``."""
     if timeout_s is not None and timeout_s <= 0:
         raise RuntimeError(f"timeout must be > 0 seconds: {timeout_s}")
     account = load_account()

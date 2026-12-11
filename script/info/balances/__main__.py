@@ -1,18 +1,4 @@
-"""Print the USDC trading balance of each configured execution venue.
-
-Builds each venue's execution client from the same ``.env`` credentials
-``script.arb_exec`` uses and calls its :meth:`available_balance`, the balance
-duty :class:`~src.execution.client.ExecutionClient` puts on every client, once
-per venue: an unsigned info read on Hyperliquid and a signed L2 read on
-Polymarket. The
-balances go to stdout so they can be piped or redirected; progress and failures
-go to the loguru console sink on stderr. A venue whose credentials are unset is
-skipped with a warning naming its env var, so one unconfigured venue never hides
-the other's balance; any venue that was queried but failed exits 1.
-
-Usage:
-    uv run python -m script.info.balances [hyperliquid] [polymarket]
-"""
+"""Print the USDC trading balance of each configured execution venue."""
 
 import asyncio
 import sys
@@ -35,12 +21,7 @@ VENUES: Final[frozenset[str]] = frozenset({"hyperliquid", "polymarket"})
 
 @runtime_checkable
 class BalanceClient(Protocol):
-    """A live client that is an async context manager and a balance source.
-
-    The structural shape both venue execution clients already have: an async
-    context manager that answers :meth:`available_balance`. Probing it keeps
-    the script honest about what it calls before calling it.
-    """
+    """A live client that is an async context manager and a balance source."""
 
     async def __aenter__(self) -> "BalanceClient":
         """Enter the async context, creating the transport on first use."""
@@ -59,20 +40,7 @@ async def _print_balance(
     name: str,
     load_client: Callable[[], BalanceClient],
 ) -> Decimal:
-    """Read one venue's USDC balance and print it to stdout.
-
-    Args:
-        name: Venue name, printed as the line's label.
-        load_client: The venue's credential loader, which builds a live client
-            from the environment.
-
-    Returns:
-        The account-level USDC balance the venue reports.
-
-    Raises:
-        RuntimeError: If the venue's env vars are unset or unusable.
-        ExecutionError: If the balance request fails.
-    """
+    """Read one venue's USDC balance and print it to stdout."""
     client = load_client()
     if not isinstance(client, BalanceClient):
         raise ExecutionError(f"{name} client does not expose a USDC balance")
@@ -84,14 +52,7 @@ async def _print_balance(
 
 
 async def _print_all(names: list[str]) -> bool:
-    """Print every requested venue's balance, reporting failures per venue.
-
-    Args:
-        names: Venue names to query, in command-line order.
-
-    Returns:
-        True when every requested venue printed a balance, else False.
-    """
+    """Print every requested venue's balance, reporting failures per venue."""
     loaders: dict[str, Callable[[], BalanceClient]] = {
         "hyperliquid": load_hl_client,
         "polymarket": load_pm_client,
@@ -109,12 +70,7 @@ async def _print_all(names: list[str]) -> bool:
 
 
 def main(argv: list[str]) -> None:
-    """Print each requested venue's USDC balance, or exit non-zero on failure.
-
-    Args:
-        argv: Command-line arguments; zero entries query both venues, any
-            others are venue names, every one of which must be recognized.
-    """
+    """Print each requested venue's USDC balance, or exit non-zero on failure."""
     setup_logging("info_balances")
     names = argv[1:]
     unknown = [name for name in names if name not in VENUES]

@@ -202,18 +202,7 @@ neg_risk = false
     extra: str = "",
     balance_refresh_ms: str | None = None,
 ) -> str:
-    """Build a complete cross-venue TOML fixture.
-
-    Args:
-        target: Execution notional target.
-        max_size: Detector size cap every fixture pair declares.
-        markets: PM metadata table text.
-        extra: Additional TOML text appended to the fixture.
-        balance_refresh_ms: Optional explicit balance-ledger TTL in milliseconds.
-
-    Returns:
-        Complete TOML fixture.
-    """
+    """Build a complete cross-venue TOML fixture."""
     refresh = "" if balance_refresh_ms is None else f'\nbalance_refresh_ms = "{balance_refresh_ms}"'
     return f"""
 [execution]
@@ -262,12 +251,7 @@ legs = [
 
 
 def _seed_text() -> str:
-    """Build the operator's asset-only seed: instruments, no execution data.
-
-    The real seeds are operator-owned and change as new matches are added, so the
-    fixture carries the shape rather than the file: subscribed instruments, no
-    ``[[pairs]]`` and no ``[[polymarket.markets]]``.
-    """
+    """Build the operator's asset-only seed: instruments, no execution data."""
     assets = [str(index) for index in range(1, 7)]
     return f"""
 [polymarket]
@@ -279,14 +263,7 @@ coins = ["44650", "44651", "44660", "44661", "44670", "44671"]
 
 
 def _resolve_text(text: str) -> ResolvedArbExec:
-    """Decode and resolve a TOML fixture in a temporary directory.
-
-    Args:
-        text: TOML fixture text.
-
-    Returns:
-        The resolved configuration object.
-    """
+    """Decode and resolve a TOML fixture in a temporary directory."""
     with TemporaryDirectory() as directory:
         path = Path(directory) / "config.toml"
         path.write_text(text)
@@ -296,16 +273,7 @@ def _resolve_text(text: str) -> ResolvedArbExec:
 def _execution(
     target: str = "2", max_signal_age_ms: str = "1000", balance_refresh_ms: str = "60000"
 ) -> ResolvedExecution:
-    """Build validated execution settings for a direct planner call.
-
-    Args:
-        target: Cheapest-leg notional target in USDC.
-        max_signal_age_ms: Signal and leg age limit in milliseconds.
-        balance_refresh_ms: Balance-ledger maintenance interval in milliseconds.
-
-    Returns:
-        The execution settings the planner reads.
-    """
+    """Build validated execution settings for a direct planner call."""
     return ResolvedExecution(
         leg_notional_target=Decimal(target),
         max_signal_age_ms=int(max_signal_age_ms),
@@ -314,11 +282,7 @@ def _execution(
 
 
 def _now_ms() -> int:
-    """Return the current epoch milliseconds for a freshness-passing fixture.
-
-    Returns:
-        The current local epoch milliseconds.
-    """
+    """Return the current epoch milliseconds for a freshness-passing fixture."""
     return time.time_ns() // 1_000_000
 
 
@@ -333,24 +297,7 @@ def _signal(
     leg_age_ms: int = 0,
     latencies_ms: tuple[int, ...] | None = None,
 ) -> ArbSignal:
-    """Build one fired signal for a config fixture pair.
-
-    Args:
-        ts_ms: Detection stamp the pair-level freshness gate reads; defaults to
-            now, and a stamp left in the past makes that gate fail.
-        prices: Per-leg top asks, cheapest leg first in the sizing examples.
-        sizes: Per-leg top-of-book sizes the top-size gate reads.
-        weight: Weight given to every leg; only a unit weight is executable.
-        legs: Venue and venue-native id of each priced leg, in signal order.
-        pair_id: Id of the config fixture pair the signal prices.
-        leg_age_ms: Extra age stamped onto every leg's book arrival, so the
-            per-leg freshness gate can be exercised on an otherwise fresh signal.
-        latencies_ms: Per-leg book-to-detection delays, overriding ``leg_age_ms``
-            for Telegram latency-table assertions.
-
-    Returns:
-        A signal priced at the given asks with a per-leg top-of-book size.
-    """
+    """Build one fired signal for a config fixture pair."""
     stamp_ms = _now_ms() if ts_ms is None else ts_ms
     ages = (leg_age_ms,) * len(legs) if latencies_ms is None else latencies_ms
     signal_legs = [
@@ -378,12 +325,7 @@ def _signal(
 
 
 def _report() -> ExecutionReport:
-    """Build one filled execution report with venue and transport detail.
-
-    Returns:
-        A report whose first leg filled, whose second leg errored, and whose
-        attempt carries the error text.
-    """
+    """Build one filled execution report with venue and transport detail."""
     return ExecutionReport(
         pair_id=1,
         status="partial",
@@ -426,11 +368,7 @@ def _report() -> ExecutionReport:
 
 
 async def _drain(yields: int = 5) -> None:
-    """Yield to the event loop so subscribed services consume published events.
-
-    Args:
-        yields: Number of event-loop turns to give the running services.
-    """
+    """Yield to the event loop so subscribed services consume published events."""
     for _ in range(yields):
         await asyncio.sleep(0)
 
@@ -444,19 +382,7 @@ def _result(
     error: str | None = None,
     client_order_id: str | None = None,
 ) -> OrderResult:
-    """Build one venue order result for a fake client to answer a leg with.
-
-    Args:
-        status: The venue's own per-order status.
-        oid: The venue's order id, spelled the way that venue spells it.
-        filled_size: The venue's own filled quantity.
-        avg_price: The venue's own average fill price.
-        error: The venue's rejection text.
-        client_order_id: The cloid the submission carried.
-
-    Returns:
-        The result the fake client returns for that leg.
-    """
+    """Build one venue order result for a fake client to answer a leg with."""
     return OrderResult(
         status=status,
         oid=oid,
@@ -468,20 +394,7 @@ def _result(
 
 
 class _FakeExecutionClient(ExecutionClient):
-    """Stand in for a venue execution client: scripted outcomes, no transport.
-
-    Every placed order is recorded, so a test can assert that an attempt placed
-    exactly one order per leg and issued no cancel, retry or compensating order.
-    A scripted outcome that is an exception is raised instead of returned, which
-    is how an ambiguous transport failure reaches the service, and an optional
-    gate holds the submission open so a test can keep an attempt in flight. It
-    also answers ``available_balance`` reads: an optional arm-time seed answers
-    exactly one read, then a scripted balance list replies in order (the last
-    value repeats), and neither makes the read fail the way an unreadable venue
-    does. ``open_positions`` answers from a scripted holding map, defaulting
-    every requested asset to zero, and can be made to fail like a venue whose
-    position read is unavailable.
-    """
+    """Stand in for a venue execution client: scripted outcomes, no transport."""
 
     def __init__(
         self,
@@ -493,26 +406,7 @@ class _FakeExecutionClient(ExecutionClient):
         position_error: Exception | None = None,
         sells: Mapping[str, OrderResult | Exception] | None = None,
     ) -> None:
-        """Record every order and answer each one from the scripted outcome map.
-
-        Args:
-            venue: The venue this fake trades; every order it receives must
-                belong to it.
-            outcomes: Per-asset scripted answer for a buy; an exception is raised
-                instead of returned, and an unscripted asset fails the test.
-            gate: When set, ``place_order`` waits for it, holding the attempt in
-                flight until the test releases it.
-            balance_script: Balances ``available_balance`` answers with, one per
-                read until the script is exhausted, then the last repeats;
-                ``None`` makes every balance read raise, as an unreadable
-                venue would.
-            positions: Held quantity per asset ``open_positions`` reports; an
-                unlisted requested asset reads zero.
-            position_error: When set, every ``open_positions`` read raises it,
-                as a venue whose position read cannot be established would.
-            sells: Per-asset scripted answer for a sell, falling back to
-                ``outcomes`` when absent.
-        """
+        """Record every order and answer each one from the scripted outcome map."""
         self._venue = venue
         self._outcomes = dict(outcomes)
         self._sells = dict(sells) if sells is not None else {}
@@ -529,46 +423,19 @@ class _FakeExecutionClient(ExecutionClient):
         self.closed = False
 
     def seed(self, balance: Decimal) -> None:
-        """Prime the one arm-time balance answer the service seeds its ledger with.
-
-        Args:
-            balance: The venue's answer to the service's seed read, consumed
-                once before the scripted refresh answers begin.
-        """
+        """Prime the one arm-time balance answer the service seeds its ledger with."""
         self._seed_balance = balance
 
     def script(self, asset_id: str, outcome: OrderResult | Exception) -> None:
-        """Replace one asset's answer for every later submission.
-
-        Args:
-            asset_id: The venue-native instrument to re-script.
-            outcome: The next and subsequent answer for that asset.
-        """
+        """Replace one asset's answer for every later submission."""
         self._outcomes[asset_id] = outcome
 
     def queue(self, asset_id: str, *outcomes: OrderResult | Exception) -> None:
-        """Answer an asset's next submissions in order before the standing outcome.
-
-        Args:
-            asset_id: The venue-native instrument to script a sequence for.
-            outcomes: One answer per submission, consumed in order; the standing
-                outcome answers again once the sequence runs out.
-        """
+        """Answer an asset's next submissions in order before the standing outcome."""
         self._queued[asset_id] = list(outcomes)
 
     async def place_order(self, order: StandardOrder) -> OrderResult:
-        """Record one order and answer with the venue result scripted for it.
-
-        Args:
-            order: The standardized order the execution service placed.
-
-        Returns:
-            The scripted result for the order's asset.
-
-        Raises:
-            Exception: The scripted failure for the order's asset, when the
-                outcome was scripted as an exception.
-        """
+        """Record one order and answer with the venue result scripted for it."""
         if order.venue != self._venue:
             raise AssertionError(f"order for {order.venue} placed on the {self._venue} client")
         self.orders.append(order)
@@ -587,16 +454,7 @@ class _FakeExecutionClient(ExecutionClient):
         return outcome
 
     async def available_balance(self) -> Decimal:
-        """Answer one balance read: the arm-time seed first, then the script.
-
-        Returns:
-            The one seeded balance, then the next scripted balance, or the last
-            scripted one once the script ran out.
-
-        Raises:
-            ExecutionError: When neither a seed nor a balance was scripted, the
-                way an unreadable venue or a failing transport would.
-        """
+        """Answer one balance read: the arm-time seed first, then the script."""
         self.balance_reads += 1
         if self._seed_balance is not None:
             seed = self._seed_balance
@@ -609,17 +467,7 @@ class _FakeExecutionClient(ExecutionClient):
         return self._balance_script[0]
 
     async def open_positions(self, asset_ids: Sequence[str]) -> Mapping[str, Decimal]:
-        """Answer one position read from the scripted holding map.
-
-        Args:
-            asset_ids: The venue-native instruments the service asked about.
-
-        Returns:
-            The scripted holding per asset, defaulting to zero.
-
-        Raises:
-            Exception: The scripted position-read failure, when one was set.
-        """
+        """Answer one position read from the scripted holding map."""
         self.position_reads += 1
         self.position_read_assets.append(tuple(asset_ids))
         if self._position_error is not None:
@@ -627,16 +475,7 @@ class _FakeExecutionClient(ExecutionClient):
         return {asset: self._positions.get(asset, Decimal(0)) for asset in asset_ids}
 
     async def cancel(self, venue: ExecutionVenue, asset_id: str, oid: int | str) -> CancelResult:
-        """Fail the test: the strategy must never cancel an order itself.
-
-        Args:
-            venue: Venue the order would live on.
-            asset_id: Instrument the order would be placed on.
-            oid: Order id the service would cancel.
-
-        Raises:
-            AssertionError: Always; an application-side cancel is forbidden.
-        """
+        """Fail the test: the strategy must never cancel an order itself."""
         raise AssertionError(f"arb_exec must not cancel {venue} {asset_id} oid={oid}")
 
     async def aclose(self) -> None:
@@ -645,19 +484,7 @@ class _FakeExecutionClient(ExecutionClient):
 
 
 async def _await_reads(clients: Sequence[_FakeExecutionClient], reads: int) -> None:
-    """Wait until every fake client has served the expected number of balance reads.
-
-    The settle path adopts a venue's balance right after its read returns, so
-    the extra loop turns after the reads land also let the adoption reach the
-    ledger before the test publishes the next signal.
-
-    Args:
-        clients: The fake clients whose balance reads are awaited.
-        reads: Number of balance reads each fake must have served.
-
-    Raises:
-        AssertionError: If the reads do not land within a bounded wait.
-    """
+    """Wait until every fake client has served the expected number of balance reads."""
     for _ in range(200):
         if all(client.balance_reads >= reads for client in clients):
             break
@@ -672,17 +499,7 @@ async def _await_reads(clients: Sequence[_FakeExecutionClient], reads: int) -> N
 def _filled(
     oid: int | str, price: Decimal, *, size: Decimal = Decimal("20"), cloid: str | None = None
 ) -> OrderResult:
-    """Build a whole filled result for one leg of the pair-2 fixture.
-
-    Args:
-        oid: The venue's order id, as that venue spells it.
-        price: The leg's top ask the order was placed at.
-        size: The venue's own filled quantity.
-        cloid: The cloid the submission carried, where the venue supports one.
-
-    Returns:
-        A ``filled`` result for that leg.
-    """
+    """Build a whole filled result for one leg of the pair-2 fixture."""
     return _result("filled", oid=oid, filled_size=size, avg_price=price, client_order_id=cloid)
 
 
@@ -691,20 +508,7 @@ async def _one_report(
     clients: Mapping[Venue, ExecutionClient] | None = None,
     balances: Mapping[Venue, Decimal] | None = None,
 ) -> ExecutionReport:
-    """Publish one signal through a fresh execution service and return its report.
-
-    Args:
-        signal: The signal to publish; it must be freshly stamped to pass the
-            planner's own freshness gate.
-        clients: Armed venue clients, or None for observation mode. Each fake is
-            seeded before the run, because the service now reads its own ledger
-            seed; without ``balances`` every armed fake gets a generous 1000.
-        balances: Per-venue USDC seed for the balance gate; a fake absent from
-            it stays unreadable, as a venue whose balance cannot be read would.
-
-    Returns:
-        The single report the service published for the synthetic signal.
-    """
+    """Publish one signal through a fresh execution service and return its report."""
     if clients is not None:
         for venue, client in clients.items():
             if isinstance(client, _FakeExecutionClient):
@@ -738,18 +542,7 @@ async def _running_armed(
         asyncio.Queue[ExposureReport],
     ]
 ]:
-    """Run one armed service across several signals, with both report streams.
-
-    Args:
-        clients: Armed venue fakes; each is seeded with a generous USDC balance
-            before the service reads its ledger.
-        risk: Exposure-safety limits; ``None`` uses a single-rung ladder so the
-            immediate repair pass is terminal and publishes its outcome.
-
-    Yields:
-        The running service and the queues its ``ExecutionReport`` and
-        ``ExposureReport`` events land in.
-    """
+    """Run one armed service across several signals, with both report streams."""
     for client in clients.values():
         client.seed(Decimal("1000"))
     bus = EventBus()
@@ -776,45 +569,19 @@ async def _running_armed(
 
 
 async def _next_report(queue: asyncio.Queue[ExecutionReport]) -> ExecutionReport:
-    """Wait for the next execution report, failing the test instead of hanging.
-
-    Args:
-        queue: The running service's execution-report queue.
-
-    Returns:
-        The next published execution report.
-    """
+    """Wait for the next execution report, failing the test instead of hanging."""
     return await asyncio.wait_for(queue.get(), _EVENT_DRAIN_S)
 
 
 async def _next_exposure(queue: asyncio.Queue[ExposureReport]) -> ExposureReport:
-    """Wait for the next exposure report, failing the test instead of hanging.
-
-    Args:
-        queue: The running service's exposure-report queue.
-
-    Returns:
-        The next published exposure report.
-    """
+    """Wait for the next exposure report, failing the test instead of hanging."""
     return await asyncio.wait_for(queue.get(), _EVENT_DRAIN_S)
 
 
 async def _next_exposure_action(
     queue: asyncio.Queue[ExposureReport], action: str
 ) -> ExposureReport:
-    """Wait for the next exposure report with one action, skipping the rest.
-
-    A latched attempt publishes a ``detected`` report and then, once the repair
-    runs, an ``unwound`` or ``failed`` report. Some tests only care about the
-    detection that follows a later attempt, so they filter on the action.
-
-    Args:
-        queue: The running service's exposure-report queue.
-        action: The action the test is waiting for.
-
-    Returns:
-        The next exposure report carrying that action.
-    """
+    """Wait for the next exposure report with one action, skipping the rest."""
     while True:
         report = await _next_exposure(queue)
         if report.action == action:
@@ -822,16 +589,7 @@ async def _next_exposure_action(
 
 
 async def _publish_book(service: ArbExecutionService, book: Book) -> None:
-    """Publish one book and wait until the service's exit cache holds it.
-
-    Args:
-        service: The running armed service.
-        book: The book to publish. Its own ``received_ts_ms`` decides freshness.
-
-    Raises:
-        AssertionError: If the book has not reached the cache within a bounded
-            wait, which would make an exit test nondeterministic.
-    """
+    """Publish one book and wait until the service's exit cache holds it."""
     service.bus.publish(book)
     key = (book.venue, book.asset_id)
     for _ in range(200):
@@ -843,15 +601,7 @@ async def _publish_book(service: ArbExecutionService, book: Book) -> None:
 
 @contextmanager
 def _captured_logs() -> Iterator[list[str]]:
-    """Collect loguru output of a command run, with the command's log setup disabled.
-
-    ``main`` calls ``setup_logging``, which removes every installed handler and
-    writes a file under ``logs/``; the command's own setup is replaced so the
-    collecting sink survives and no test run leaves a log file behind.
-
-    Yields:
-        The list every emitted log line is appended to.
-    """
+    """Collect loguru output of a command run, with the command's log setup disabled."""
     lines: list[str] = []
     with patch("script.arb_exec.__main__.setup_logging"):
         handler_id = logger.add(lines.append)
@@ -865,41 +615,20 @@ class _FakeTelegramApi:
     """Stand in for ``httpx.AsyncClient.post`` so no test message leaves the process."""
 
     def __init__(self, status_code: int = 200) -> None:
-        """Record every attempted send and answer with a fixed status.
-
-        Args:
-            status_code: Status the fake Bot API answers with; non-2xx makes
-                the real telegram sink drop the message as it would on an error.
-        """
+        """Record every attempted send and answer with a fixed status."""
         self.status_code = status_code
         self.texts: list[str] = []
         self.payloads: list[dict[str, object]] = []
 
     async def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
-        """Record the body and text of one ``sendMessage`` call.
-
-        Args:
-            url: Bot API endpoint; unused, the fake serves every endpoint.
-            json: Request body carrying ``chat_id``, ``text`` and optionally
-                ``parse_mode``.
-
-        Returns:
-            A response with the configured status code.
-        """
+        """Record the body and text of one ``sendMessage`` call."""
         self.payloads.append(dict(json))
         self.texts.append(str(json["text"]))
         return httpx.Response(self.status_code, json={"ok": self.status_code < 300})
 
 
 def _telegram_sink() -> None:
-    """Import the real telegram sink once, with placeholder credentials.
-
-    The sink's credentials module raises at import without credentials and
-    ``load_dotenv`` never overrides the environment, so a patched environment is
-    enough to cache the production sink for a test that never reaches the
-    network. Importing it again with real credentials is a no-op, so this stays
-    honest in a configured environment too.
-    """
+    """Import the real telegram sink once, with placeholder credentials."""
     with patch.dict("os.environ", _TELEGRAM_ENV):
         importlib.import_module("src.sinks.telegram.service")
 
@@ -1057,11 +786,7 @@ class ArbExecObservationTests(unittest.IsolatedAsyncioTestCase):
     """Exercise the observation composition: datasets, service wiring and planned reports."""
 
     async def _shutdown(self, services: Sequence[Service]) -> None:
-        """Shut composed services down in reverse order, as the runner does.
-
-        Args:
-            services: Services composed by the wiring under test.
-        """
+        """Shut composed services down in reverse order, as the runner does."""
         for service in reversed(services):
             await service.shutdown()
 
@@ -1089,7 +814,7 @@ class ArbExecObservationTests(unittest.IsolatedAsyncioTestCase):
         """Compose sinks, both strategies and both venues, constructing no venue client."""
         services = _wire(_resolve_text(_config_text()), DEFAULT_FLUSH_ROWS)
         try:
-            # Telegram is wired only when its credentials resolve, so it is excluded here.
+            # Telegram excluded: wired only when credentials resolve.
             names = [type(s).__name__ for s in services if type(s).__name__ != "TelegramService"]
             self.assertEqual(
                 names,
@@ -1339,16 +1064,7 @@ class ArbExecAttemptTests(unittest.IsolatedAsyncioTestCase):
     def _clients(
         self, polymarket: OrderResult | Exception, hyperliquid: OrderResult | Exception
     ) -> tuple[dict[Venue, ExecutionClient], _FakeExecutionClient, _FakeExecutionClient]:
-        """Arm the pair-2 fixture with one scripted client per venue.
-
-        Args:
-            polymarket: Scripted outcome for the Polymarket leg ``1``.
-            hyperliquid: Scripted outcome for the Hyperliquid leg ``#44650``.
-
-        Returns:
-            The client mapping to arm the service with, plus both fakes so a test
-            can assert what each one was asked to do.
-        """
+        """Arm the pair-2 fixture with one scripted client per venue."""
         pm = _FakeExecutionClient("polymarket", {"1": polymarket})
         hl = _FakeExecutionClient("hyperliquid", {"#44650": hyperliquid})
         return {"polymarket": pm, "hyperliquid": hl}, pm, hl
@@ -1541,14 +1257,7 @@ class ArbExecExposureMathTests(unittest.TestCase):
     """Exercise the pure ledger, residual and deduplicated exposure helpers."""
 
     def _pair(self, pair_id: int) -> ResolvedPair:
-        """Return one fixture pair by id.
-
-        Args:
-            pair_id: The fixture pair to select.
-
-        Returns:
-            The resolved pair.
-        """
+        """Return one fixture pair by id."""
         return next(pair for pair in _resolve_text(_config_text()).pairs if pair.id == pair_id)
 
     def _leg(
@@ -1561,20 +1270,7 @@ class ArbExecExposureMathTests(unittest.TestCase):
         price: str = "0.10",
         filled: str | None = None,
     ) -> ExecutionLegReport:
-        """Build one leg report for a hand-rolled attempt.
-
-        Args:
-            venue: The leg's venue.
-            asset_id: The leg's venue-native instrument.
-            status: The venue's leg status.
-            size: The requested quantity.
-            price: The leg's top ask.
-            filled: The venue's filled quantity; defaults to the requested size
-                for a filled or partial leg.
-
-        Returns:
-            The leg report.
-        """
+        """Build one leg report for a hand-rolled attempt."""
         quantity = Decimal(size)
         if filled is not None:
             filled_size: Decimal | None = Decimal(filled)
@@ -1594,15 +1290,7 @@ class ArbExecExposureMathTests(unittest.TestCase):
         )
 
     def _report(self, pair_id: int, legs: list[ExecutionLegReport]) -> ExecutionReport:
-        """Wrap hand-rolled legs in an execution report.
-
-        Args:
-            pair_id: The pair the legs belong to.
-            legs: The attempt's legs.
-
-        Returns:
-            The execution report.
-        """
+        """Wrap hand-rolled legs in an execution report."""
         return ExecutionReport(
             pair_id=pair_id,
             status="partial",
@@ -1722,19 +1410,7 @@ class ArbExecExposureServiceTests(unittest.IsolatedAsyncioTestCase):
         pm_sells: Mapping[str, OrderResult | Exception] | None = None,
         hl_sells: Mapping[str, OrderResult | Exception] | None = None,
     ) -> dict[Venue, _FakeExecutionClient]:
-        """Build one fake client per venue with scripted per-asset outcomes.
-
-        Args:
-            pm_outcomes: Polymarket buy outcomes keyed by asset id.
-            hl_outcomes: Hyperliquid buy outcomes keyed by coin.
-            pm_sells: Polymarket sell outcomes keyed by asset id; buys stand in
-                when absent.
-            hl_sells: Hyperliquid sell outcomes keyed by coin; buys stand in
-                when absent.
-
-        Returns:
-            The armed client mapping.
-        """
+        """Build one fake client per venue with scripted per-asset outcomes."""
         return {
             "polymarket": _FakeExecutionClient("polymarket", pm_outcomes, sells=pm_sells),
             "hyperliquid": _FakeExecutionClient("hyperliquid", hl_outcomes, sells=hl_sells),
@@ -2501,17 +2177,7 @@ class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hl.orders, [])
 
     async def test_in_flight_reservation_makes_an_overlapping_attempt_skip(self) -> None:
-        """Price an in-flight attempt into a second attempt's gate on the same venue.
-
-        Pair 2 reserves 2 USDC on Polymarket and 16 on Hyperliquid while its
-        legs sit in flight. Pair 3 needs 18 of Polymarket (both legs sum) and
-        16 of Hyperliquid, so with 20 seeded per venue the reservation leaves
-        Hyperliquid 4 available and pair 3 is skipped whole — while a third
-        signal after pair 2 settles trades normally, proving the reservation
-        is released and nothing is latched. The settle re-adopts each venue's
-        own balance answer, scripted back to 20 here, so the third attempt is
-        judged on the venue's word rather than on the spent estimate.
-        """
+        """Price an in-flight attempt into a second attempt's gate on the same venue."""
         gate = asyncio.Event()
         pm = _FakeExecutionClient(
             "polymarket",
@@ -2583,14 +2249,7 @@ class ArbExecBalanceGateTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
-    """Exercise the ledger's settle accounting and its refresh triggers, offline.
-
-    Every test drives the real service over the bus with fake clients whose
-    ``available_balance`` answers are scripted, so the settle adjustment, the
-    settle re-adoption, the evidence-forced re-adoption and the TTL
-    maintenance sweep are all observable through the gate's own skip reasons
-    without any venue connection.
-    """
+    """Exercise the ledger's settle accounting and its refresh triggers, offline."""
 
     def _service(
         self,
@@ -2598,17 +2257,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         balances: Mapping[Venue, Decimal],
         balance_refresh_ms: str = "60000",
     ) -> tuple[ArbExecutionService, EventBus, asyncio.Queue[ExecutionReport]]:
-        """Build an armed service on a fresh bus and subscribe to its reports.
-
-        Args:
-            clients: Armed fake clients, keyed by venue.
-            balances: The per-venue USDC seed the service reads at the start of
-                its run; the fakes answer it.
-            balance_refresh_ms: The ledger's maintenance interval.
-
-        Returns:
-            The service, its bus and the queue its reports are published to.
-        """
+        """Build an armed service on a fresh bus and subscribe to its reports."""
         for venue, client in clients.items():
             client.seed(balances[venue])
         bus = EventBus()
@@ -2623,14 +2272,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         return service, bus, bus.subscribe({ExecutionReport})
 
     async def test_settle_adopts_the_venue_answer_over_the_estimate(self) -> None:
-        """Charge the actual spend at settle, then replace the estimate with the venue's.
-
-        Pair 2 spends 2 USDC on Polymarket and 16 on Hyperliquid, so the
-        adjusted estimates are 18.00 and 4.00; the venues answer 17.50 and
-        3.40, and the next signals are gated on those adopted numbers —
-        pair 3 misses Polymarket by 0.50 and pair 2 misses Hyperliquid, each
-        with the venue's own figure in its skip reason.
-        """
+        """Charge the actual spend at settle, then replace the estimate with the venue's."""
         pm = _FakeExecutionClient(
             "polymarket",
             {"1": _filled("0xabc123", Decimal("0.10"))},
@@ -2678,13 +2320,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(hl.orders), 1)
 
     async def test_settle_keeps_the_adjusted_estimate_when_the_refresh_fails(self) -> None:
-        """Gate on the spend-adjusted estimate when the venue cannot be re-read.
-
-        Pair 2 spends 2 USDC on Polymarket out of a 19.00 seed, so the adjusted
-        estimate is 17.00; the balance re-read fails (no scripted answer), the
-        estimate stays, and pair 3 — which needs 18.0000 of Polymarket — is
-        skipped on it rather than on the stale 19.00 seed.
-        """
+        """Gate on the spend-adjusted estimate when the venue cannot be re-read."""
         pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
         hl = _FakeExecutionClient("hyperliquid", {"#44650": _filled(44651, Decimal("0.80"))})
         service, bus, reports = self._service(
@@ -2717,13 +2353,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("polymarket balance 17.00 < required 18.00 for its legs", second.error)
 
     async def test_unknown_leg_is_charged_its_full_requested_notional(self) -> None:
-        """Reserve the conservative cost of a leg whose outcome stayed unknown.
-
-        Pair 2's Hyperliquid leg dies ambiguously, so the settle charges its
-        full 16.00 requested notional against the 17.00 seed and the next
-        signal finds only 1.00 available there — the conservative interim
-        accounting before any venue answer can correct it.
-        """
+        """Reserve the conservative cost of a leg whose outcome stayed unknown."""
         pm = _FakeExecutionClient("polymarket", {"1": _filled("0xabc123", Decimal("0.10"))})
         hl = _FakeExecutionClient("hyperliquid", {"#44650": RuntimeError("transport hiccup")})
         service, bus, reports = self._service(
@@ -2756,15 +2386,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("hyperliquid balance 1.00 < required 16.00 for its legs", second.error)
 
     async def test_insufficient_balance_evidence_forces_a_venue_refresh(self) -> None:
-        """Re-adopt a venue whose leg was rejected for insufficient funds.
-
-        Neither leg fills, so the pair is not latched. Pair 2's Hyperliquid leg
-        is rejected with ``Insufficient margin`` and nothing was spent there, so
-        only the evidence trigger re-reads it; the venue answers 10.00 and the
-        next signal for the pair is skipped on that answer instead of trading
-        against the stale 20.00 seed. Polymarket, whose leg the venue also
-        rejected, is re-adopted by the same evidence trigger.
-        """
+        """Re-adopt a venue whose leg was rejected for insufficient funds."""
         pm = _FakeExecutionClient(
             "polymarket",
             {"1": _result("error", error="Insufficient margin")},
@@ -2805,13 +2427,7 @@ class ArbExecBalanceRefreshTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("polymarket balance 17.50 < required 18.0000 for its legs", third.error)
 
     async def test_maintenance_loop_adopts_a_topped_up_balance(self) -> None:
-        """Make an operator top-up visible within one TTL interval.
-
-        Polymarket is seeded at 1.00, so pair 1 is skipped whole; the
-        maintenance loop then re-adopts the venue's 25.00 answer, and the very
-        next signal for the pair trades. The sweep covers every ledger venue,
-        so Hyperliquid is re-adopted to 5.00 in the same pass.
-        """
+        """Make an operator top-up visible within one TTL interval."""
         pm = _FakeExecutionClient(
             "polymarket",
             {"1": _filled("0xabc123", Decimal("0.10")), "2": _filled("0xdef456", Decimal("0.80"))},
@@ -3040,24 +2656,7 @@ class ArbExecPlannerTests(unittest.TestCase):
         execution: ResolvedExecution | None = None,
         markets: Mapping[str, ResolvedPolymarketMarket] | None = None,
     ) -> ExecutionPlan:
-        """Plan one signal against its config fixture pair.
-
-        Args:
-            signal: The fired signal to plan; its pair must exist in the config.
-            resolved: Validated config supplying the pair and the Polymarket
-                metadata; defaults to the complete cross-venue fixture.
-            execution: Execution settings; default to the fixture's $2 target
-                and 1000ms age limit.
-            markets: Polymarket metadata override, to price a leg whose asset the
-                config no longer pins; defaults to the fixture's own map.
-
-        Returns:
-            The plan for the signal.
-
-        Raises:
-            PreflightError: If any preflight gate refuses the signal, which is
-                what the gate tests assert on.
-        """
+        """Plan one signal against its config fixture pair."""
         config = resolved if resolved is not None else _resolve_text(_config_text())
         pair = next(pair for pair in config.pairs if pair.id == signal.pair_id)
         return plan_signal(
@@ -3201,39 +2800,18 @@ _ARM_ENV: Final[dict[str, str]] = {
 
 
 class _RunRecorder:
-    """Stand in for ``run_all``: record the composed services and return at once.
-
-    Composition is the part of an armed run the tests can inspect safely: the
-    real runner would start the venue feeds and, with armed clients, place
-    orders, so a test records the pipeline instead of running it. ``main`` owns
-    the event loop, so the recorded services are driven afterwards from a fresh
-    one, which is safe because no composed service was ever started in it.
-    """
+    """Stand in for ``run_all``: record the composed services and return at once."""
 
     def __init__(self) -> None:
         """Start with an empty record of composed services."""
         self.services: list[Service] = []
 
     async def __call__(self, services: Sequence[Service]) -> None:
-        """Record the composed pipeline and return immediately.
-
-        Args:
-            services: The services the run would have started, in start order.
-        """
+        """Record the composed pipeline and return immediately."""
         self.services = list(services)
 
     def of(self, kind: type[Service]) -> Service:
-        """Return the one composed service of a type.
-
-        Args:
-            kind: The service class to look for.
-
-        Returns:
-            The composed service.
-
-        Raises:
-            AssertionError: If the pipeline does not hold exactly one of them.
-        """
+        """Return the one composed service of a type."""
         found = [service for service in self.services if isinstance(service, kind)]
         if len(found) != 1:
             raise AssertionError(f"expected one {kind.__name__}, composed {self.services}")
@@ -3250,36 +2828,13 @@ class _RunRecorder:
 
 
 async def _drive_execution_service(services: Sequence[Service]) -> None:
-    """Drive only the composed execution service so its arm-time seed runs.
-
-    The refused-seed tests exercise the real service refusing inside
-    ``run_all`` without starting the venue feeds. This stand-in awaits that one
-    service and lets its :class:`BalanceSeedError` propagate, exactly as the
-    real runner would after cancelling its siblings.
-
-    Args:
-        services: The services ``main`` composed, in start order.
-
-    Raises:
-        BalanceSeedError: If the execution service cannot seed its ledger.
-    """
+    """Drive only the composed execution service so its arm-time seed runs."""
     service = next(service for service in services if isinstance(service, ArbExecutionService))
     await service.run()
 
 
 def _client_mock(assets: Sequence[str] = ()) -> MagicMock:
-    """Build a stand-in venue client whose awaited methods resolve cleanly.
-
-    Args:
-        assets: Asset ids the fixed-metadata preload should appear to have
-            cached, so the arm log can count them.
-
-    Returns:
-        A mock client: ``preload_metadata`` returns a cache of that size,
-        ``available_balance`` answers a 20 USDC seed, ``open_positions`` reports
-        every requested asset flat, and ``aclose`` is awaitable, so the execution
-        service can own and close it.
-    """
+    """Build a stand-in venue client whose awaited methods resolve cleanly."""
     client = MagicMock()
     client.preload_metadata.return_value = dict.fromkeys(assets)
     client.available_balance = AsyncMock(return_value=Decimal("20"))
@@ -3299,20 +2854,7 @@ def _book(
     bid: Decimal | None = None,
     received_ts_ms: int | None = None,
 ) -> Book:
-    """Build a standardized top-of-book snapshot for one instrument.
-
-    Args:
-        venue: Instrument's venue.
-        asset_id: Venue-native instrument id.
-        ask: Price of the top ask level.
-        size: Size offered at that level.
-        bid: Price of the top bid level; absent makes the book bidless.
-        received_ts_ms: Local arrival stamp; defaults to now, and an older stamp
-            makes the book stale for exit pricing.
-
-    Returns:
-        A book with one ask level and, when given, one bid level.
-    """
+    """Build a standardized top-of-book snapshot for one instrument."""
     stamp_ms = _now_ms() if received_ts_ms is None else received_ts_ms
     return Book(
         venue=venue,
@@ -3327,15 +2869,7 @@ def _book(
 
 
 async def _detector_fires(recorder: _RunRecorder, books: Sequence[Book]) -> ArbSignal | None:
-    """Run only the composed detector and return the first signal it publishes.
-
-    Args:
-        recorder: Holds the pipeline composed by a recorded run.
-        books: Standardized books to publish, in order.
-
-    Returns:
-        The first fired signal, or None when the published books price no fire.
-    """
+    """Run only the composed detector and return the first signal it publishes."""
     detector = recorder.of(ArbDetectService)
     bus = detector.bus
     signals: asyncio.Queue[ArbSignal] = bus.subscribe({ArbSignal})
@@ -3353,15 +2887,7 @@ async def _detector_fires(recorder: _RunRecorder, books: Sequence[Book]) -> ArbS
 
 
 async def _single_report(recorder: _RunRecorder, signal: ArbSignal) -> ExecutionReport:
-    """Run only the composed execution service and return the one report it publishes.
-
-    Args:
-        recorder: Holds the pipeline composed by a recorded run.
-        signal: The signal to publish onto the pipeline's bus.
-
-    Returns:
-        The execution service's single report for that signal.
-    """
+    """Run only the composed execution service and return the one report it publishes."""
     service = recorder.of(ArbExecutionService)
     bus = service.bus
     reports: asyncio.Queue[ExecutionReport] = bus.subscribe({ExecutionReport})
@@ -3378,15 +2904,7 @@ class ArbExecArmTests(unittest.TestCase):
     """Exercise the ``--arm`` preflight: nothing is armed until everything validates."""
 
     def _config(self, directory: str, text: str | None = None) -> Path:
-        """Write a config fixture into a directory.
-
-        Args:
-            directory: Directory the config is written to.
-            text: TOML fixture text; defaults to the complete cross-venue fixture.
-
-        Returns:
-            The written config path.
-        """
+        """Write a config fixture into a directory."""
         path = Path(directory) / "config.toml"
         path.write_text(_config_text() if text is None else text)
         return path
@@ -3614,12 +3132,7 @@ class ArbExecArmTests(unittest.TestCase):
         hl.available_balance.assert_not_awaited()
 
     def test_arm_refuses_a_client_that_cannot_report_a_balance(self) -> None:
-        """Exit non-zero when an armed client's balance read raises.
-
-        A client that lacks ``available_balance`` altogether now fails through
-        the read itself (``AttributeError``) rather than a capability probe;
-        the seed's try/except turns either failure into ``BalanceSeedError``.
-        """
+        """Exit non-zero when an armed client's balance read raises."""
         pm = _client_mock(("1", "2"))
         del pm.available_balance
         hl = _client_mock()
@@ -3763,14 +3276,7 @@ class ArbExecSelfTestTests(unittest.TestCase):
         _telegram_sink()
 
     def _config(self, directory: str) -> Path:
-        """Write the complete cross-venue fixture into a directory.
-
-        Args:
-            directory: Directory the config is written to.
-
-        Returns:
-            The written config path.
-        """
+        """Write the complete cross-venue fixture into a directory."""
         path = Path(directory) / "config.toml"
         path.write_text(_config_text())
         return path
@@ -3886,14 +3392,7 @@ _CAPTURED_COMPRESSED_L2: Final = (
 
 
 def _compressed_l2(body: str) -> str:
-    """Wrap one JSON body as the venue's base64 + raw-DEFLATE ``data.c`` message.
-
-    Args:
-        body: The JSON text the venue compresses.
-
-    Returns:
-        A complete ``l2`` channel message whose ``data.c`` carries ``body``.
-    """
+    """Wrap one JSON body as the venue's base64 + raw-DEFLATE ``data.c`` message."""
     deflater = zlib.compressobj(9, zlib.DEFLATED, -15)
     raw = deflater.compress(body.encode()) + deflater.flush()
     return f'{{"channel":"l2","data":{{"c":"{base64.b64encode(raw).decode()}"}}}}'
@@ -3903,11 +3402,7 @@ class L2FeedTests(unittest.TestCase):
     """Compressed HIP-4 l2 bodies are inflated and routed like their plain variants."""
 
     def _feed(self) -> tuple[L2Feed, EventBus]:
-        """Build a feed for the captured coin with no connection attached.
-
-        Returns:
-            The feed and the bus it publishes stamped events to.
-        """
+        """Build a feed for the captured coin with no connection attached."""
         bus = EventBus()
         return L2Feed(["#426570"], bus), bus
 
@@ -3999,24 +3494,12 @@ class OutcomeBookTests(unittest.TestCase):
     """A removal index outside the maintained side fails the book closed."""
 
     def _service(self) -> tuple[OutcomeBookService, asyncio.Queue[Book]]:
-        """Build a book service for the test coin and the queue its books reach.
-
-        Returns:
-            The service and the queue subscribed to its published ``Book`` events.
-        """
+        """Build a book service for the test coin and the queue its books reach."""
         bus = EventBus()
         return OutcomeBookService(["#426570"], bus), bus.subscribe({Book})
 
     def _snapshot(self, time_ms: int, seq_id: int) -> StampedL2Snapshot:
-        """Build a stamped l2 snapshot with two levels per side.
-
-        Args:
-            time_ms: Venue timestamp of the snapshot.
-            seq_id: Per-connection sequence number.
-
-        Returns:
-            A snapshot for the test coin carrying two bids and two asks.
-        """
+        """Build a stamped l2 snapshot with two levels per side."""
         return StampedL2Snapshot(
             coin="#426570",
             time=time_ms,
@@ -4075,11 +3558,7 @@ class OutcomeBookTests(unittest.TestCase):
 
 @contextmanager
 def _feed_logs() -> Iterator[list[str]]:
-    """Collect loguru output from the feed's drop paths.
-
-    Yields:
-        The list every emitted log line is appended to.
-    """
+    """Collect loguru output from the feed's drop paths."""
     lines: list[str] = []
     handler_id = logger.add(lines.append, format="{message}")
     try:

@@ -1,22 +1,4 @@
-"""Polymarket CLOB authentication: L1 credential derivation and L2 request signing.
-
-The CLOB has two auth layers. **L1** signs a fixed ``ClobAuth`` EIP-712 message
-with the owner EOA once, over ``/auth/api-key`` (create) or
-``/auth/derive-api-key``; the response is a key/secret/passphrase triple. **L2**
-signs every subsequent request with HMAC-SHA256 over
-``timestamp + method + path + body`` using that secret, carried in the
-``POLY_*`` headers. Credentials are derived once and reused.
-
-The signing primitives live in :mod:`src.venues.polymarket.signing`; this module
-owns the transport-facing side: building the L1/L2 header sets, parsing the
-credential response, deriving credentials, and issuing authenticated requests
-with a phase-classified failure. A failure that proves the request never reached
-the CLOB — a connection/setup error, or a 4xx refusal of a state-changing request
-— is a :class:`~src.execution.client.ExecutionRejection`; everything that may
-have reached it and left an unknown outcome — a read/write timeout, a protocol
-failure, a 5xx or a 429 — is an :class:`~src.execution.client.ExecutionError`.
-No request is ever retried and secrets are never logged.
-"""
+"""Polymarket CLOB authentication: L1 credential derivation and L2 request signing."""
 
 import json
 import ssl
@@ -82,22 +64,14 @@ tuple; those may follow a partially transmitted request.
 
 
 class ApiKeyCreds(Struct):
-    """An L2 API credential triple derived from the owner EOA.
-
-    The secret is an HMAC key and the passphrase accompanies the key; both must
-    never appear in logs, so the generated repr is replaced with a redacted one.
-    """
+    """An L2 API credential triple derived from the owner EOA."""
 
     key: str
     secret: str
     passphrase: str
 
     def __repr__(self) -> str:
-        """Return a redacted representation that never exposes the secret.
-
-        Returns:
-            A fixed string with every secret field masked.
-        """
+        """Return a redacted representation that never exposes the secret."""
         return "ApiKeyCreds(key=<redacted>, secret=<redacted>, passphrase=<redacted>)"
 
 
@@ -109,67 +83,31 @@ class BalanceAllowance(Struct):
 
 
 class ClobNotFoundError(ExecutionError):
-    """The CLOB answered HTTP 404 with its documented ``Order not found`` body.
-
-    Only that documented miss maps to this type: it is evidence that the CLOB
-    holds no record of the order, which an order-status read may report as
-    *absent*. Every other non-2xx — including a 404 with an unrecognized body, a
-    5xx and transport failures — stays a plain
-    :class:`~src.execution.client.ExecutionError`, because those say nothing
-    about whether the order exists.
-    """
+    """The CLOB answered HTTP 404 with its documented ``Order not found`` body."""
 
 
 class PolymarketAuth:
-    """Binds an owner EOA and its derived credentials to per-request headers.
-
-    ``address`` is the EOA that signs L1 messages and is sent as ``POLY_ADDRESS``
-    on every L2 request; the credentials are the derived L2 triple. Copy/pass
-    ``ApiKeyCreds`` is redacted on repr so this object is safe to log.
-    """
+    """Binds an owner EOA and its derived credentials to per-request headers."""
 
     def __init__(self, account: LocalAccount, credentials: ApiKeyCreds) -> None:
-        """Store the signing account and its L2 credentials.
-
-        Args:
-            account: EOA that owns the credentials.
-            credentials: Derived key/secret/passphrase triple.
-        """
+        """Store the signing account and its L2 credentials."""
         self._account = account
         self._credentials = credentials
 
     @property
     def address(self) -> str:
-        """Return the EOA address sent as ``POLY_ADDRESS``.
-
-        Returns:
-            The checksummed owner EOA address.
-        """
+        """Return the EOA address sent as ``POLY_ADDRESS``."""
         return self._account.address
 
     @property
     def credentials(self) -> ApiKeyCreds:
-        """Return the bound L2 credentials.
-
-        Returns:
-            The key/secret/passphrase triple.
-        """
+        """Return the bound L2 credentials."""
         return self._credentials
 
     def headers(
         self, method: str, path: str, body: str | None = None, *, timestamp: int | None = None
     ) -> dict[str, str]:
-        """Build the L2 authentication headers for one request.
-
-        Args:
-            method: HTTP method, uppercase (e.g. ``GET``).
-            path: Request path without the query string (e.g. ``/balance-allowance``).
-            body: Exact JSON request body string, or ``None`` for bodyless requests.
-            timestamp: Request timestamp in seconds; defaults to now.
-
-        Returns:
-            The five ``POLY_*`` headers.
-        """
+        """Build the L2 authentication headers for one request."""
         return build_l2_auth_headers(
             self._credentials,
             address=self._account.address,
@@ -181,15 +119,7 @@ class PolymarketAuth:
 
 
 def build_l1_auth_headers(signature: ApiKeyAuthSignature) -> dict[str, str]:
-    """Build the L1 ``ClobAuth`` headers used to create or derive credentials.
-
-    Args:
-        signature: A signed ``ClobAuth`` message.
-
-    Returns:
-        The ``POLY_ADDRESS``/``POLY_NONCE``/``POLY_SIGNATURE``/``POLY_TIMESTAMP``
-        headers.
-    """
+    """Build the L1 ``ClobAuth`` headers used to create or derive credentials."""
     return {
         "POLY_ADDRESS": signature.address,
         "POLY_NONCE": str(signature.nonce),
@@ -207,19 +137,7 @@ def build_l2_auth_headers(
     body: str | None = None,
     timestamp: int | None = None,
 ) -> dict[str, str]:
-    """Build the L2 HMAC headers for one authenticated request.
-
-    Args:
-        credentials: Derived key/secret/passphrase triple.
-        address: Owner EOA sent as ``POLY_ADDRESS``.
-        method: HTTP method, uppercase.
-        path: Request path without the query string.
-        body: Exact JSON request body string, or ``None`` for bodyless requests.
-        timestamp: Request timestamp in seconds; defaults to now.
-
-    Returns:
-        The five ``POLY_*`` headers, with a base64url HMAC signature.
-    """
+    """Build the L2 HMAC headers for one authenticated request."""
     signed_at = int(time.time()) if timestamp is None else timestamp
     signature = build_hmac_signature(
         secret=credentials.secret,
@@ -238,18 +156,7 @@ def build_l2_auth_headers(
 
 
 def parse_api_key_creds(response: object) -> ApiKeyCreds:
-    """Parse an L1 credential response into an :class:`ApiKeyCreds`.
-
-    Args:
-        response: Decoded ``/auth/api-key`` or ``/auth/derive-api-key`` body.
-
-    Returns:
-        The parsed credential triple.
-
-    Raises:
-        ExecutionError: If the body is not the expected
-            ``apiKey``/``secret``/``passphrase`` object.
-    """
+    """Parse an L1 credential response into an :class:`ApiKeyCreds`."""
     if not isinstance(response, dict):
         raise ExecutionError(f"unexpected credential response shape: {response!r}")
     key = response.get("apiKey")
@@ -261,17 +168,7 @@ def parse_api_key_creds(response: object) -> ApiKeyCreds:
 
 
 def parse_balance_allowance(response: object) -> BalanceAllowance:
-    """Parse a ``/balance-allowance`` response into a :class:`BalanceAllowance`.
-
-    Args:
-        response: Decoded ``/balance-allowance`` body.
-
-    Returns:
-        The balance and per-spender allowances in base units.
-
-    Raises:
-        ExecutionError: If the body is not the expected balance/allowances object.
-    """
+    """Parse a ``/balance-allowance`` response into a :class:`BalanceAllowance`."""
     if not isinstance(response, dict):
         raise ExecutionError(f"unexpected balance-allowance response shape: {response!r}")
     balance = _parse_base_units(response.get("balance"), "balance")
@@ -289,21 +186,7 @@ def parse_balance_allowance(response: object) -> BalanceAllowance:
 async def create_api_key(
     http: httpx.AsyncClient, signature: ApiKeyAuthSignature, *, base_url: str = CLOB_BASE_URL
 ) -> ApiKeyCreds:
-    """Create a fresh L2 credential triple via the L1 ``ClobAuth`` message.
-
-    Args:
-        http: The shared HTTP transport.
-        signature: A signed ``ClobAuth`` message.
-        base_url: CLOB base URL.
-
-    Returns:
-        The newly created credential triple.
-
-    Raises:
-        ExecutionRejection: If the create request never reached the CLOB or the
-            CLOB refused it with a 4xx.
-        ExecutionError: On an ambiguous transport failure or a 5xx/429 response.
-    """
+    """Create a fresh L2 credential triple via the L1 ``ClobAuth`` message."""
     response = await _request(
         http, "POST", base_url + CREATE_API_KEY_PATH, headers=build_l1_auth_headers(signature)
     )
@@ -314,21 +197,7 @@ async def create_api_key(
 async def derive_api_key(
     http: httpx.AsyncClient, signature: ApiKeyAuthSignature, *, base_url: str = CLOB_BASE_URL
 ) -> ApiKeyCreds:
-    """Derive the existing L2 credential triple via the L1 ``ClobAuth`` message.
-
-    Args:
-        http: The shared HTTP transport.
-        signature: A signed ``ClobAuth`` message.
-        base_url: CLOB base URL.
-
-    Returns:
-        The existing credential triple.
-
-    Raises:
-        ExecutionRejection: If the derive request never reached the CLOB.
-        ExecutionError: On an ambiguous transport failure, a rejected read or a
-            malformed response.
-    """
+    """Derive the existing L2 credential triple via the L1 ``ClobAuth`` message."""
     response = await _request(
         http, "GET", base_url + DERIVE_API_KEY_PATH, headers=build_l1_auth_headers(signature)
     )
@@ -343,27 +212,7 @@ async def create_or_derive_api_key(
     base_url: str = CLOB_BASE_URL,
     nonce: int = 0,
 ) -> ApiKeyCreds:
-    """Derive L2 credentials, creating them if none exist yet.
-
-    The CLOB rejects a create with HTTP 400 once the account already has a key,
-    so a 400 is treated as "already derived" and retried against the derive
-    endpoint. Any other failure is surfaced unchanged.
-
-    Args:
-        http: The shared HTTP transport.
-        account: EOA that owns the credentials.
-        base_url: CLOB base URL.
-        nonce: Credential nonce; ``0`` for a fresh derivation.
-
-    Returns:
-        The created or existing credential triple.
-
-    Raises:
-        ExecutionRejection: If neither credential request reached the CLOB, or a
-            mutating create was refused with a 4xx.
-        ExecutionError: On an ambiguous transport failure or a non-200 derive
-            response.
-    """
+    """Derive L2 credentials, creating them if none exist yet."""
     signature = sign_api_key_auth(
         account, chain_id=CHAIN_ID, timestamp=int(time.time()), nonce=nonce
     )
@@ -390,39 +239,7 @@ async def authenticated_request(
     base_url: str = CLOB_BASE_URL,
     timeout_s: float | None = None,
 ) -> Any:
-    """Issue one L2-authenticated request and return its decoded JSON body.
-
-    The body is serialized exactly as HMAC signs it (compact separators) so the
-    signature always matches what is sent; the JSON content type is added after
-    signing because the HMAC covers the timestamp, method, path and body, never
-    the headers. A request that provably never reached the CLOB is reported as
-    :class:`~src.execution.client.ExecutionRejection`: a connection/setup
-    failure, or a 4xx refusal (except 429) of a state-changing request, because
-    the server refused the request and cannot have executed it. Every ambiguous
-    outcome — a read/write timeout, a protocol failure, a 5xx or a 429 — stays an
-    :class:`~src.execution.client.ExecutionError`. A read-side 401/403 and every
-    other read-side 4xx are an execution error too: a failed read is not an order
-    and says nothing about a fill. The request is attempted exactly once.
-
-    Args:
-        http: The shared HTTP transport.
-        auth: The owner EOA and its L2 credentials.
-        method: HTTP method, uppercase.
-        path: Request path without the query string.
-        params: Optional query parameters.
-        json_body: Optional JSON request body; ``None`` for bodyless requests.
-        base_url: CLOB base URL.
-        timeout_s: Per-call timeout override, in seconds.
-
-    Returns:
-        The decoded JSON response body.
-
-    Raises:
-        ExecutionRejection: If the request never reached the CLOB — a
-            connection/setup failure, or a 4xx refusal of a POST/PUT/PATCH/DELETE.
-        ExecutionError: On an ambiguous transport failure, a read-side 4xx, a
-            5xx, a 429 or a malformed JSON body.
-    """
+    """Issue one L2-authenticated request and return its decoded JSON body."""
     body = _encode_body(json_body)
     headers = auth.headers(method, path, body)
     if body is not None:
@@ -450,26 +267,7 @@ async def fetch_balance_allowance(
     base_url: str = CLOB_BASE_URL,
     timeout_s: float | None = None,
 ) -> BalanceAllowance:
-    """Read an asset's balance and allowances for the authenticated account.
-
-    Args:
-        http: The shared HTTP transport.
-        auth: The owner EOA and its L2 credentials.
-        asset_type: CLOB asset type, e.g. ``COLLATERAL``.
-        token_id: Optional position id for a conditional-token asset.
-        signature_type: Wallet type the CLOB should resolve against.
-        base_url: CLOB base URL.
-        timeout_s: Per-call timeout override, in seconds.
-
-    Returns:
-        The balance and per-spender allowances in base units.
-
-    Raises:
-        ExecutionRejection: If the request never reached the CLOB, i.e. a
-            connection or setup failure.
-        ExecutionError: On an auth rejection, an ambiguous transport failure or
-            a malformed body.
-    """
+    """Read an asset's balance and allowances for the authenticated account."""
     params = {"asset_type": asset_type, "signature_type": str(signature_type)}
     if token_id is not None:
         params["token_id"] = token_id
@@ -513,26 +311,7 @@ async def _request(
 
 
 def _raise_for_status(response: httpx.Response, path: str, *, method: str) -> None:
-    """Raise the phase-appropriate failure for a non-success response.
-
-    The HTTP status is evidence about where the request stopped. For a mutating
-    method a 4xx (except 429) is the server refusing the request: it is a
-    definitive rejection and cannot have executed the order. For a read the same
-    status only means the read failed, so it stays an execution error. A 5xx and
-    a 429 are always ambiguous because the request may already have been applied.
-    A GET 404 carrying the documented ``Order not found`` body is the one
-    documented recordless answer, reported as :class:`ClobNotFoundError`.
-
-    Args:
-        response: The CLOB response.
-        path: Request path, for the error text.
-        method: HTTP method the request used, uppercase.
-
-    Raises:
-        ClobNotFoundError: On a GET 404 whose body is the documented order miss.
-        ExecutionRejection: On a 4xx refusal of a mutating request.
-        ExecutionError: On a read-side 4xx, a 5xx, a 429, or any other failure.
-    """
+    """Raise the phase-appropriate failure for a non-success response."""
     if response.is_success:
         return
     message = _error_message(response)

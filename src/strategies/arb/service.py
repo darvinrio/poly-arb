@@ -1,15 +1,4 @@
-"""ArbDetectService: keeps the latest book per pair asset and publishes ArbSignal on fires.
-
-The detector is detector-only: it holds no timers and judges no staleness —
-freshness is downstream's call via the per-leg stamps. For every book update it
-re-evaluates each pair containing that asset at top of book: the long condition
-fires when ``Σ(weight_i × ask_i) < target − edge − fee_buffer`` and the size gate
-passes (``min_i(size_i / weight_i) ≥ min_size``). Firing is edge-triggered
-(false→true), and a fired pair re-arms only after ``cooldown_ms`` has elapsed —
-even while the price condition stays true, so a persistent episode still yields
-a fresh signal only once per cooldown. The execution service's per-pair latch
-and in-flight guard are the duplicate protection.
-"""
+"""ArbDetectService: keeps the latest book per pair asset and publishes ArbSignal on fires."""
 
 import asyncio
 import time
@@ -30,11 +19,7 @@ _ID_PREVIEW_CHARS: Final = 16
 
 
 def _now_ms() -> int:
-    """Return the local epoch time in milliseconds.
-
-    Returns:
-        Current epoch milliseconds, matching the feed arrival-stamp convention.
-    """
+    """Return the local epoch time in milliseconds."""
     return time.time_ns() // 1_000_000
 
 
@@ -46,13 +31,7 @@ class ArbDetectService(Publisher, Subscriber):
     PUBLISHES: ServiceMessages = (ArbSignal,)
 
     def __init__(self, bus: EventBus, pairs: Sequence[ResolvedPair]) -> None:
-        """Index the pairs by leg asset and start every pair armed.
-
-        Args:
-            bus: Event bus carrying standardized ``Book`` updates; this service
-                subscribes to them and publishes ``ArbSignal`` back.
-            pairs: Resolved pairs from the validated arb config, in config order.
-        """
+        """Index the pairs by leg asset and start every pair armed."""
         self._pairs: tuple[ResolvedPair, ...] = tuple(pairs)
         super().__init__(bus)
         self._queue: asyncio.Queue[Book] = self.subscribe({Book})
@@ -65,20 +44,12 @@ class ArbDetectService(Publisher, Subscriber):
         self._last_fire_ms: list[int | None] = [None] * len(self._pairs)
 
     async def run(self) -> None:
-        """Pump book updates from the bus into pair evaluation until cancelled.
-
-        The queue is type-filtered to ``Book``, so no other bus traffic reaches
-        the detector.
-        """
+        """Pump book updates from the bus into pair evaluation until cancelled."""
         while True:
             self._handle_book(await self._queue.get())
 
     def _handle_book(self, book: Book) -> None:
-        """Store the book and re-evaluate every pair that references its asset.
-
-        Args:
-            book: Fresh standardized book for one asset on one venue.
-        """
+        """Store the book and re-evaluate every pair that references its asset."""
         key = (book.venue, book.asset_id)
         indexes = self._pair_indexes.get(key)
         if indexes is None:
@@ -88,16 +59,7 @@ class ArbDetectService(Publisher, Subscriber):
             self._evaluate(index)
 
     def _evaluate(self, index: int) -> None:
-        """Evaluate one pair at top of book and advance its fire state.
-
-        Args:
-            index: Index of the pair to evaluate.
-
-        The evaluation aborts while any leg lacks a book or an ask side. The
-        per-evaluation DEBUG traces are commented out because they dominated
-        the live-match log volume; uncomment them for a local diagnosis. A
-        satisfied armed pair still fires.
-        """
+        """Evaluate one pair at top of book and advance its fire state."""
         pair = self._pairs[index]
         legs: list[SignalLeg] = []
         sizes: list[Decimal] = []
@@ -140,8 +102,7 @@ class ArbDetectService(Publisher, Subscriber):
         condition_met = cost < pair.target - pair.edge - pair.fee_buffer
         size_ok = size >= pair.min_size
         armed = self._arm_if_due(index, _now_ms())
-        # Per-pair evaluation trace disabled: it was the single largest source
-        # of live-match log volume. Uncomment for a local diagnosis.
+        # Disabled trace. Uncomment for a local diagnosis.
         # state = "armed" if armed else "cooldown"
         # logger.debug(
         #     "pair {} cost={} target={} edge={} fee_buffer={} size={} min_size={}"
@@ -161,20 +122,7 @@ class ArbDetectService(Publisher, Subscriber):
             self._fire(index, pair, legs, cost, size)
 
     def _arm_if_due(self, index: int, now_ms: int) -> bool:
-        """Re-arm a fired pair once its cooldown has elapsed.
-
-        A pair re-arms on time alone, even while the price condition stays true.
-        The execution service's per-pair latch and in-flight guard are the
-        duplicate protection, so a persistent condition produces at most one new
-        signal per cooldown instead of being suppressed for the rest of the run.
-
-        Args:
-            index: Index of the pair to re-arm.
-            now_ms: Local epoch milliseconds of this evaluation.
-
-        Returns:
-            True when the pair is armed after this call.
-        """
+        """Re-arm a fired pair once its cooldown has elapsed."""
         if self._armed[index]:
             return True
         last_fire_ms = self._last_fire_ms[index]
@@ -192,15 +140,7 @@ class ArbDetectService(Publisher, Subscriber):
         cost: Decimal,
         size: Decimal,
     ) -> None:
-        """Publish an ArbSignal, log it and put the pair into cooldown.
-
-        Args:
-            index: Index of the firing pair.
-            pair: The firing pair's resolved config.
-            legs: Per-leg top-of-book snapshots with transport stamps.
-            cost: ``Σ(weight_i × ask_i)`` at detection.
-            size: Tradeable pair size ``min_i(size_i / weight_i)``, uncapped.
-        """
+        """Publish an ArbSignal, log it and put the pair into cooldown."""
         now_ms = _now_ms()
         self._armed[index] = False
         self._last_fire_ms[index] = now_ms

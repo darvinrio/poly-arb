@@ -1,9 +1,4 @@
-"""Per-second latency distribution charts for market data feeds.
-
-Aggregates receive latency (`received_ts_ms - <exchange ts>`) into per-second
-buckets and renders, per event type, a box plot of the latency distribution
-plus bars with the number of updates in each bucket.
-"""
+"""Per-second latency distribution charts for market data feeds."""
 
 import zoneinfo
 from datetime import datetime
@@ -55,23 +50,7 @@ SUBPLOT_SPECS = [
 
 
 def _scan_layouts(location: str) -> pl.LazyFrame:
-    """Scan a dataset tree across every time-partition layout it contains.
-
-    The sink wrote ``hour=`` folders before the 5-minute bucket layout and
-    ``bucket=`` folders now. Polars' hive inference rejects a single scan whose
-    matched paths mix two key names, so each layout is scanned on its own and the
-    frames are concatenated diagonally; the time folder is never selected, so the
-    extra ``hour``/``bucket`` columns drop out downstream.
-
-    Args:
-        location: Parquet dataset directory, e.g. ``data/book``.
-
-    Returns:
-        Lazy frame over every part file found under any present layout.
-
-    Raises:
-        FileNotFoundError: If the directory holds no partition files at all.
-    """
+    """Scan a dataset tree across every time-partition layout it contains."""
     root = Path(location)
     frames = [
         pl.scan_parquet(f"{location}/**/{key}=*/asset_id=*/*.parquet", hive_partitioning=True)
@@ -84,16 +63,7 @@ def _scan_layouts(location: str) -> pl.LazyFrame:
 
 
 def load_latency(location: str, ts_col: str, with_venue: bool = False) -> pl.LazyFrame:
-    """Load events from parquet and compute receive latency within the window.
-
-    Args:
-        location: Parquet dataset directory.
-        ts_col: Name of the exchange timestamp column (epoch milliseconds).
-        with_venue: Keep the hive `venue` column, for the combined `book` dataset.
-
-    Returns:
-        Lazy frame with `timestamp` (IST datetime), `ts_diff` (ms) and optional `venue`.
-    """
+    """Load events from parquet and compute receive latency within the window."""
     venue_cols = [pl.col("venue")] if with_venue else []
     out_cols = ["timestamp", "ts_diff", *(["venue"] if with_venue else [])]
     return (
@@ -120,14 +90,7 @@ def load_latency(location: str, ts_col: str, with_venue: bool = False) -> pl.Laz
 
 
 def aggregate_per_second(lf: pl.LazyFrame) -> pl.LazyFrame:
-    """Aggregate per-bucket latency stats and event counts.
-
-    Args:
-        lf: Lazy frame with `timestamp` and `ts_diff` columns.
-
-    Returns:
-        Lazy frame with `bucket`, latency min/q1/median/q3/max and `updates` count.
-    """
+    """Aggregate per-bucket latency stats and event counts."""
     return (
         lf.group_by(pl.col("timestamp").dt.truncate(BUCKET).alias("bucket"))
         .agg(
@@ -149,15 +112,7 @@ def add_box_subplot(
     col: int,
     title: str,
 ) -> None:
-    """Add one per-second latency box subplot with update-count bars.
-
-    Args:
-        fig: Target figure.
-        stats: Aggregated per-second stats (see `aggregate_per_second`).
-        row: Subplot row.
-        col: Subplot column (start of its colspan).
-        title: Subplot title, also used as the box trace name.
-    """
+    """Add one per-second latency box subplot with update-count bars."""
     df = stats.collect()
     buckets = df.get_column("bucket").to_list()
     logger.info("{title}: {buckets} buckets", title=title, buckets=df.height)

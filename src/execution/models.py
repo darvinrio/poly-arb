@@ -1,9 +1,4 @@
-"""Venue-agnostic execution models: standardized orders, results and literals.
-
-The execution SDK speaks one order shape regardless of venue. Venue-native
-identity lives in ``asset_id`` (the same string as ``Book.asset_id``) and the
-venue-specific client converts it to whatever the exchange expects.
-"""
+"""Venue-agnostic execution models: standardized orders, results and literals."""
 
 from decimal import Decimal
 from typing import Literal
@@ -34,14 +29,7 @@ CancelStatus = Literal["success", "error"]
 
 
 class StandardOrder(Struct):
-    """A venue-agnostic limit order ready for client-side validation and conversion.
-
-    ``asset_id`` is the venue-native instrument string (Hyperliquid outcome coin
-    ``#<encoding>``). ``size`` and ``price`` are exact Decimals so the client can
-    fail closed rather than silently rounding onto the venue's grid. When
-    ``client_order_id`` is omitted the client generates one, so every submission
-    is cancellable by cloid even if its transport response is lost.
-    """
+    """A venue-agnostic limit order ready for client-side validation and conversion."""
 
     venue: ExecutionVenue
     asset_id: str
@@ -55,28 +43,7 @@ class StandardOrder(Struct):
 
 
 class OrderResult(Struct):
-    """Outcome of a single placed order, mirrored from the venue's per-order status.
-
-    ``resting``, ``filled`` and ``pending`` carry the exchange order id;
-    ``error`` carries the venue's rejection string. ``oid`` is an ``int`` on
-    Hyperliquid and a ``0x``-prefixed 64-hex hash ``str`` on Polymarket; each
-    client rejects the other's form. ``client_order_id`` echoes the cloid sent
-    (or generated), tying the result back to the submission.
-
-    ``absent`` marks the one negative answer a venue can give about an order it
-    was asked to describe: the venue has no record of it at all. That is a
-    terminal answer, not a read failure, so it is reported as ``status="error"``
-    with ``absent=True`` and the evidence named in ``error`` — distinct from a
-    malformed body, which still raises. It is only ever evidence *of absence*:
-    a caller clearing a hold on it must corroborate with a second witness rather
-    than trust the single negative read.
-
-    ``venue_phase`` carries the venue's own raw status text (Polymarket's
-    ``live``/``matched``/``delayed``/``LIVE``/…, Hyperliquid's
-    ``resting``/``waitingForFill``/``filled``/``canceled``/…), unmapped. It is
-    audit data only: no branch reads it, and a client that leaves it ``None``
-    simply writes a null.
-    """
+    """Outcome of a placed order, from the venue's per-order status. Corroborate absent."""
 
     status: OrderStatus
     oid: int | str | None = None
@@ -89,12 +56,7 @@ class OrderResult(Struct):
 
 
 class CancelResult(Struct):
-    """Outcome of a single cancel request.
-
-    ``error`` carries the venue's rejection string (e.g. Hyperliquid's
-    ``MissingOrder``), which is idempotent for cancels: a duplicate cancel of an
-    already-gone order reports it rather than failing.
-    """
+    """Outcome of a single cancel request."""
 
     status: CancelStatus
     error: str | None = None

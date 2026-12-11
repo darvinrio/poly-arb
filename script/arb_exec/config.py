@@ -1,25 +1,4 @@
-"""Strict configuration for the production arbitrage execution demo.
-
-The execution command consumes a superset of the detector TOML.  Subscription
-sections, detector defaults and pair declarations use the same shape as
-``script.arb``; execution adds a finite notional target, a signal-age limit, the
-balance-ledger refresh interval, per-attempt and per-run USDC notional caps, one
-authoritative Polymarket metadata entry per configured asset, and an optional
-``[risk]`` section for exposure safety.  The ``[arb]`` section also carries the
-per-contract fee reserve subtracted from the detector target and from every
-repair ceiling.
-
-Decoding intentionally permits an empty pair list and empty metadata list.  The
-operator-provided subscription seeds are therefore readable by the validator,
-which then reports one actionable incomplete-config error instead of exposing a
-low-level TOML missing-field error.  All cross-field checks happen in
-:func:`resolve`, before any service or venue connection is constructed.
-
-Resolved pairs are the detector's own ``ResolvedLeg``/``ResolvedPair`` structs:
-the execution config is a strict superset of the detector config, so both the
-shared ``ArbDetectService`` and the execution service consume one pair type
-instead of a converted copy.
-"""
+"""Strict configuration for the production arbitrage execution demo."""
 
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -207,12 +186,7 @@ class ArbExecConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ResolvedExecution(msgspec.Struct, frozen=True):
-    """Validated execution limits, sizing target and ledger refresh interval.
-
-    ``max_pair_notional`` caps one attempt's total leg notional and
-    ``max_run_notional`` caps the run's admitted entry/completion notional; they
-    default so a directly constructed planner input keeps working.
-    """
+    """Validated execution limits, sizing target and ledger refresh interval."""
 
     leg_notional_target: Decimal
     max_signal_age_ms: int
@@ -223,13 +197,7 @@ class ResolvedExecution(msgspec.Struct, frozen=True):
 
 
 class ResolvedRisk(msgspec.Struct, frozen=True):
-    """Validated exposure-safety limits.
-
-    The defaults match the TOML defaults so a directly constructed service or a
-    test can override one limit without repeating the rest. ``repair_costs`` is
-    the effective ladder after every configured rung is capped at
-    ``1 - fee_buffer``; ``fee_buffer`` is the fee reserve that produced it.
-    """
+    """Validated exposure-safety limits."""
 
     max_unmatched_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_USDC)
     max_unmatched_dust_usdc: Decimal = Decimal(DEFAULT_MAX_UNMATCHED_DUST_USDC)
@@ -270,18 +238,7 @@ class ResolvedArbExec(msgspec.Struct, frozen=True):
 
 
 def load_config(path: Path) -> ArbExecConfig:
-    """Read and strictly decode an arb-execution TOML file.
-
-    Args:
-        path: Path to the TOML file.
-
-    Returns:
-        The decoded configuration, before cross-field validation.
-
-    Raises:
-        ConfigError: If the file cannot be read, contains invalid TOML, has an
-            unknown key, or contains a value of the wrong type.
-    """
+    """Read and strictly decode an arb-execution TOML file."""
     try:
         text = path.read_text()
     except (OSError, UnicodeError) as exc:
@@ -293,18 +250,7 @@ def load_config(path: Path) -> ArbExecConfig:
 
 
 def _parse_decimal(raw: str, what: str) -> Decimal:
-    """Parse a finite decimal from a TOML string.
-
-    Args:
-        raw: Raw TOML string.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed finite Decimal.
-
-    Raises:
-        ConfigError: If the value is not a finite decimal.
-    """
+    """Parse a finite decimal from a TOML string."""
     try:
         value = Decimal(raw)
     except (InvalidOperation, ValueError):
@@ -315,18 +261,7 @@ def _parse_decimal(raw: str, what: str) -> Decimal:
 
 
 def _parse_positive(raw: str, what: str) -> Decimal:
-    """Parse a finite, strictly positive decimal.
-
-    Args:
-        raw: Raw TOML string.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed positive Decimal.
-
-    Raises:
-        ConfigError: If the value is malformed or not greater than zero.
-    """
+    """Parse a finite, strictly positive decimal."""
     value = _parse_decimal(raw, what)
     if value <= 0:
         raise ConfigError(f"{what} must be > 0: {raw!r}")
@@ -334,18 +269,7 @@ def _parse_positive(raw: str, what: str) -> Decimal:
 
 
 def _parse_non_negative(raw: str, what: str) -> Decimal:
-    """Parse a finite decimal that may be zero.
-
-    Args:
-        raw: Raw TOML string.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed non-negative Decimal.
-
-    Raises:
-        ConfigError: If the value is malformed or negative.
-    """
+    """Parse a finite decimal that may be zero."""
     value = _parse_decimal(raw, what)
     if value < 0:
         raise ConfigError(f"{what} must be >= 0: {raw!r}")
@@ -353,18 +277,7 @@ def _parse_non_negative(raw: str, what: str) -> Decimal:
 
 
 def _parse_fee_buffer(raw: str, what: str) -> Decimal:
-    """Parse a finite fee reserve strictly between zero and one.
-
-    Args:
-        raw: Raw TOML string.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed fee buffer.
-
-    Raises:
-        ConfigError: If the value is malformed or outside ``(0, 1)``.
-    """
+    """Parse a finite fee reserve strictly between zero and one."""
     value = _parse_decimal(raw, what)
     if value <= 0 or value >= 1:
         raise ConfigError(f"{what} must be > 0 and < 1: {raw!r}")
@@ -372,18 +285,7 @@ def _parse_fee_buffer(raw: str, what: str) -> Decimal:
 
 
 def _parse_integer(raw: str, what: str) -> int:
-    """Parse a non-negative integer from a TOML string.
-
-    Args:
-        raw: Raw TOML string.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed non-negative integer.
-
-    Raises:
-        ConfigError: If the value is not an integer or is negative.
-    """
+    """Parse a non-negative integer from a TOML string."""
     try:
         value = int(raw)
     except (TypeError, ValueError):
@@ -394,26 +296,7 @@ def _parse_integer(raw: str, what: str) -> int:
 
 
 def _parse_repair_costs(values: list[str], what: str) -> tuple[Decimal, ...]:
-    """Parse the ordered repair ladder into strictly valid ceilings.
-
-    The ladder's length is the number of repair attempts a pair receives, so it
-    may not be empty, and an entry below its predecessor would make a later
-    attempt stricter than an earlier one — a misconfiguration, not a ladder. A
-    ceiling above ``1`` would plan a completion above the binary payout, so it
-    is rejected here rather than silently capped.
-
-    Args:
-        values: Raw TOML decimal strings, in attempt order.
-        what: Field description used in the error message.
-
-    Returns:
-        The parsed ceilings in attempt order.
-
-    Raises:
-        ConfigError: If the array is empty, an entry is not a finite positive
-            decimal, an entry is above one, or an entry is below its
-            predecessor.
-    """
+    """Parse the ordered repair ladder into strictly valid ceilings."""
     if not values:
         raise ConfigError(f"{what} must be a non-empty array of decimal strings")
     costs: list[Decimal] = []
@@ -430,17 +313,7 @@ def _parse_repair_costs(values: list[str], what: str) -> tuple[Decimal, ...]:
 
 
 def _normalize_asset_id(raw: str) -> str:
-    """Validate and canonicalize a decimal Polymarket asset id.
-
-    Args:
-        raw: Candidate asset id.
-
-    Returns:
-        The canonical decimal id without leading zeroes.
-
-    Raises:
-        ConfigError: If the id is not an unsigned decimal uint256 string.
-    """
+    """Validate and canonicalize a decimal Polymarket asset id."""
     if not raw.isascii() or not raw.isdigit():
         raise ConfigError(f"polymarket asset id must be a non-empty digit string: {raw!r}")
     try:
@@ -453,17 +326,7 @@ def _normalize_asset_id(raw: str) -> str:
 
 
 def _validate_assets(assets: list[str]) -> tuple[str, ...]:
-    """Validate, canonicalize and deduplicate the PM subscription list.
-
-    Args:
-        assets: Raw PM asset ids.
-
-    Returns:
-        Canonical asset ids in first-occurrence order.
-
-    Raises:
-        ConfigError: If the list is empty or an id is malformed.
-    """
+    """Validate, canonicalize and deduplicate the PM subscription list."""
     if not assets:
         raise ConfigError(
             "polymarket.assets must not be empty;"
@@ -482,17 +345,7 @@ def _validate_assets(assets: list[str]) -> tuple[str, ...]:
 
 
 def _validate_coins(coins: list[str]) -> tuple[str, ...]:
-    """Validate, normalize and deduplicate the HL subscription list.
-
-    Args:
-        coins: Raw outcome encodings, with or without a leading ``#``.
-
-    Returns:
-        Normalized ``#<encoding>`` coins in first-occurrence order.
-
-    Raises:
-        ConfigError: If the list is empty or an encoding is malformed.
-    """
+    """Validate, normalize and deduplicate the HL subscription list."""
     if not coins:
         raise ConfigError(
             "hyperliquid.coins must not be empty;"
@@ -514,18 +367,7 @@ def _validate_coins(coins: list[str]) -> tuple[str, ...]:
 
 
 def _parse_tick_size(raw: str, asset_id: str) -> Decimal:
-    """Parse and validate one supported Polymarket tick size.
-
-    Args:
-        raw: Raw tick-size string.
-        asset_id: Owning asset id for the error message.
-
-    Returns:
-        The parsed tick size.
-
-    Raises:
-        ConfigError: If the value is not a positive supported tick.
-    """
+    """Parse and validate one supported Polymarket tick size."""
     tick_size = _parse_positive(raw, f"polymarket market {asset_id} tick_size")
     if tick_size not in ROUNDING_BY_TICK:
         supported = ", ".join(str(value) for value in ROUNDING_BY_TICK)
@@ -539,19 +381,7 @@ def _parse_tick_size(raw: str, asset_id: str) -> Decimal:
 def _validate_markets(
     markets: list[PolymarketMarketConfig], assets: tuple[str, ...]
 ) -> dict[str, ResolvedPolymarketMarket]:
-    """Validate the complete PM metadata map and return it in asset order.
-
-    Args:
-        markets: Raw metadata entries.
-        assets: Canonical configured PM asset ids.
-
-    Returns:
-        A one-entry-per-asset metadata map.
-
-    Raises:
-        ConfigError: If an entry is malformed, duplicated, unconfigured, or an
-            asset has no metadata entry.
-    """
+    """Validate the complete PM metadata map and return it in asset order."""
     if not assets:
         if markets:
             raise ConfigError("polymarket.markets is present without polymarket.assets")
@@ -587,21 +417,7 @@ def _validate_markets(
 def _validate_leg(
     leg: LegConfig, pair_id: int, assets: frozenset[str], coins: frozenset[str]
 ) -> ResolvedLeg:
-    """Validate one pair leg and resolve its venue-native id.
-
-    Args:
-        leg: Raw leg configuration.
-        pair_id: Owning pair id used in errors.
-        assets: Subscribed canonical PM assets.
-        coins: Subscribed normalized HL coins.
-
-    Returns:
-        The resolved leg.
-
-    Raises:
-        ConfigError: If the leg id is malformed, unsubscribed or weighted
-            other than exactly one.
-    """
+    """Validate one pair leg and resolve its venue-native id."""
     if leg.venue == "polymarket":
         asset_id = _normalize_asset_id(leg.asset)
         if asset_id not in assets:
@@ -630,26 +446,7 @@ def _validate_pair(
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> ResolvedPair:
-    """Validate one pair's numeric fields, legs and detector defaults.
-
-    A pair must be a binary ``$1`` complement: ``target`` exactly one, ``edge``
-    non-negative and below the target, every leg weight exactly one and a
-    cooldown of at least one second.
-
-    Args:
-        pair: Raw pair configuration.
-        default_edge: Validated ``[arb]`` default edge.
-        default_cooldown_ms: Validated ``[arb]`` default cooldown.
-        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto the pair.
-        assets: Subscribed canonical PM assets.
-        coins: Subscribed normalized HL coins.
-
-    Returns:
-        The resolved pair.
-
-    Raises:
-        ConfigError: If the pair shape or any value is invalid.
-    """
+    """Validate one pair's numeric fields, legs and detector defaults."""
     if len(pair.legs) < 2:
         raise ConfigError(f"pair {pair.id} needs at least 2 legs, got {len(pair.legs)}")
     target = _parse_positive(pair.target, f"pair {pair.id} target")
@@ -708,22 +505,7 @@ def _validate_pairs(
     assets: frozenset[str],
     coins: frozenset[str],
 ) -> tuple[ResolvedPair, ...]:
-    """Validate pair ids and every pair in config order.
-
-    Args:
-        pairs: Raw pair declarations.
-        default_edge: Validated ``[arb]`` default edge.
-        default_cooldown_ms: Validated ``[arb]`` default cooldown.
-        default_fee_buffer: Validated ``[arb]`` fee reserve, copied onto each pair.
-        assets: Subscribed canonical PM assets.
-        coins: Subscribed normalized HL coins.
-
-    Returns:
-        Resolved pairs in config order.
-
-    Raises:
-        ConfigError: If a pair id repeats or a pair is invalid.
-    """
+    """Validate pair ids and every pair in config order."""
     out: list[ResolvedPair] = []
     seen_ids: set[int] = set()
     for pair in pairs:
@@ -739,19 +521,7 @@ def _validate_pairs(
 
 
 def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
-    """Validate the execution section and convert its strings.
-
-    Args:
-        config: Decoded execution section.
-
-    Returns:
-        Resolved target, age, balance-refresh and notional-cap values.
-
-    Raises:
-        ConfigError: If any execution value is outside its contract, the
-            per-attempt cap exceeds the per-run cap, or the lifecycle switch is
-            not a bool.
-    """
+    """Validate the execution section and convert its strings."""
     target = _parse_decimal(config.leg_notional_target, "execution.leg_notional_target")
     if target < MIN_LEG_NOTIONAL_TARGET:
         raise ConfigError(
@@ -784,26 +554,7 @@ def _resolve_execution(config: ExecutionConfig) -> ResolvedExecution:
 
 
 def _resolve_risk(config: RiskConfig, fee_buffer: Decimal) -> ResolvedRisk:
-    """Validate the risk section and convert its strings.
-
-    Every configured repair rung is kept in order but capped at
-    ``1 - fee_buffer`` so no attempt deliberately completes above a fee-adjusted
-    break-even.
-
-    Args:
-        config: Decoded risk section.
-        fee_buffer: Validated ``[arb]`` fee reserve per contract.
-
-    Returns:
-        The resolved exposure-safety limits with the capped repair ladder.
-
-    Raises:
-        ConfigError: If the breaker threshold is not strictly positive, the dust
-            tolerance is not below the breaker, the exit mode is unknown, the
-            slippage is outside ``[0, 1)``, the book age limit, the resolve
-            cadence or the unresolved grace is not a positive integer, or the
-            repair ladder is empty, above one, or not non-decreasing.
-    """
+    """Validate the risk section and convert its strings."""
     threshold = _parse_positive(config.max_unmatched_usdc, "risk.max_unmatched_usdc")
     dust = _parse_non_negative(config.max_unmatched_dust_usdc, "risk.max_unmatched_dust_usdc")
     if dust >= threshold:
@@ -864,12 +615,7 @@ def _resolve_risk(config: RiskConfig, fee_buffer: Decimal) -> ResolvedRisk:
 
 
 def _warn_limits(asset_count: int, coin_count: int) -> None:
-    """Log non-fatal subscription sanity warnings.
-
-    Args:
-        asset_count: Deduplicated PM asset count.
-        coin_count: Deduplicated HL coin count.
-    """
+    """Log non-fatal subscription sanity warnings."""
     if asset_count > POLYMARKET_WARN_ASSETS:
         logger.warning(
             "polymarket: {} assets > {} — single-subscription sanity cap; heads-up only",
@@ -887,14 +633,7 @@ def _warn_limits(asset_count: int, coin_count: int) -> None:
 
 
 def _incomplete_message(config: ArbExecConfig) -> str:
-    """Build an actionable error for a readable but non-executable seed.
-
-    Args:
-        config: Decoded configuration.
-
-    Returns:
-        A concise message listing missing pair and metadata sections.
-    """
+    """Build an actionable error for a readable but non-executable seed."""
     details = ["declare at least one [[pairs]] entry"]
     if config.polymarket is not None and len(config.polymarket.markets) < len(
         config.polymarket.assets
@@ -907,17 +646,7 @@ def _incomplete_message(config: ArbExecConfig) -> str:
 
 
 def resolve(config: ArbExecConfig) -> ResolvedArbExec:
-    """Validate decoded inputs and produce normalized execution configuration.
-
-    Args:
-        config: Decoded TOML configuration.
-
-    Returns:
-        Validated execution settings, subscriptions, metadata and pairs.
-
-    Raises:
-        ConfigError: If the config is incomplete or any value fails validation.
-    """
+    """Validate decoded inputs and produce normalized execution configuration."""
     if config.polymarket is None and config.hyperliquid is None:
         raise ConfigError("at least one venue section is required: [polymarket] or [hyperliquid]")
 

@@ -1,21 +1,4 @@
-"""Interactive review of discovered fixtures and match-card writing.
-
-The human reviews one fixture at a time: the panel repeats the six labelled
-Polymarket tokens, their CLOB metadata URLs and the matching Hyperliquid coins,
-then offers accept, edit a token, choose a Hyperliquid triplet or skip. Nothing
-is written until a fixture is accepted, and CLOB metadata is fetched only for
-accepted fixtures, so listing keeps costing nothing.
-
-The written ``script/arb_config/matches/<slug>.json`` card is the durable
-artifact between this networked stage and the offline builder: it freezes the
-six Polymarket tokens, the six Hyperliquid coins (when matched) and each
-token's ``tick_size``/``neg_risk``.
-
-No home/away swap action exists: Hyperliquid lists a contest in the same order
-as the Gamma title, so a reversed triplet is left unmatched in the automatic
-join. The operator's manual pick is authoritative; when the participant names
-do not resolve, the review asks which side is home before mapping the coins.
-"""
+"""Interactive review of discovered fixtures and match-card writing."""
 
 import sys
 from pathlib import Path
@@ -98,24 +81,12 @@ class ReviewOutcome(msgspec.Struct, frozen=True):
 
 
 def card_path(slug: str, matches_dir: Path = CARD_DIR) -> Path:
-    """Return the card file for one event slug.
-
-    Args:
-        slug: Gamma event slug, which is also the card's file name.
-        matches_dir: Directory holding the cards.
-
-    Returns:
-        ``<matches_dir>/<slug>.json``.
-    """
+    """Return the card file for one event slug."""
     return matches_dir / f"{slug}.json"
 
 
 def print_pairing(pairing: Pairing) -> None:
-    """Print one fixture's six labelled tokens, coins and metadata URLs.
-
-    Args:
-        pairing: Fixture with its Hyperliquid match state.
-    """
+    """Print one fixture's six labelled tokens, coins and metadata URLs."""
     fixture = pairing.fixture
     console.print()
     console.print(f"[bold]{fixture.title}[/bold]  [cyan]{fixture.kickoff}[/cyan]")
@@ -137,11 +108,7 @@ def print_pairing(pairing: Pairing) -> None:
 
 
 def _print_match_state(pairing: Pairing) -> None:
-    """Print the Hyperliquid match status for one fixture.
-
-    Args:
-        pairing: Fixture with its Hyperliquid match state.
-    """
+    """Print the Hyperliquid match status for one fixture."""
     if pairing.match is not None:
         console.print(
             f"  hyperliquid: [green]matched[/green] triplet {pairing.match.start_id}"
@@ -156,19 +123,7 @@ def _print_match_state(pairing: Pairing) -> None:
 
 
 def fetch_market_metadata(client: httpx.Client, token_id: str) -> CardMarket:
-    """Read one token's ``tick_size``/``neg_risk`` from the public CLOB book.
-
-    Args:
-        client: HTTP client bound to :data:`CLOB_BASE_URL`.
-        token_id: Polymarket ERC-1155 position id.
-
-    Returns:
-        The frozen metadata for the card.
-
-    Raises:
-        MetadataError: If the id is malformed, the request fails, the CLOB does
-            not answer 200 or the body cannot be parsed.
-    """
+    """Read one token's ``tick_size``/``neg_risk`` from the public CLOB book."""
     try:
         token = validate_asset_id(token_id)
     except ExecutionError as exc:
@@ -191,19 +146,7 @@ def fetch_market_metadata(client: httpx.Client, token_id: str) -> CardMarket:
 
 
 def build_card(pairing: Pairing, markets: dict[str, CardMarket]) -> MatchCard:
-    """Freeze one reviewed fixture into a match card.
-
-    Args:
-        pairing: Accepted fixture with its Hyperliquid match state.
-        markets: Frozen metadata keyed by Polymarket token id.
-
-    Returns:
-        The validated card.
-
-    Raises:
-        MetadataError: If a token has no frozen metadata.
-        CardError: If the assembled card is incomplete.
-    """
+    """Freeze one reviewed fixture into a match card."""
     fixture = pairing.fixture
     tokens = _tokens(pairing)
     absent = [token for token in tokens if token not in markets]
@@ -230,20 +173,7 @@ class CardExistsError(CardError):
 
 
 def write_card(card: MatchCard, *, matches_dir: Path = CARD_DIR, force: bool = False) -> Path:
-    """Write one card, refusing to overwrite unless forced.
-
-    Args:
-        card: Validated card to write.
-        matches_dir: Directory holding the cards.
-        force: Overwrite an existing card when true.
-
-    Returns:
-        The written path.
-
-    Raises:
-        CardExistsError: If the card already exists and ``force`` is false.
-        OSError: If the directory or file cannot be written.
-    """
+    """Write one card, refusing to overwrite unless forced."""
     path = card_path(card.slug, matches_dir)
     if path.exists() and not force:
         raise CardExistsError(f"{path} already exists; pass --force to overwrite")
@@ -261,24 +191,7 @@ def review_pairings(
     force: bool = False,
     accept_all: bool = False,
 ) -> ReviewOutcome:
-    """Let the human review fixtures and write one card per accepted fixture.
-
-    Args:
-        pairings: Every discovered fixture with its Hyperliquid match state.
-        contests: Reconstructed Hyperliquid contests, offered when the human
-            picks a triplet by hand.
-        matches_dir: Directory holding the cards.
-        force: Overwrite existing cards without asking.
-        accept_all: Accept every matched fixture without prompting; unmatched
-            fixtures are skipped. Never prompts, so it is safe without a TTY.
-
-    Returns:
-        The written paths, the skipped count and the failed count.
-
-    Raises:
-        ReviewError: If an interactive review is requested without a terminal or
-            the human cancels a prompt.
-    """
+    """Let the human review fixtures and write one card per accepted fixture."""
     written: list[Path] = []
     skipped = 0
     failed = 0
@@ -333,14 +246,7 @@ def review_pairings(
 
 
 def _tokens(pairing: Pairing) -> tuple[str, ...]:
-    """Return the six Polymarket token ids of one pairing in slot order.
-
-    Args:
-        pairing: Fixture being accepted.
-
-    Returns:
-        ``home_win`` YES/NO, ``draw`` YES/NO, ``away_win`` YES/NO.
-    """
+    """Return the six Polymarket token ids of one pairing in slot order."""
     return tuple(
         getattr(polymarket, side)
         for _label, _key, polymarket, _hyperliquid in pairing.coin_rows()
@@ -351,19 +257,7 @@ def _tokens(pairing: Pairing) -> tuple[str, ...]:
 def _freeze_metadata(
     client: httpx.Client, token_id: str, cache: dict[str, CardMarket]
 ) -> CardMarket:
-    """Return one token's metadata, fetching it once per review run.
-
-    Args:
-        client: HTTP client bound to :data:`CLOB_BASE_URL`.
-        token_id: Polymarket ERC-1155 position id.
-        cache: Metadata already fetched in this run, keyed by token id.
-
-    Returns:
-        The frozen metadata.
-
-    Raises:
-        MetadataError: If the token's metadata cannot be read.
-    """
+    """Return one token's metadata, fetching it once per review run."""
     cached = cache.get(token_id)
     if cached is not None:
         return cached
@@ -373,47 +267,20 @@ def _freeze_metadata(
 
 
 def _require_tty() -> None:
-    """Refuse an interactive review without a terminal.
-
-    Raises:
-        ReviewError: If stdin or stdout is not a terminal.
-    """
+    """Refuse an interactive review without a terminal."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise ReviewError("the review needs an interactive terminal; use --list or --yes")
 
 
 def _ask[ANSWER](answer: ANSWER | None) -> ANSWER:
-    """Return a questionary answer, treating a cancel as an abort.
-
-    Args:
-        answer: The prompt's answer, ``None`` when the human cancelled.
-
-    Returns:
-        The non-``None`` answer.
-
-    Raises:
-        ReviewError: If the prompt was cancelled.
-    """
+    """Return a questionary answer, treating a cancel as an abort."""
     if answer is None:
         raise ReviewError("review cancelled")
     return answer
 
 
 def _select_pairings(pairings: list[Pairing]) -> list[Pairing]:
-    """Let the human check which fixtures to review.
-
-    Fixtures already matched to a Hyperliquid triplet are checked by default;
-    unmatched and ambiguous ones are listed but unchecked.
-
-    Args:
-        pairings: Every discovered fixture.
-
-    Returns:
-        The selected fixtures in display order.
-
-    Raises:
-        ReviewError: If the prompt was cancelled.
-    """
+    """Let the human check which fixtures to review."""
     choices = [
         questionary.Choice(
             title=(f"{pairing.fixture.kickoff[:16]}  {pairing.fixture.title}  [{pairing.status}]"),
@@ -431,18 +298,7 @@ def _select_pairings(pairings: list[Pairing]) -> list[Pairing]:
 
 
 def _review_one(pairing: Pairing, contests: list[HyperliquidContest]) -> Pairing | None:
-    """Review one fixture until the human accepts, skips or cancels.
-
-    Args:
-        pairing: Fixture being reviewed.
-        contests: Contests offered when the human picks a triplet by hand.
-
-    Returns:
-        The accepted fixture, or ``None`` when it was skipped.
-
-    Raises:
-        ReviewError: If a prompt was cancelled.
-    """
+    """Review one fixture until the human accepts, skips or cancels."""
     while True:
         print_pairing(pairing)
         action = _ask(
@@ -471,17 +327,7 @@ def _review_one(pairing: Pairing, contests: list[HyperliquidContest]) -> Pairing
 
 
 def _edit_token(pairing: Pairing) -> Pairing:
-    """Replace one Polymarket token id after checking it is a fresh asset id.
-
-    Args:
-        pairing: Fixture being reviewed.
-
-    Returns:
-        The fixture with one token replaced.
-
-    Raises:
-        ReviewError: If a prompt was cancelled.
-    """
+    """Replace one Polymarket token id after checking it is a fresh asset id."""
     choices = [
         questionary.Choice(title=f"{label} {side.upper()}", value=(key, side))
         for label, key, _polymarket, _hyperliquid in pairing.coin_rows()
@@ -516,23 +362,7 @@ def _edit_token(pairing: Pairing) -> Pairing:
 
 
 def _choose_triplet(pairing: Pairing, contests: list[HyperliquidContest]) -> Pairing:
-    """Let the human pick a Hyperliquid contest and map it onto the fixture.
-
-    The pick is authoritative. When the participant names do not resolve, the
-    human states which side is home instead of the choice being rejected by the
-    same comparison that left the fixture unmatched.
-
-    Args:
-        pairing: Fixture being reviewed.
-        contests: Every reconstructed contest.
-
-    Returns:
-        The fixture with the chosen triplet oriented onto its home/away slots.
-
-    Raises:
-        ReviewError: If a prompt was cancelled.
-        MatchError: If no contest was loaded.
-    """
+    """Let the human pick a Hyperliquid contest and map it onto the fixture."""
     if not contests:
         raise MatchError("no Hyperliquid contests were loaded; rerun without --no-hyperliquid")
     current = pairing.match.start_id if pairing.match is not None else None

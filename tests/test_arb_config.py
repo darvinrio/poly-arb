@@ -88,14 +88,7 @@ _CARD_TOKENS: tuple[str, ...] = (
 
 
 def _side(prefix: str) -> TokenSide:
-    """Build one YES/NO token pair from a text prefix.
-
-    Args:
-        prefix: Prefix of the two token ids.
-
-    Returns:
-        The token pair, with ``-yes`` and ``-no`` suffixes.
-    """
+    """Build one YES/NO token pair from a text prefix."""
     return TokenSide(yes=f"{prefix}-yes", no=f"{prefix}-no")
 
 
@@ -112,23 +105,7 @@ def _market(
     neg_risk: bool = True,
     game_start_time: str | None = _KICKOFF,
 ) -> GammaMarket:
-    """Build one synthetic Gamma moneyline submart.
-
-    Args:
-        title: ``groupItemTitle`` of the submart.
-        token_yes: Token id named ``Yes``.
-        token_no: Token id named ``No``.
-        outcomes: JSON-encoded outcome names, in token-array order.
-        sports_market_type: ``sportsMarketType`` of the submart.
-        active: Whether the market is active.
-        closed: Whether the market is closed.
-        accepting_orders: Whether the market accepts orders.
-        neg_risk: Whether the market is neg-risk.
-        game_start_time: Kickoff timestamp, or ``None`` to omit it.
-
-    Returns:
-        The decoded Gamma market.
-    """
+    """Build one synthetic Gamma moneyline submart."""
     return GammaMarket(
         group_item_title=title,
         sports_market_type=sports_market_type,
@@ -154,21 +131,7 @@ def _event(
     neg_risk: bool = True,
     enable_order_book: bool = True,
 ) -> GammaEvent:
-    """Build one synthetic Gamma event.
-
-    Args:
-        markets: Markets embedded in the event.
-        title: Event title carrying ``Home vs. Away``.
-        slug: Gamma event slug.
-        active: Whether the event is active.
-        closed: Whether the event is closed.
-        archived: Whether the event is archived.
-        neg_risk: Whether the event is neg-risk.
-        enable_order_book: Whether the event has an order book.
-
-    Returns:
-        The decoded Gamma event.
-    """
+    """Build one synthetic Gamma event."""
     return GammaEvent(
         slug=slug,
         title=title,
@@ -183,11 +146,7 @@ def _event(
 
 
 def _three_way_event() -> GammaEvent:
-    """Build the acceptance fixture with its three moneyline markets.
-
-    Returns:
-        An eligible Gamma event whose tokens are named rather than positional.
-    """
+    """Build the acceptance fixture with its three moneyline markets."""
     return _event(
         [
             _market(
@@ -207,11 +166,7 @@ def _three_way_event() -> GammaEvent:
 
 
 def _fixture() -> Fixture:
-    """Build the acceptance Polymarket fixture.
-
-    Returns:
-        A fixture whose token ids differ per outcome and side.
-    """
+    """Build the acceptance Polymarket fixture."""
     return Fixture(
         slug=_SLUG,
         title=f"{_HOME} vs. {_AWAY}",
@@ -230,16 +185,7 @@ def _contest(
     first: str = "Fenerbahce",
     second: str = "Liverpool",
 ) -> HyperliquidContest:
-    """Build one synthetic Hyperliquid triplet.
-
-    Args:
-        start_id: First outcome id of the triplet.
-        first: Participant listed first, normally the home team.
-        second: Participant listed second, normally the away team.
-
-    Returns:
-        The reconstructed contest.
-    """
+    """Build one synthetic Hyperliquid triplet."""
     return HyperliquidContest(
         start_id=start_id,
         first=first,
@@ -251,14 +197,7 @@ def _contest(
 
 
 def _card(*, hyperliquid: bool = True) -> MatchCard:
-    """Build a complete reviewed match card.
-
-    Args:
-        hyperliquid: Whether every outcome carries Hyperliquid coins.
-
-    Returns:
-        The synthetic card.
-    """
+    """Build a complete reviewed match card."""
     tokens = iter(_CARD_TOKENS)
     outcomes = {
         key: CardOutcome(
@@ -281,15 +220,7 @@ def _card(*, hyperliquid: bool = True) -> MatchCard:
 
 
 def _without_risk_block(text: str) -> str:
-    """Remove the explicit ``[risk]`` table and leg names from rendered TOML.
-
-    Args:
-        text: Rendered config.
-
-    Returns:
-        The same config without its ``[risk]`` section or leg names, mimicking
-        a config generated before specs 015 and 026.
-    """
+    """Remove the explicit ``[risk]`` table and leg names from rendered TOML."""
     kept: list[str] = []
     skipping = False
     for line in text.splitlines():

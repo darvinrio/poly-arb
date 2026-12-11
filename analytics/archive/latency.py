@@ -15,7 +15,7 @@ def plot_latency(
     received_ts_col: str = "received_ts_ms",
     venue: str | None = None,
 ):
-    """Plot latency over time. Needs `timestamp_ms` and received_ts_ms."""
+    """Plot latency over time."""
     lf = pl.scan_parquet(location, hive_partitioning=True)
     label = location.replace("data/", "")
     mode = "markers" if label == "book" else "lines"

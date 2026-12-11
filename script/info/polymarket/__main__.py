@@ -1,14 +1,4 @@
-"""Print Polymarket market metadata as pasteable ``[[polymarket.markets]]`` blocks.
-
-Reads the public ``GET /book`` endpoint for each asset id and writes the fixed
-``tick_size``/``neg_risk`` pair the CLOB reports, which is exactly what
-``script.arb_exec`` needs before a run can be armed. The blocks go to stdout so
-they can be piped or redirected into a config; progress and failures go to the
-loguru console sink on stderr.
-
-Usage:
-    uv run python -m script.info.polymarket <asset_id> [<asset_id> ...]
-"""
+"""Print Polymarket market metadata as pasteable ``[[polymarket.markets]]`` blocks."""
 
 import sys
 from typing import Final
@@ -35,19 +25,7 @@ MARKETS_HEADER: Final[str] = "# polymarket market metadata, for the [polymarket.
 
 
 def fetch(asset_id: str, client: httpx.Client) -> str:
-    """Read one asset's metadata and render it as a TOML block.
-
-    Args:
-        asset_id: ERC-1155 position id as a decimal digit string.
-        client: HTTP client bound to the CLOB base URL.
-
-    Returns:
-        The ``[[polymarket.markets]]`` block, newline terminated.
-
-    Raises:
-        ExecutionError: If the id is malformed, the transport fails, the CLOB
-            does not answer 200 or the body cannot be parsed.
-    """
+    """Read one asset's metadata and render it as a TOML block."""
     token_id = validate_asset_id(asset_id)
     response = client.get(BOOK_PATH, params={"token_id": token_id}, timeout=TIMEOUT_S)
     if response.status_code != 200:
@@ -67,11 +45,7 @@ def fetch(asset_id: str, client: httpx.Client) -> str:
 
 
 def main(argv: list[str]) -> None:
-    """Print one metadata block per asset id, or exit 1 on any failure.
-
-    Args:
-        argv: Command-line arguments; every entry is one asset id.
-    """
+    """Print one metadata block per asset id, or exit 1 on any failure."""
     setup_logging("info_polymarket")
     asset_ids = argv[1:]
     if not asset_ids:
