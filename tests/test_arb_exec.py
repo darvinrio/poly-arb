@@ -44,7 +44,7 @@ from script.arb_exec.config import (
     load_config,
     resolve,
 )
-from src.common.models import Book, BookLevel, Venue
+from src.common.models import Book, BookLevel, IntMessage, Venue
 from src.core.bus import EventBus
 from src.core.service import Service
 from src.execution.client import ExecutionClient, ExecutionError
@@ -331,6 +331,7 @@ def _signal(
     legs: tuple[tuple[Venue, str], ...] = _PAIR2_LEGS,
     pair_id: int = 2,
     leg_age_ms: int = 0,
+    latencies_ms: tuple[int, ...] | None = None,
 ) -> ArbSignal:
     """Build one fired signal for a config fixture pair.
 
@@ -344,11 +345,14 @@ def _signal(
         pair_id: Id of the config fixture pair the signal prices.
         leg_age_ms: Extra age stamped onto every leg's book arrival, so the
             per-leg freshness gate can be exercised on an otherwise fresh signal.
+        latencies_ms: Per-leg book-to-detection delays, overriding ``leg_age_ms``
+            for Telegram latency-table assertions.
 
     Returns:
         A signal priced at the given asks with a per-leg top-of-book size.
     """
     stamp_ms = _now_ms() if ts_ms is None else ts_ms
+    ages = (leg_age_ms,) * len(legs) if latencies_ms is None else latencies_ms
     signal_legs = [
         SignalLeg(
             venue=venue,
@@ -357,9 +361,9 @@ def _signal(
             price=price,
             size=size,
             timestamp_ms=stamp_ms,
-            received_ts_ms=stamp_ms - leg_age_ms,
+            received_ts_ms=stamp_ms - age,
         )
-        for (venue, asset_id), price, size in zip(legs, prices, sizes, strict=True)
+        for (venue, asset_id), price, size, age in zip(legs, prices, sizes, ages, strict=True)
     ]
     return ArbSignal(
         pair_id=pair_id,
@@ -869,17 +873,20 @@ class _FakeTelegramApi:
         """
         self.status_code = status_code
         self.texts: list[str] = []
+        self.payloads: list[dict[str, object]] = []
 
     async def post(self, url: str, *, json: dict[str, object]) -> httpx.Response:
-        """Record the message text of one ``sendMessage`` call.
+        """Record the body and text of one ``sendMessage`` call.
 
         Args:
             url: Bot API endpoint; unused, the fake serves every endpoint.
-            json: Request body carrying ``chat_id`` and ``text``.
+            json: Request body carrying ``chat_id``, ``text`` and optionally
+                ``parse_mode``.
 
         Returns:
             A response with the configured status code.
         """
+        self.payloads.append(dict(json))
         self.texts.append(str(json["text"]))
         return httpx.Response(self.status_code, json={"ok": self.status_code < 300})
 
@@ -1236,36 +1243,94 @@ legs = [
             self.assertEqual(row["legs"][1]["requested_notional"], Decimal("16.000000"))
 
     def test_formatters_render_signal_and_report_detail(self) -> None:
-        """Render both Telegram messages, including leg status and normalized oid text."""
-        signal_text = format_signal(_signal())
-        report_text = format_report(_report())
+        """Render both Telegram messages as named tables with sizes, USD and latency."""
+        names = {
+            ("polymarket", "1"): "HOME WIN YES",
+            ("hyperliquid", "#44650"): "DRAW NO",
+        }
+        signal = _signal(
+            prices=(Decimal("0.47"), Decimal("0.50")),
+            sizes=(Decimal("20"), Decimal("20")),
+            latencies_ms=(142, 61),
+        )
+        signal_text = format_signal(signal, names)
+        report_text = format_report(_report(), names)
 
-        self.assertIn("ARB long pair 2 fired", signal_text)
-        self.assertIn("hyperliquid #44650: ask=0.80", signal_text)
+        self.assertIn("ARB #2 long | cost 0.9700 &lt; target 1.0000 - edge 0.0100", signal_text)
+        self.assertIn("<pre>", signal_text)
+        self.assertIn("name               v    price   shares      usd book_lat", signal_text)
+        self.assertIn("HOME WIN YES", signal_text)
+        self.assertIn("DRAW NO", signal_text)
+        self.assertIn("PM   0.4700", signal_text)
+        self.assertIn("HL   0.5000", signal_text)
+        self.assertIn("     9.40", signal_text)
+        self.assertIn("    10.00", signal_text)
+        self.assertIn("142ms", signal_text)
+        self.assertIn("61ms", signal_text)
+        self.assertIn("TOTAL", signal_text)
+        self.assertIn("19.40", signal_text)
         self.assertIn("EXEC pair 1 partial: size=20", report_text)
-        self.assertIn("cheapest=2.00", report_text)
-        self.assertIn("total=18.00", report_text)
+        self.assertIn("cheapest=2.00 total=18.00", report_text)
         self.assertIn("error=pair attempt incomplete", report_text)
-        self.assertIn("oid=0xabab", report_text)
-        self.assertIn("HTTP 429", report_text)
+        self.assertIn("<pre>", report_text)
+        self.assertIn("HOME WIN YES", report_text)
+        self.assertIn("2.00", report_text)
+        self.assertIn("16.00", report_text)
+        self.assertIn("18.00", report_text)
+
+    def test_signal_factory_reads_names_from_the_resolved_config(self) -> None:
+        """Freeze config leg names into the formatter without any runtime lookup."""
+        fixture = (
+            _config_text()
+            .replace('target = "2.0"', 'target = "1.0"')
+            .replace(
+                '    { venue = "polymarket", asset = "1", weight = "1" },\n'
+                '    { venue = "hyperliquid", asset = "44650", weight = "1" },',
+                '    { venue = "polymarket", asset = "1", weight = "1", name = "HOME WIN YES" },\n'
+                '    { venue = "hyperliquid", asset = "44650", weight = "1", name = "DRAW NO" },',
+            )
+        )
+        formatter = entry.make_signal_formatter(_resolve_text(fixture))
+
+        text = formatter(_signal())
+
+        self.assertIn("HOME WIN YES", text)
+        self.assertIn("DRAW NO", text)
+        self.assertNotIn("44650", text)
+
+    def test_signal_table_escapes_and_truncates_long_names(self) -> None:
+        """Keep HTML metacharacters escaped without breaking the column layout."""
+        names = {("polymarket", "1"): "A <LONG> & UNWIELDY OUTCOME NAME"}
+
+        text = format_signal(_signal(), names)
+
+        self.assertIn("&lt;LONG&gt; &amp; UNWIEL…", text)
+        self.assertNotIn("<LONG>", text)
+        self.assertEqual(len([line for line in text.splitlines() if " PM " in line]), 1)
 
     async def test_planned_report_formatter_marks_unknown_fill_numbers(self) -> None:
-        """Keep a planned report readable with no order ids and no fill numbers yet."""
+        """Keep a planned report readable: known notionals, no book latency yet."""
         text = format_report(await _one_report(_signal()))
 
         self.assertIn("EXEC pair 2 planned: size=20", text)
-        self.assertIn("planned price=0.10 size=20 notional=2.00", text)
-        self.assertIn("filled=-@-", text)
-        self.assertIn("oid=-", text)
+        self.assertIn("cheapest=2.00 total=18.00", text)
+        self.assertIn("0.1000", text)
+        self.assertIn("2.00", text)
+        self.assertIn("18.00", text)
+        self.assertIn("TOTAL", text)
         self.assertNotIn("error=", text)
+        self.assertNotIn("ms\n", text)
 
     async def test_skipped_report_formatter_shows_the_gate_message(self) -> None:
-        """Keep a refused signal's reason on its own Telegram message."""
+        """Keep a refused signal's reason and unknown amounts on its own message."""
         text = format_report(await _one_report(_signal(ts_ms=_SIGNAL_TS_MS)))
 
-        self.assertIn("EXEC pair 2 skipped: size=-", text)
+        self.assertIn("EXEC pair 2 skipped: size=- cheapest=- total=-", text)
         self.assertIn("error=", text)
         self.assertIn("1000ms limit", text)
+        self.assertIn("<pre>", text)
+        self.assertIn("TOTAL", text)
+        self.assertIn(" -", text)
 
 
 class ArbExecAttemptTests(unittest.IsolatedAsyncioTestCase):
@@ -2825,10 +2890,14 @@ class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
-        message = format_exposure(report)
+        message = format_exposure(report, {("polymarket", "1"): "HOME WIN YES"})
 
-        self.assertIn("EXPOSURE pair 2 unwound/flat: before=2.00 after=0", message)
-        self.assertIn("polymarket 1: sell filled price=0.10 size=20 filled=20@0.10", message)
+        self.assertIn("EXPOSURE pair 2 unwound/flat: before=2.00 after=0.00", message)
+        self.assertIn("HOME WIN YES", message)
+        self.assertIn("0.1000", message)
+        self.assertIn("2.00", message)
+        self.assertIn("TOTAL", message)
+        self.assertIn("<pre>", message)
 
     async def test_attempt_report_lands_in_parquet_and_telegram_with_normalized_oid(self) -> None:
         """Record one partial attempt as a row and one message carrying its oid."""
@@ -2847,7 +2916,7 @@ class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
             bus = EventBus()
             resolved = _resolve_text(_config_text())
             sink = ParquetSink(bus, PARQUET_MODELS, out_dir=out_dir)
-            telegram = entry._telegram(bus)
+            telegram = entry._telegram(bus, resolved)
             assert telegram is not None
             service = ArbExecutionService(
                 bus,
@@ -2894,12 +2963,70 @@ class ArbExecAttemptSinkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(exec_messages), 1)
             message = exec_messages[0]
             self.assertIn("EXEC pair 2 partial: size=20", message)
-            self.assertIn("partial price=0.10 size=20", message)
-            self.assertIn("oid=0xabc123", message)
-            self.assertIn("error price=0.80", message)
-            self.assertIn("oid=- error=Insufficient margin", message)
+            self.assertIn("error=Insufficient margin", message)
+            self.assertIn("0.1000", message)
+            self.assertIn("0.8000", message)
+            self.assertIn("18.00", message)
+            self.assertIn("TOTAL", message)
+            self.assertIn("<pre>", message)
             self.assertEqual(len(pm.orders), 1)
             self.assertEqual(len(hl.orders), 1)
+            self.assertTrue(all(p.get("parse_mode") == "HTML" for p in api.payloads))
+
+    async def test_plain_callable_handler_sends_no_parse_mode(self) -> None:
+        """Keep the sample main's plain-callable registry valid and unmarked."""
+        from src.sinks.telegram.service import TelegramService
+
+        api = _FakeTelegramApi()
+        bus = EventBus()
+        with patch.object(httpx.AsyncClient, "post", api.post):
+            telegram = TelegramService(bus, {IntMessage: lambda event: f"int: {event.value}"})
+            bus.publish(IntMessage(7))
+            await telegram.drain()
+            await telegram.shutdown()
+
+        self.assertEqual(api.payloads, [{"chat_id": "0", "text": "int: 7"}])
+
+    async def test_wired_signal_alert_is_html_marked(self) -> None:
+        """Prove the production signal formatter goes out as an HTML table."""
+        api = _FakeTelegramApi()
+        bus = EventBus()
+        resolved = _resolve_text(_config_text().replace('target = "2.0"', 'target = "1.0"'))
+        telegram = entry._telegram(bus, resolved)
+        assert telegram is not None
+        with patch.object(httpx.AsyncClient, "post", api.post):
+            bus.publish(_signal())
+            await telegram.drain()
+            await telegram.shutdown()
+
+        self.assertEqual(len(api.payloads), 1)
+        self.assertEqual(api.payloads[0].get("parse_mode"), "HTML")
+        self.assertIn("<pre>", str(api.payloads[0]["text"]))
+
+    async def test_marked_formatter_sets_html_parse_mode(self) -> None:
+        """Send an HTML-marked formatter's text with ``parse_mode`` set."""
+        from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
+
+        api = _FakeTelegramApi()
+        bus = EventBus()
+        with patch.object(httpx.AsyncClient, "post", api.post):
+            telegram = TelegramService(
+                bus,
+                {
+                    IntMessage: MessageFormatter(
+                        formatter=lambda event: f"<pre>{event.value}</pre>",
+                        parse_mode=HTML_PARSE_MODE,
+                    )
+                },
+            )
+            bus.publish(IntMessage(3))
+            await telegram.drain()
+            await telegram.shutdown()
+
+        self.assertEqual(
+            api.payloads,
+            [{"chat_id": "0", "text": "<pre>3</pre>", "parse_mode": "HTML"}],
+        )
 
 
 class ArbExecPlannerTests(unittest.TestCase):
@@ -3687,6 +3814,7 @@ class ArbExecSelfTestTests(unittest.TestCase):
 
             self.assertEqual(len(api.texts), 2)
             signal_text, report_text = api.texts
+            self.assertTrue(all(p.get("parse_mode") == "HTML" for p in api.payloads))
             for text in api.texts:
                 self.assertTrue(text.startswith(_TEST_BANNER))
             self.assertIn(_SIGNAL_FRAGMENT, signal_text)

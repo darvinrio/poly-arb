@@ -18,19 +18,20 @@ import argparse
 import asyncio
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
 from loguru import logger
 
-from script.arb.config import ConfigError, ResolvedArb, load_config, resolve
+from script.arb.config import ConfigError, ResolvedArb, leg_name_map, load_config, resolve
 from src.common.logs import setup_logging
 from src.common.models import Book
 from src.core.bus import EventBus
 from src.core.service import Service, ensure_sigint, run_all
 from src.sinks.parquet.service import DATA_DIR, DEFAULT_FLUSH_ROWS, ParquetSink
+from src.sinks.telegram.format import LegRow, escape_text, render_leg_table, venue_label
 from src.strategies.arb.models import ArbSignal, SignalLeg
 from src.strategies.arb.service import ArbDetectService
 from src.venues.hyperliquid.book import OutcomeBookService
@@ -117,28 +118,60 @@ def _log_dry_run(resolved: ResolvedArb) -> None:
     logger.info("dry-run ok: config valid, no connections made")
 
 
-def format_signal(event: ArbSignal) -> str:
-    """Format an ``ArbSignal`` for Telegram: a pair summary plus one line per leg.
+def make_signal_formatter(resolved: ResolvedArb) -> Callable[[ArbSignal], str]:
+    """Build an ``ArbSignal`` formatter with frozen leg names.
+
+    Args:
+        resolved: Validated config carrying optional leg names.
+
+    Returns:
+        A callable rendering one signal as an HTML table message.
+    """
+    names = leg_name_map(resolved.pairs)
+
+    def render(event: ArbSignal) -> str:
+        return format_signal(event, names)
+
+    return render
+
+
+def format_signal(event: ArbSignal, names: Mapping[tuple[str, str], str] | None = None) -> str:
+    """Format an ``ArbSignal`` as a header plus one leg row per instrument.
 
     Args:
         event: The fired arb signal to render.
+        names: Optional display names; missing legs fall back to id previews.
 
     Returns:
-        The message text: pair id, condition, cost, target, edge and size on
-        the header, then each leg's venue, asset preview, ask, weight and size.
+        The escaped pair summary followed by a fixed-width ``<pre>`` table.
     """
-    header = (
-        f"ARB {event.condition} pair {event.pair_id} fired: cost={event.cost} "
-        f"target={event.target} edge={event.edge} size={event.size}"
-    )
-    legs = [
-        f"  {leg.venue} {_preview_id(leg.asset_id)}: ask={leg.price} x{leg.weight} size={leg.size}"
+    known = {} if names is None else names
+    rows = [
+        LegRow(
+            name=known.get((leg.venue, leg.asset_id), _preview_id(leg.asset_id)),
+            venue=venue_label(leg.venue),
+            price=leg.price,
+            shares=event.size * leg.weight,
+            usd=event.size * leg.weight * leg.price,
+            book_latency_ms=event.detected_ts_ms - leg.received_ts_ms,
+        )
         for leg in event.legs
     ]
-    return "\n".join([header, *legs])
+    latencies = [row.book_latency_ms for row in rows if row.book_latency_ms is not None]
+    header = (
+        f"ARB #{event.pair_id} {event.condition} | cost {event.cost:.4f} "
+        f"< target {event.target:.4f} - edge {event.edge:.4f}"
+    )
+    table = render_leg_table(
+        rows,
+        total_shares=event.size,
+        total_usd=event.cost * event.size,
+        total_latency_ms=max(latencies) if latencies else None,
+    )
+    return f"{escape_text(header)}\n{table}"
 
 
-def _telegram(bus: EventBus) -> Service | None:
+def _telegram(bus: EventBus, resolved: ResolvedArb) -> Service | None:
     """Wire the telegram sink with the ``ArbSignal`` formatter, or None when unconfigured.
 
     The sink's credentials module raises ``RuntimeError`` at import when
@@ -148,16 +181,24 @@ def _telegram(bus: EventBus) -> Service | None:
 
     Args:
         bus: Event bus to subscribe on.
+        resolved: Validated config supplying the leg names.
 
     Returns:
         The wired telegram service, or None when credentials are missing.
     """
     try:
-        from src.sinks.telegram.service import TelegramService
+        from src.sinks.telegram.service import HTML_PARSE_MODE, MessageFormatter, TelegramService
     except RuntimeError as exc:
         logger.warning("telegram sink disabled: {}", exc)
         return None
-    return TelegramService(bus, {ArbSignal: format_signal})
+    return TelegramService(
+        bus,
+        {
+            ArbSignal: MessageFormatter(
+                formatter=make_signal_formatter(resolved), parse_mode=HTML_PARSE_MODE
+            )
+        },
+    )
 
 
 def _wire(
@@ -186,7 +227,7 @@ def _wire(
         out_dir=DATA_DIR,
         flush_rows=flush_rows,
     )
-    telegram = _telegram(bus)
+    telegram = _telegram(bus, resolved)
     services: list[Service] = [sink]
     if telegram is not None:
         services.append(telegram)

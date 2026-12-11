@@ -281,14 +281,14 @@ def _card(*, hyperliquid: bool = True) -> MatchCard:
 
 
 def _without_risk_block(text: str) -> str:
-    """Remove the explicit ``[risk]`` table from rendered TOML.
+    """Remove the explicit ``[risk]`` table and leg names from rendered TOML.
 
     Args:
         text: Rendered config.
 
     Returns:
-        The same config without its ``[risk]`` section, mimicking a config
-        generated before spec 015 added the block.
+        The same config without its ``[risk]`` section or leg names, mimicking
+        a config generated before specs 015 and 026.
     """
     kept: list[str] = []
     skipping = False
@@ -299,6 +299,8 @@ def _without_risk_block(text: str) -> str:
         if skipping and line.startswith("["):
             skipping = False
         if not skipping:
+            if ", name = " in line:
+                line = line.split(", name = ")[0] + " },\n"
             kept.append(line)
     return "\n".join(kept) + "\n"
 
@@ -763,6 +765,8 @@ class CombinationTests(unittest.TestCase):
             [(leg.venue, leg.asset) for leg in plans[0].legs],
             [("polymarket", "1001"), ("hyperliquid", "#222401")],
         )
+        self.assertEqual([leg.name for leg in plans[0].legs], ["HOME WIN YES", "HOME WIN NO"])
+        self.assertEqual([leg.name for leg in plans[4].legs], ["DRAW YES", "DRAW NO"])
         self.assertEqual(
             [(leg.venue, leg.asset) for leg in plans[1].legs],
             [("hyperliquid", "#222400"), ("polymarket", "1002")],
@@ -792,6 +796,8 @@ class CombinationTests(unittest.TestCase):
             [line for line in text.splitlines() if line.startswith("id = ")],
             [f"id = {pair_id}" for pair_id in range(1, 13)],
         )
+        self.assertIn('weight = "1", name = "HOME WIN YES" },', text)
+        self.assertIn('weight = "1", name = "AWAY WIN NO" },', text)
 
     def test_rendering_is_byte_identical(self) -> None:
         """Rebuild the same card into exactly the same bytes."""
@@ -812,6 +818,10 @@ class CombinationTests(unittest.TestCase):
         self.assertEqual(len(resolved.polymarket_assets), 6)
         self.assertEqual(len(resolved.hyperliquid_coins), 6)
         self.assertEqual([pair.id for pair in resolved.pairs], list(range(1, 13)))
+        self.assertEqual(
+            [leg.name for leg in resolved.pairs[0].legs],
+            ["HOME WIN YES", "HOME WIN NO"],
+        )
         self.assertEqual(
             resolved.risk.max_unmatched_usdc,
             Decimal(DEFAULT_MAX_UNMATCHED_USDC),
@@ -842,6 +852,7 @@ class CombinationTests(unittest.TestCase):
             resolved = validate_file(path)
 
         self.assertEqual(len(resolved.pairs), 12)
+        self.assertEqual([leg.name for leg in resolved.pairs[0].legs], [None, None])
         self.assertEqual(
             resolved.risk.max_unmatched_usdc,
             Decimal(DEFAULT_MAX_UNMATCHED_USDC),

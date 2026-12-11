@@ -10,6 +10,7 @@ error. Validation runs before any wiring: malformed values raise
 warn and dedupe (first wins), and limit breaches warn and continue.
 """
 
+from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Final, Literal
@@ -62,11 +63,12 @@ class HyperliquidConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True)
 
 
 class LegConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
-    """One pair leg: a subscribed venue instrument and its weight in the arb sum."""
+    """One pair leg: a subscribed venue instrument, its weight and optional display name."""
 
     venue: Venue
     asset: str
     weight: str
+    name: str | None = None
 
 
 class PairConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
@@ -96,11 +98,16 @@ class ArbConfig(msgspec.Struct, frozen=True, forbid_unknown_fields=True):
 
 
 class ResolvedLeg(msgspec.Struct, frozen=True):
-    """A validated pair leg: venue instrument key and its weight."""
+    """A validated pair leg: venue instrument key, weight and optional display name.
+
+    ``name`` is a presentation-layer label copied from the config; it defaults
+    so older configs and directly constructed legs keep working.
+    """
 
     venue: Venue
     asset_id: str
     weight: Decimal
+    name: str | None = None
 
 
 class ResolvedPair(msgspec.Struct, frozen=True):
@@ -128,6 +135,24 @@ class ResolvedArb(msgspec.Struct, frozen=True):
     polymarket_assets: tuple[str, ...]
     hyperliquid_coins: tuple[str, ...]
     pairs: tuple[ResolvedPair, ...]
+
+
+def leg_name_map(pairs: Sequence[ResolvedPair]) -> dict[tuple[str, str], str]:
+    """Collect the display names carried by resolved pair legs.
+
+    Args:
+        pairs: Resolved pairs whose legs may carry an optional config name.
+
+    Returns:
+        A lookup keyed by venue and resolved asset id; legs without a name are
+        absent, so callers fall back to their own asset preview.
+    """
+    return {
+        (leg.venue, leg.asset_id): leg.name
+        for pair in pairs
+        for leg in pair.legs
+        if leg.name is not None
+    }
 
 
 def load_config(path: Path) -> ArbConfig:
@@ -358,7 +383,7 @@ def _validate_leg(
             " arb_exec supports binary $1 pairs only, got"
             f" {leg.weight!r}"
         )
-    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight)
+    return ResolvedLeg(venue=leg.venue, asset_id=asset_id, weight=weight, name=leg.name)
 
 
 def _validate_pair(

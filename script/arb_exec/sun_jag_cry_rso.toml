@@ -156,8 +156,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "80853904809330526798795170718555023226700077979445061045700980315910121460579", weight = "1" },
-    { venue = "hyperliquid", asset = "#447291", weight = "1" },
+    { venue = "polymarket", asset = "80853904809330526798795170718555023226700077979445061045700980315910121460579", weight = "1", name = "HOME WIN YES" },
+    { venue = "hyperliquid", asset = "#447291", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Cross-venue long: buy HOME WIN YES on Hyperliquid and NO on Polymarket.
@@ -171,8 +171,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447290", weight = "1" },
-    { venue = "polymarket", asset = "28164592088958494528421036340865292424518324142147170950463828206465829551772", weight = "1" },
+    { venue = "hyperliquid", asset = "#447290", weight = "1", name = "HOME WIN YES" },
+    { venue = "polymarket", asset = "28164592088958494528421036340865292424518324142147170950463828206465829551772", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Same-venue long: buy HOME WIN YES and NO on Polymarket.
@@ -186,8 +186,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "80853904809330526798795170718555023226700077979445061045700980315910121460579", weight = "1" },
-    { venue = "polymarket", asset = "28164592088958494528421036340865292424518324142147170950463828206465829551772", weight = "1" },
+    { venue = "polymarket", asset = "80853904809330526798795170718555023226700077979445061045700980315910121460579", weight = "1", name = "HOME WIN YES" },
+    { venue = "polymarket", asset = "28164592088958494528421036340865292424518324142147170950463828206465829551772", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Same-venue long: buy HOME WIN YES and NO on Hyperliquid.
@@ -201,8 +201,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447290", weight = "1" },
-    { venue = "hyperliquid", asset = "#447291", weight = "1" },
+    { venue = "hyperliquid", asset = "#447290", weight = "1", name = "HOME WIN YES" },
+    { venue = "hyperliquid", asset = "#447291", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Cross-venue long: buy DRAW YES on Polymarket and NO on Hyperliquid.
@@ -216,8 +216,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "46822915946063754902119167545282448075991495260180199963760842401954644395658", weight = "1" },
-    { venue = "hyperliquid", asset = "#447301", weight = "1" },
+    { venue = "polymarket", asset = "46822915946063754902119167545282448075991495260180199963760842401954644395658", weight = "1", name = "DRAW YES" },
+    { venue = "hyperliquid", asset = "#447301", weight = "1", name = "DRAW NO" },
 ]
 
 # Cross-venue long: buy DRAW YES on Hyperliquid and NO on Polymarket.
@@ -231,8 +231,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447300", weight = "1" },
-    { venue = "polymarket", asset = "69376408686965530380548894913917257660285628307475311663596371548259823235210", weight = "1" },
+    { venue = "hyperliquid", asset = "#447300", weight = "1", name = "DRAW YES" },
+    { venue = "polymarket", asset = "69376408686965530380548894913917257660285628307475311663596371548259823235210", weight = "1", name = "DRAW NO" },
 ]
 
 # Same-venue long: buy DRAW YES and NO on Polymarket.
@@ -246,8 +246,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "46822915946063754902119167545282448075991495260180199963760842401954644395658", weight = "1" },
-    { venue = "polymarket", asset = "69376408686965530380548894913917257660285628307475311663596371548259823235210", weight = "1" },
+    { venue = "polymarket", asset = "46822915946063754902119167545282448075991495260180199963760842401954644395658", weight = "1", name = "DRAW YES" },
+    { venue = "polymarket", asset = "69376408686965530380548894913917257660285628307475311663596371548259823235210", weight = "1", name = "DRAW NO" },
 ]
 
 # Same-venue long: buy DRAW YES and NO on Hyperliquid.
@@ -261,8 +261,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447300", weight = "1" },
-    { venue = "hyperliquid", asset = "#447301", weight = "1" },
+    { venue = "hyperliquid", asset = "#447300", weight = "1", name = "DRAW YES" },
+    { venue = "hyperliquid", asset = "#447301", weight = "1", name = "DRAW NO" },
 ]
 
 # Cross-venue long: buy AWAY WIN YES on Polymarket and NO on Hyperliquid.
@@ -276,8 +276,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "90665000075028578031809256881829899018772699611824859517473753815246197662322", weight = "1" },
-    { venue = "hyperliquid", asset = "#447311", weight = "1" },
+    { venue = "polymarket", asset = "90665000075028578031809256881829899018772699611824859517473753815246197662322", weight = "1", name = "AWAY WIN YES" },
+    { venue = "hyperliquid", asset = "#447311", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Cross-venue long: buy AWAY WIN YES on Hyperliquid and NO on Polymarket.
@@ -291,8 +291,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447310", weight = "1" },
-    { venue = "polymarket", asset = "86302375402389111704100423749873970690579203470332874241515047878061057494402", weight = "1" },
+    { venue = "hyperliquid", asset = "#447310", weight = "1", name = "AWAY WIN YES" },
+    { venue = "polymarket", asset = "86302375402389111704100423749873970690579203470332874241515047878061057494402", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Same-venue long: buy AWAY WIN YES and NO on Polymarket.
@@ -306,8 +306,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "90665000075028578031809256881829899018772699611824859517473753815246197662322", weight = "1" },
-    { venue = "polymarket", asset = "86302375402389111704100423749873970690579203470332874241515047878061057494402", weight = "1" },
+    { venue = "polymarket", asset = "90665000075028578031809256881829899018772699611824859517473753815246197662322", weight = "1", name = "AWAY WIN YES" },
+    { venue = "polymarket", asset = "86302375402389111704100423749873970690579203470332874241515047878061057494402", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Same-venue long: buy AWAY WIN YES and NO on Hyperliquid.
@@ -321,8 +321,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447310", weight = "1" },
-    { venue = "hyperliquid", asset = "#447311", weight = "1" },
+    { venue = "hyperliquid", asset = "#447310", weight = "1", name = "AWAY WIN YES" },
+    { venue = "hyperliquid", asset = "#447311", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Cross-venue long: buy HOME WIN YES on Polymarket and NO on Hyperliquid.
@@ -336,8 +336,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "26882423132346846356551293840919606358339779898147987177301221041016666260189", weight = "1" },
-    { venue = "hyperliquid", asset = "#447201", weight = "1" },
+    { venue = "polymarket", asset = "26882423132346846356551293840919606358339779898147987177301221041016666260189", weight = "1", name = "HOME WIN YES" },
+    { venue = "hyperliquid", asset = "#447201", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Cross-venue long: buy HOME WIN YES on Hyperliquid and NO on Polymarket.
@@ -351,8 +351,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447200", weight = "1" },
-    { venue = "polymarket", asset = "44093752529925114784801315112117177302381352915143078139604082484452178806502", weight = "1" },
+    { venue = "hyperliquid", asset = "#447200", weight = "1", name = "HOME WIN YES" },
+    { venue = "polymarket", asset = "44093752529925114784801315112117177302381352915143078139604082484452178806502", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Same-venue long: buy HOME WIN YES and NO on Polymarket.
@@ -366,8 +366,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "26882423132346846356551293840919606358339779898147987177301221041016666260189", weight = "1" },
-    { venue = "polymarket", asset = "44093752529925114784801315112117177302381352915143078139604082484452178806502", weight = "1" },
+    { venue = "polymarket", asset = "26882423132346846356551293840919606358339779898147987177301221041016666260189", weight = "1", name = "HOME WIN YES" },
+    { venue = "polymarket", asset = "44093752529925114784801315112117177302381352915143078139604082484452178806502", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Same-venue long: buy HOME WIN YES and NO on Hyperliquid.
@@ -381,8 +381,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447200", weight = "1" },
-    { venue = "hyperliquid", asset = "#447201", weight = "1" },
+    { venue = "hyperliquid", asset = "#447200", weight = "1", name = "HOME WIN YES" },
+    { venue = "hyperliquid", asset = "#447201", weight = "1", name = "HOME WIN NO" },
 ]
 
 # Cross-venue long: buy DRAW YES on Polymarket and NO on Hyperliquid.
@@ -396,8 +396,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "17771498169694832796063141207912770320251589765899103832221540639491934415911", weight = "1" },
-    { venue = "hyperliquid", asset = "#447211", weight = "1" },
+    { venue = "polymarket", asset = "17771498169694832796063141207912770320251589765899103832221540639491934415911", weight = "1", name = "DRAW YES" },
+    { venue = "hyperliquid", asset = "#447211", weight = "1", name = "DRAW NO" },
 ]
 
 # Cross-venue long: buy DRAW YES on Hyperliquid and NO on Polymarket.
@@ -411,8 +411,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447210", weight = "1" },
-    { venue = "polymarket", asset = "65067330494135603055772158007240977992549338602490945014042997488905456603505", weight = "1" },
+    { venue = "hyperliquid", asset = "#447210", weight = "1", name = "DRAW YES" },
+    { venue = "polymarket", asset = "65067330494135603055772158007240977992549338602490945014042997488905456603505", weight = "1", name = "DRAW NO" },
 ]
 
 # Same-venue long: buy DRAW YES and NO on Polymarket.
@@ -426,8 +426,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "17771498169694832796063141207912770320251589765899103832221540639491934415911", weight = "1" },
-    { venue = "polymarket", asset = "65067330494135603055772158007240977992549338602490945014042997488905456603505", weight = "1" },
+    { venue = "polymarket", asset = "17771498169694832796063141207912770320251589765899103832221540639491934415911", weight = "1", name = "DRAW YES" },
+    { venue = "polymarket", asset = "65067330494135603055772158007240977992549338602490945014042997488905456603505", weight = "1", name = "DRAW NO" },
 ]
 
 # Same-venue long: buy DRAW YES and NO on Hyperliquid.
@@ -441,8 +441,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447210", weight = "1" },
-    { venue = "hyperliquid", asset = "#447211", weight = "1" },
+    { venue = "hyperliquid", asset = "#447210", weight = "1", name = "DRAW YES" },
+    { venue = "hyperliquid", asset = "#447211", weight = "1", name = "DRAW NO" },
 ]
 
 # Cross-venue long: buy AWAY WIN YES on Polymarket and NO on Hyperliquid.
@@ -456,8 +456,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "78551906551515957682209177047626772515367563581990614393291039845225266184893", weight = "1" },
-    { venue = "hyperliquid", asset = "#447221", weight = "1" },
+    { venue = "polymarket", asset = "78551906551515957682209177047626772515367563581990614393291039845225266184893", weight = "1", name = "AWAY WIN YES" },
+    { venue = "hyperliquid", asset = "#447221", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Cross-venue long: buy AWAY WIN YES on Hyperliquid and NO on Polymarket.
@@ -471,8 +471,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447220", weight = "1" },
-    { venue = "polymarket", asset = "106905036742048116823316383145085077226259626687060595288210529384918586628903", weight = "1" },
+    { venue = "hyperliquid", asset = "#447220", weight = "1", name = "AWAY WIN YES" },
+    { venue = "polymarket", asset = "106905036742048116823316383145085077226259626687060595288210529384918586628903", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Same-venue long: buy AWAY WIN YES and NO on Polymarket.
@@ -486,8 +486,8 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "polymarket", asset = "78551906551515957682209177047626772515367563581990614393291039845225266184893", weight = "1" },
-    { venue = "polymarket", asset = "106905036742048116823316383145085077226259626687060595288210529384918586628903", weight = "1" },
+    { venue = "polymarket", asset = "78551906551515957682209177047626772515367563581990614393291039845225266184893", weight = "1", name = "AWAY WIN YES" },
+    { venue = "polymarket", asset = "106905036742048116823316383145085077226259626687060595288210529384918586628903", weight = "1", name = "AWAY WIN NO" },
 ]
 
 # Same-venue long: buy AWAY WIN YES and NO on Hyperliquid.
@@ -501,6 +501,6 @@ max_size = "500"
 edge = "0.02"
 cooldown_ms = "5000"
 legs = [
-    { venue = "hyperliquid", asset = "#447220", weight = "1" },
-    { venue = "hyperliquid", asset = "#447221", weight = "1" },
+    { venue = "hyperliquid", asset = "#447220", weight = "1", name = "AWAY WIN YES" },
+    { venue = "hyperliquid", asset = "#447221", weight = "1", name = "AWAY WIN NO" },
 ]

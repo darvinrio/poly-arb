@@ -4,8 +4,11 @@ Callers register ``(event_type, handler)`` pairs at construction; the service
 subscribes to the bus with an exact-type filter derived from that registry, so
 unknown events never reach its queue. On each matching event the sync handler
 is called and its returned string is posted to the configured chat via the Bot
-API ``sendMessage``. Events are pumped sequentially, which is the natural rate
-limiter. Hardening: messages are split to Telegram's 4096-UTF-16-unit limit
+API ``sendMessage``. A registry entry may be a plain formatter (plain message)
+or a ``MessageFormatter`` that marks its text for ``parse_mode=HTML``, so an
+alert's escaped ``<pre>`` table renders as fixed-width text. Events are pumped
+sequentially, which is the natural rate limiter. Hardening: messages are split
+to Telegram's 4096-UTF-16-unit limit
 (never truncating and never splitting a surrogate pair), HTTP 429 responses are
 honored with a ``retry_after`` backoff and a bounded retry, drop warnings are
 rate-limited to one line per window so a persistent outage cannot flood the
@@ -18,7 +21,7 @@ services.
 import asyncio
 import time
 from collections.abc import Callable, Mapping
-from typing import Final
+from typing import Final, NamedTuple
 
 import httpx
 from loguru import logger
@@ -53,6 +56,9 @@ RETRY_AFTER_FALLBACK_SECONDS: Final[float] = 5.0
 
 RETRY_AFTER_MAX_SECONDS: Final[float] = 60.0
 """Upper clamp on a server-provided ``retry_after`` so one response cannot stall the pump."""
+
+HTML_PARSE_MODE: Final[str] = "HTML"
+"""Telegram ``parse_mode`` for marked formatters; plain formatters send none."""
 
 PROBE_MESSAGE: Final[str] = "poly-arb arm probe: telegram delivery confirmed"
 """Nonce sent by :func:`probe_delivery`; its message id is returned to the caller."""
@@ -171,6 +177,22 @@ key, and ``Callable[[object], str]`` would reject those narrower signatures
 """
 
 
+class MessageFormatter(NamedTuple):
+    """A formatter paired with the Telegram parse mode its text needs.
+
+    Attributes:
+        formatter: Sync callable rendering one event as message text.
+        parse_mode: Parse mode for that text, or None for a plain message.
+    """
+
+    formatter: EventFormatter
+    parse_mode: str | None = None
+
+
+type HandlerEntry = EventFormatter | MessageFormatter
+"""Registry value: a plain formatter or one marked with a parse mode."""
+
+
 def _retry_after_seconds(response: httpx.Response) -> float:
     """Extract the backoff delay from a Telegram 429 response.
 
@@ -202,17 +224,24 @@ class TelegramService(Subscriber):
     attempted. Failures are logged and dropped, never raised.
     """
 
-    def __init__(self, bus: EventBus, handlers: Mapping[type[object], EventFormatter]) -> None:
+    def __init__(self, bus: EventBus, handlers: Mapping[type[object], HandlerEntry]) -> None:
         """Register handlers, subscribe to exactly their event types and open the HTTP client.
 
         Args:
             bus: Event bus to subscribe to; the subscription filter is derived
                 from ``handlers``, which stays the single control of what is sent.
-            handlers: ``(event_type, formatter)`` pairs; each formatter returns
-                the message text for its event type.
+            handlers: ``(event_type, formatter)`` pairs; a plain callable sends
+                plain text, a ``MessageFormatter`` sets its ``parse_mode``.
         """
         super().__init__(bus)
-        self._handlers: dict[type[object], EventFormatter] = dict(handlers)
+        self._handlers: dict[type[object], MessageFormatter] = {
+            event_type: (
+                handler
+                if isinstance(handler, MessageFormatter)
+                else MessageFormatter(formatter=handler)
+            )
+            for event_type, handler in handlers.items()
+        }
         self.SUBSCRIBES_TO = tuple(self._handlers)
         self._queue: asyncio.Queue[object] = self.subscribe(set(self._handlers))
         self._client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
@@ -246,11 +275,11 @@ class TelegramService(Subscriber):
             logger.warning("dropped unregistered event type: {}", type(event).__name__)
             return
         try:
-            text = handler(event)
+            text = handler.formatter(event)
         except Exception as exc:
             self._warn_drop(f"{type(event).__name__} event: handler failed: {exc!r}")
             return
-        await self._send(text)
+        await self._send(text, handler.parse_mode)
 
     async def drain(self) -> None:
         """Send every event already queued, bounded to what is present now.
@@ -272,7 +301,7 @@ class TelegramService(Subscriber):
         await self.drain()
         await self._client.aclose()
 
-    async def _send(self, text: str) -> None:
+    async def _send(self, text: str, parse_mode: str | None) -> None:
         """Post every chunk of ``text`` sequentially, continuing after a failed chunk.
 
         The text is split to ``MAX_MESSAGE_UTF16_UNITS`` UTF-16 code units. Each
@@ -282,6 +311,7 @@ class TelegramService(Subscriber):
 
         Args:
             text: Message text to send.
+            parse_mode: Telegram parse mode to set, or None for a plain message.
         """
         chunks = _split_message(text)
         if len(chunks) > 1:
@@ -291,24 +321,26 @@ class TelegramService(Subscriber):
                 _utf16_units(text),
             )
         for index, chunk in enumerate(chunks, start=1):
-            await self._send_chunk(chunk, index, len(chunks))
+            await self._send_chunk(chunk, index, len(chunks), parse_mode)
 
-    async def _send_chunk(self, text: str, index: int, total: int) -> None:
+    async def _send_chunk(self, text: str, index: int, total: int, parse_mode: str | None) -> None:
         """Post one chunk, honoring a 429 ``retry_after`` up to a bounded attempt count.
 
         Args:
             text: Chunk text, already within the UTF-16 limit.
             index: One-based position of the chunk in the message.
             total: Total number of chunks in the message.
+            parse_mode: Telegram parse mode to set, or None for a plain message.
         """
         label = f"chunk {index}/{total}: " if total > 1 else ""
+        payload: dict[str, object] = {"chat_id": CHAT_ID, "text": text}
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
         attempt = 0
         while True:
             attempt += 1
             try:
-                response = await self._client.post(
-                    SEND_MESSAGE_URL, json={"chat_id": CHAT_ID, "text": text}
-                )
+                response = await self._client.post(SEND_MESSAGE_URL, json=payload)
             except httpx.HTTPError as exc:
                 self._warn_drop(f"{label}network error: {exc!r}", text)
                 return

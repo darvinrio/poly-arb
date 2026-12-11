@@ -12,7 +12,7 @@ import httpx
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
 
-from src.execution.client import ExecutionError
+from src.execution.client import ExecutionError, ExecutionRejection
 from src.execution.models import StandardOrder, TimeInForce
 from src.venues.polymarket.auth import ApiKeyCreds
 from src.venues.polymarket.execution import (
@@ -80,13 +80,18 @@ _PINNED_TS_MS: Final = 1_757_000_000_000
 
 
 def _order(
-    *, asset_id: str = _ASSET_ID, price: str = "0.5", tif: TimeInForce = "gtc"
+    *,
+    asset_id: str = _ASSET_ID,
+    price: str = "0.5",
+    size: str = "20",
+    tif: TimeInForce = "gtc",
 ) -> StandardOrder:
     """Build a valid standardized Polymarket order for metadata tests.
 
     Args:
         asset_id: Venue-native position id.
         price: Exact limit price.
+        size: Requested share size.
         tif: Standard time-in-force; ``gtc`` unless a test needs another wire type.
 
     Returns:
@@ -96,7 +101,7 @@ def _order(
         venue="polymarket",
         asset_id=asset_id,
         direction="buy",
-        size=Decimal("20"),
+        size=Decimal(size),
         price=Decimal(price),
         tif=tif,
     )
@@ -333,8 +338,31 @@ class PolymarketFakOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(signed.order.expiration, 0)
         self.assertEqual(order_body["expiration"], "0")
 
-    def test_fak_does_not_change_the_signed_order(self) -> None:
-        """Prove the wire order type is outside the signed EIP-712 order."""
+    def test_fak_signs_a_two_decimal_usdc_budget(self) -> None:
+        """Sign a market buy as a budget at 2 dp, not a 4-dp collateral.
+
+        Pair 23 on 2026-11-26 planned 5.41 shares at 0.57 on a 0.01-tick
+        market; the shared limit contract signed ``makerAmount = 3083700``
+        (3.0837 USDC) and the CLOB refused it as ``invalid amounts``. A FAK now
+        signs the floored 3.08 USDC budget and the 4-decimal 5.41 shares, while
+        the same order resting keeps the 4-decimal limit collateral.
+        """
+        fak = self._signed(_order(price="0.57", size="5.41", tif="ioc"))
+        gtc = self._signed(_order(price="0.57", size="5.41", tif="gtc"))
+
+        self.assertEqual(fak.order_type, "FAK")
+        self.assertEqual(fak.order.maker_amount, 3_080_000)
+        self.assertEqual(fak.order.taker_amount, 5_410_000)
+        self.assertEqual(gtc.order_type, "GTC")
+        self.assertEqual(gtc.order.maker_amount, 3_083_700)
+        self.assertEqual(gtc.order.taker_amount, 5_410_000)
+
+    def test_fak_wire_type_stays_outside_the_signed_order(self) -> None:
+        """Prove the wire order type is outside the signed EIP-712 order.
+
+        At this 0.5 price and 20-share size both amount contracts agree, so the
+        FAK and GTC orders sign identically once salt and timestamp are pinned.
+        """
         with (
             patch("src.venues.polymarket.execution.generate_salt", return_value=_PINNED_SALT),
             patch(
@@ -978,7 +1006,12 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
             await client.aclose()
 
     async def test_transport_failure_raises(self) -> None:
-        """Surface a connection failure as an ExecutionError."""
+        """Surface a connect failure as a rejection, never an ExecutionError.
+
+        A ``ConnectError`` means the request never left the process, so nothing
+        can have filled and the leg is an outright failure rather than an
+        ambiguous outcome.
+        """
 
         def handler(request: httpx.Request) -> httpx.Response:
             """Simulate the transport failing before any response exists."""
@@ -986,7 +1019,9 @@ class PolymarketAvailableBalanceTests(unittest.IsolatedAsyncioTestCase):
 
         client = self._new_client(handler)
         try:
-            with self.assertRaisesRegex(ExecutionError, "CLOB transport failure"):
+            with self.assertRaisesRegex(
+                ExecutionRejection, "CLOB request failed before transmission"
+            ):
                 await client.available_balance()
         finally:
             await client.aclose()
