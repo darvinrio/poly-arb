@@ -34,10 +34,10 @@ Comments are already terse; only narrative blocks get trimmed.
 
 | # | Task | Criterion | Commit |
 |---|------|-----------|--------|
-| 1 | Mechanical first-sentence pass over all `.py` | `git diff` touches only docstring lines; 0 multi-line docstrings remain | — |
-| 2 | Audit dropped paragraphs for live contracts | keyword sweep (`must`, `never`, lock, order…) reviewed; any survivor is ≤1 extra sentence | — |
-| 3 | Update AGENTS.md "Strict docstrings" + ADR 001 | rules state one-line style | — |
-| 4 | Verify | `ruff format`, `ruff check`, `ty check`, `git diff --check` pass; touched test modules pass | — |
+| 1 | Mechanical first-sentence pass over all `.py` | `git diff` touches only docstring lines; 0 multi-line docstrings remain | 539cc4e |
+| 2 | Audit dropped paragraphs for live contracts | keyword sweep (`must`, `never`, lock, order…) reviewed; any survivor is ≤1 extra sentence | 539cc4e |
+| 3 | Update AGENTS.md "Strict docstrings" + ADR 001 | rules state one-line style | 539cc4e |
+| 4 | Verify | `ruff format`, `ruff check`, `ty check`, `git diff --check` pass; touched test modules pass | 539cc4e |
 
 ## Touched files
 
